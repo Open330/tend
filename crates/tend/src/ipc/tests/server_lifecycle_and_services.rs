@@ -3696,7 +3696,10 @@ async fn keep_and_close_on_another_host_are_the_persons_alone() {
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("only the person") || refused.contains("fleet is not enabled"),
+        refused.contains("only the person")
+            || refused.contains("fleet is not enabled")
+            // Under an SSH command with no terminal, or cron.
+            || refused.contains("could not tell"),
         "{refused}"
     );
     let queue = client

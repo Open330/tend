@@ -300,6 +300,74 @@ pub struct SubjectInputs<'a> {
     pub bindings: &'a HashMap<String, SubjectBinding>,
 }
 
+/// The mailbox rows, with the ids of the ones open for a person. Queue
+/// reads are frequent and most rows are closed history, so the ids are
+/// found once per change instead of on every read.
+///
+/// Every mutation of the rows goes through [`DerefMut`](std::ops::DerefMut),
+/// which drops the ids. Only [`CollaborationRequest::needs_human_response`],
+/// which reads the row alone, is kept: visibility, handoff parents, seen
+/// FYIs and anything that depends on the time or the newest pass are judged
+/// on each read.
+#[derive(Debug, Default)]
+pub(super) struct RequestRows {
+    rows: HashMap<String, CollaborationRequest>,
+    open: std::sync::OnceLock<Vec<String>>,
+    /// Rows examined to find the open ones.
+    #[cfg(test)]
+    examined: std::sync::atomic::AtomicUsize,
+}
+
+impl RequestRows {
+    /// The rows that need a person's response, in no particular order.
+    fn open_for_human(&self) -> impl Iterator<Item = &CollaborationRequest> {
+        self.open
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.examined
+                    .fetch_add(self.rows.len(), std::sync::atomic::Ordering::Relaxed);
+                self.rows
+                    .iter()
+                    .filter(|(_, request)| request.needs_human_response())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .iter()
+            .filter_map(|id| self.rows.get(id))
+    }
+}
+
+impl From<HashMap<String, CollaborationRequest>> for RequestRows {
+    fn from(rows: HashMap<String, CollaborationRequest>) -> Self {
+        Self {
+            rows,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for RequestRows {
+    type Target = HashMap<String, CollaborationRequest>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for RequestRows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.open = std::sync::OnceLock::new();
+        &mut self.rows
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<HashMap<String, CollaborationRequest>> for RequestRows {
+    fn eq(&self, other: &HashMap<String, CollaborationRequest>) -> bool {
+        self.rows == *other
+    }
+}
+
 /// The current pass: when it ran and which items it confirmed gone, in
 /// which episode. Lost on restart, so nothing is unanswerable until the
 /// first pass after start.
@@ -1589,10 +1657,9 @@ impl CollaborationStore {
         let requests = self.requests.read().await;
         let confirmed = self.subject.snapshot();
         Ok(requests
-            .values()
+            .open_for_human()
             .filter(|request| {
-                request.needs_human_response()
-                    && super::hidden_from_devices(request)
+                super::hidden_from_devices(request)
                     && !request.fyi
                     && !crate::decision_queue::is_seen_fyi(request)
                     && super::protected_review::handoff_pending(&requests, request)
@@ -1627,10 +1694,9 @@ impl CollaborationStore {
         let requests = self.requests.read().await;
         let confirmed = self.subject.snapshot();
         let mut open: Vec<(&CollaborationRequest, Option<Unanswerable>)> = requests
-            .values()
+            .open_for_human()
             .filter(|request| {
-                request.needs_human_response()
-                    && external.keeps(request)
+                external.keeps(request)
                     && !crate::decision_queue::is_seen_fyi(request)
                     && super::protected_review::handoff_pending(&requests, request)
             })
@@ -1730,3 +1796,206 @@ mod tests;
 
 #[path = "older_store.rs"]
 mod older_store;
+
+#[cfg(test)]
+mod open_rows_tests {
+    use super::*;
+    use crate::collaboration::{
+        CollaborationOptions, ExternalCards, HumanAction, NewRequest, RequestKind,
+        EXTERNAL_OUTBOUND_SESSION,
+    };
+    use std::sync::Arc;
+
+    const HISTORY: usize = 500;
+
+    /// A store with one open question, one open external card and
+    /// [`HISTORY`] closed rows. Returns the two open ids.
+    async fn store_with_history() -> (Arc<CollaborationStore>, String, String) {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asker: Participant = serde_json::from_value(serde_json::json!({
+            "launch_purpose": "worker", "agent_kind": "claude_code",
+            "agent_session_id": "asker", "pane": "%1", "socket": "default",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap();
+        let question = store
+            .create(
+                asker.clone(),
+                Participant::console(asker.room.clone()),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    human_action: Some(HumanAction::Choice),
+                    body: "deploy?".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut external = question.clone();
+        external.id = "external".into();
+        external.from.agent_session_id = EXTERNAL_OUTBOUND_SESSION.into();
+        let mut rows = store.requests.write().await;
+        for index in 0..HISTORY {
+            let mut closed = question.clone();
+            closed.id = format!("closed-{index}");
+            closed.status = RequestStatus::Completed;
+            rows.insert(closed.id.clone(), closed);
+        }
+        rows.insert(external.id.clone(), external.clone());
+        drop(rows);
+        (store, question.id, external.id)
+    }
+
+    async fn ids(store: &CollaborationStore, external: ExternalCards) -> Vec<String> {
+        let page = store
+            .open_human_requests_folded_for(10, external)
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = page.requests.into_iter().map(|r| r.id).collect();
+        ids.sort();
+        ids
+    }
+
+    async fn examined(store: &CollaborationStore) -> usize {
+        store
+            .requests
+            .read()
+            .await
+            .examined
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn queue_reads_examine_history_once_per_change_in_every_view() {
+        let (store, question, external) = store_with_history().await;
+        let mut both = vec![question.clone(), external.clone()];
+        both.sort();
+        let start = examined(&store).await;
+        for _ in 0..5 {
+            assert_eq!(ids(&store, ExternalCards::Include).await, both);
+            for hidden in [ExternalCards::Hide, ExternalCards::Ordinary] {
+                assert_eq!(ids(&store, hidden).await, std::slice::from_ref(&question));
+            }
+            assert_eq!(
+                ids(&store, ExternalCards::Only).await,
+                std::slice::from_ref(&external)
+            );
+            assert_eq!(store.open_external_questions().await.unwrap().len(), 1);
+        }
+        assert_eq!(examined(&store).await - start, HISTORY + 2);
+
+        // Closed, reopened and removed rows each show on the next read.
+        let set = |status| {
+            let (store, question) = (store.clone(), question.clone());
+            async move {
+                let mut rows = store.requests.write().await;
+                rows.get_mut(&question).unwrap().status = status;
+            }
+        };
+        set(RequestStatus::Completed).await;
+        assert_eq!(
+            ids(&store, ExternalCards::Include).await,
+            std::slice::from_ref(&external)
+        );
+        set(RequestStatus::Queued).await;
+        assert_eq!(ids(&store, ExternalCards::Include).await, both);
+        store.requests.write().await.remove(&external);
+        assert_eq!(ids(&store, ExternalCards::Include).await, [question]);
+        assert_eq!(
+            examined(&store).await - start,
+            3 * (HISTORY + 2) + HISTORY + 1
+        );
+    }
+
+    /// The store's own writes, not only direct row edits, refresh ids a
+    /// queue read already found.
+    #[tokio::test]
+    async fn a_question_asked_then_settled_after_a_queue_read_shows_and_leaves_every_view() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asker: Participant = serde_json::from_value(serde_json::json!({
+            "launch_purpose": "worker", "agent_kind": "claude_code",
+            "agent_session_id": "asker", "pane": "%1", "socket": "default",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap();
+        let console = Participant::console(asker.room.clone());
+        let views = [
+            ExternalCards::Include,
+            ExternalCards::Hide,
+            ExternalCards::Ordinary,
+        ];
+        for view in views {
+            assert!(ids(&store, view).await.is_empty());
+        }
+
+        let mut question_ids = Vec::new();
+        for body in ["deploy?", "roll back?"] {
+            let question = store
+                .create(
+                    asker.clone(),
+                    console.clone(),
+                    NewRequest {
+                        kind: RequestKind::Question,
+                        human_action: Some(HumanAction::Choice),
+                        body: body.into(),
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            question_ids.push(question.id);
+            let mut open = question_ids.clone();
+            open.sort();
+            for view in views {
+                assert_eq!(ids(&store, view).await, open, "{view:?} after {body}");
+            }
+        }
+
+        store
+            .reply(
+                &console,
+                &question_ids[0],
+                RequestStatus::Completed,
+                "yes".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        for view in views {
+            assert_eq!(
+                ids(&store, view).await,
+                question_ids[1..],
+                "{view:?} after answer"
+            );
+        }
+
+        store.cancel_for(&asker, &question_ids[1]).await.unwrap();
+        for view in views {
+            assert!(ids(&store, view).await.is_empty(), "{view:?} after cancel");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_confirmation_unfolds_without_a_row_change() {
+        let (store, question, _) = store_with_history().await;
+        store.fold_for_test(&question, GoneCause::PaneGone).await;
+        let page = store.open_human_requests_folded(10).await.unwrap();
+        assert!(page.folded.contains_key(&question));
+        assert_eq!(page.unanswerable_count, 1);
+        let before = examined(&store).await;
+        store
+            .subject
+            .pass
+            .lock()
+            .unwrap()
+            .confirmed
+            .get_mut(&question)
+            .unwrap()
+            .1 -= CONFIRMATION_FRESH + time::Duration::minutes(1);
+        let page = store.open_human_requests_folded(10).await.unwrap();
+        assert!(page.folded.is_empty());
+        assert_eq!(page.unanswerable_count, 0);
+        assert_eq!(page.requests.len(), 2);
+        assert_eq!(examined(&store).await, before);
+    }
+}

@@ -75,6 +75,35 @@ collaboration is disabled in the config.
   read is not proof of a local caller.
 - **Conditional hits.** Coalesced lines may carry `conditional_samples` and
   `conditional_hits`. Without them only the last read's result is known, so all
-  of the line's calls are `unknown_calls`.
+  of the line's calls are `unknown_calls`. The overall `conditional` counts and
+  `conditional_hit_share` mix mailbox and queue reads, so they do not describe
+  queue polling. Use the queue fields below for that.
+- **Unchanged is not free.** It means the queue still matched the caller's
+  copy. The daemon read and compared the whole queue to find out, and the call
+  still happened. At most the reply is smaller; a very small queue is sent in
+  full anyway. Coalescing shortens the ledger, not the work. To cut the cost,
+  look at `queue_reads_per_hour`, not at a high unchanged share.
 - Calls are IPC operations, including UI polling. They are not model calls or
   tokens.
+
+### Queue outcomes
+
+`counts.queue` covers `decision_queue` reads only, and
+`counts.queue_relay_declared` the relay-declared part of them. Every read is in
+exactly one of these:
+
+| Field | Reads |
+| --- | --- |
+| `failed` | Failed, so without an outcome |
+| `conditional.samples` | Outcome known; `conditional.hits` of them were unchanged |
+| `conditional.unknown_calls` | On a coalesced line without usable counters |
+| `no_outcome_calls` | Succeeded with no outcome recorded, such as an unconditional read |
+
+Each window has two shares for them, prefixed `queue_` or
+`queue_relay_declared_`:
+
+- `unchanged_share` is `hits / samples`, or `null` (shown as `unknown`) without
+  samples.
+- `outcome_coverage` is `samples / (calls - failed)`, or `null` without a
+  successful read. With low coverage, the unchanged share describes only a few
+  of the reads.

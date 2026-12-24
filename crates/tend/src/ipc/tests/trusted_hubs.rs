@@ -44,8 +44,10 @@ fn add_json(hub: &oa::TrustedHubRequest, code: &str) -> serde_json::Value {
     })
 }
 
+/// Not a person at this host: under an agent, or over SSH on macOS.
 fn under_agent() -> bool {
-    crate::adapters::proc_ancestry::agent_in_ancestry(std::process::id()) != Some(false)
+    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
+    caller_in_ancestry(std::process::id()) != Some(Caller::Person)
 }
 
 #[tokio::test]
@@ -91,10 +93,15 @@ async fn a_host_without_a_dashboard_trusts_a_hub_with_the_enrolment_code() {
         .is_empty());
 
     if under_agent() {
-        // tendd refuses a caller under an agent, which this run is: even the
-        // right code changes nothing. The person's path runs in CI.
+        // tendd refuses a caller under an agent, or over SSH on macOS, which
+        // this run is: even the right code changes nothing. The person's
+        // path runs in CI.
         let refused = client.trusted_hub_add(&hub, &first).await.unwrap_err();
-        assert!(refused.to_string().contains("only the person"), "{refused}");
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("only the person") || refused.contains("could not tell"),
+            "{refused}"
+        );
         assert!(oa::TrustedHubs::load(&paths.trusted_hubs)
             .unwrap()
             .hubs

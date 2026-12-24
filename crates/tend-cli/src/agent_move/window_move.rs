@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) const HISTORY: &str = "@tend_window_move_origin";
+const WORKSPACE: &str = "@tend_workspace_id";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct History {
@@ -47,6 +48,14 @@ pub(super) fn execute(request: MoveRequest) -> Result<MoveOutcome> {
     let old_history = control
         .output(&["show-options", "-w", "-v", "-t", &source_target, HISTORY])
         .unwrap_or_default();
+    // A Work window carries its workspace itself, and that mark shadows the
+    // session's: left alone, the moved window keeps naming the old session.
+    // Empty when the window only inherits it.
+    let old_window_workspace = control
+        .output(&["show-options", "-w", "-v", "-t", &source_target, WORKSPACE])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let undo: Option<History> = if matches!(request.destination, Destination::Undo) {
         Some(
             serde_json::from_str(old_history.trim())
@@ -85,10 +94,7 @@ pub(super) fn execute(request: MoveRequest) -> Result<MoveOutcome> {
                 created_session = Some(dest.clone());
                 if source.managed_workspace || source.managed_work {
                     for (option, value) in [
-                        (
-                            "@tend_workspace_id",
-                            crate::tmux_work::normalize_workspace_id(&name)?,
-                        ),
+                        (WORKSPACE, crate::tmux_work::normalize_workspace_id(&name)?),
                         ("@tend_workspace_cwd", source.cwd.clone()),
                         ("@tend_managed_workspace", "1".into()),
                     ] {
@@ -147,27 +153,30 @@ pub(super) fn execute(request: MoveRequest) -> Result<MoveOutcome> {
             source.work
         );
         let mut workspace = control
-            .output(&[
-                "show-options",
-                "-v",
-                "-t",
-                &dest.session_id,
-                "@tend_workspace_id",
-            ])
+            .output(&["show-options", "-v", "-t", &dest.session_id, WORKSPACE])
             .unwrap_or_default()
             .trim()
             .to_string();
         if workspace.is_empty()
-            && (source.managed_work || panes.iter().any(|pane| !pane.pane_workspace.is_empty()))
+            && (source.managed_work
+                || !old_window_workspace.is_empty()
+                || panes.iter().any(|pane| !pane.pane_workspace.is_empty()))
         {
             adopted_workspace = Some((dest.session_id.clone(), workspace.clone()));
             workspace = crate::tmux_work::normalize_workspace_id(&dest.session_name)?;
+            set_option(&control, "", &dest.session_id, WORKSPACE, &workspace)?;
+        }
+        if !old_window_workspace.is_empty() {
+            let restored = undo
+                .as_ref()
+                .map(|history| history.origin.workspace.as_str())
+                .filter(|original| !original.is_empty());
             set_option(
                 &control,
-                "",
-                &dest.session_id,
-                "@tend_workspace_id",
-                &workspace,
+                "-w",
+                &source_target,
+                WORKSPACE,
+                restored.unwrap_or(&workspace),
             )?;
         }
         for pane in &panes {
@@ -356,6 +365,15 @@ pub(super) fn execute(request: MoveRequest) -> Result<MoveOutcome> {
             let _ = control.run(&["rename-window", "-t", &source_target, &source.window_name]);
         }
         restore_panes(&control, &panes);
+        if !old_window_workspace.is_empty() {
+            let _ = set_option(
+                &control,
+                "-w",
+                &source_target,
+                WORKSPACE,
+                &old_window_workspace,
+            );
+        }
         let _ = set_option(
             &control,
             "-w",
@@ -371,7 +389,7 @@ pub(super) fn execute(request: MoveRequest) -> Result<MoveOutcome> {
             ]);
         }
         if let Some((session, workspace)) = adopted_workspace {
-            let _ = set_option(&control, "", &session, "@tend_workspace_id", &workspace);
+            let _ = set_option(&control, "", &session, WORKSPACE, &workspace);
         }
         if let Some(view) = &follow_view {
             if view.created {

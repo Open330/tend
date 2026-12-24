@@ -117,6 +117,7 @@ pub(super) fn handle<'a>(
             Box::pin(collaboration_retire(ctx, conn, turn, body))
         }
         body @ (RequestBody::CollaborationHoldReview { .. }
+        | RequestBody::CollaborationHoldList { .. }
         | RequestBody::CollaborationHoldRelease { .. }) => {
             Box::pin(collaboration_hold(ctx, conn, turn, body))
         }
@@ -155,8 +156,12 @@ async fn refuse_start_answer(
     if !ctx.collaboration.is_start_item(request_id).await {
         return None;
     }
-    let refused =
-        super::decisions::refuse_agent_caller(ctx, conn, "Retry, Edit draft and Discard").await?;
+    let refused = super::decisions::refuse_agent_caller(
+        ctx,
+        conn,
+        super::decisions::OwnerAction::StartAnswer,
+    )
+    .await?;
     turn.kind = "collaboration_reply";
     Some(Flow::Respond(Response::err(refused)))
 }
@@ -1866,6 +1871,28 @@ async fn collaboration_hold(
                 }
             } else {
                 Response::err("reviewing a hold requires an explicit operator console origin")
+            }
+        }
+        RequestBody::CollaborationHoldList {
+            origin,
+            older_than_secs,
+        } => {
+            turn.kind = "collaboration_hold_list";
+            if operator(&origin) {
+                match ctx
+                    .collaboration
+                    .stale_holds(older_than_secs, &ctx.store)
+                    .await
+                {
+                    Ok(holds) => {
+                        let mut response = Response::ok();
+                        response.collaboration_holds = Some(holds);
+                        response
+                    }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            } else {
+                Response::err("listing holds requires an explicit operator console origin")
             }
         }
         RequestBody::CollaborationHoldRelease {

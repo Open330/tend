@@ -33,6 +33,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use uuid::Uuid;
 
+mod decision_batch;
+
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_PENDING_REQUESTS: usize = 64;
 /// Longest one relay request may take to write. The connection loop does
@@ -2409,6 +2411,7 @@ impl HostTask {
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
+            decision_batch: decision_batch::DecisionBatcher::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(self.fleet.command_timeout_secs)),
             snapshots: SnapshotBases::default(),
         })
@@ -2560,10 +2563,18 @@ impl HostTask {
 
         let outcome: Result<(), String> = loop {
             line.clear();
+            let batch_due = connected.decision_batch.due();
             tokio::select! {
                 _ = self.shutdown.recv() => {
                     *desired = false;
                     break Ok(());
+                }
+                () = tokio::time::sleep_until(batch_due.unwrap_or_else(Instant::now).into()),
+                    if batch_due.is_some() =>
+                {
+                    if let Err(error) = connected.flush_decision_batch().await {
+                        break Err(error);
+                    }
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else {
@@ -3076,8 +3087,9 @@ impl HostTask {
                         }
                         FleetOperation::Connect | FleetOperation::Disconnect => unreachable!(),
                     };
-                    if let Err(error) = send_request(&mut connected.stdin, &request).await {
-                        if let Some(reply) = pending.remove(request.request_id()) {
+                    let id = request.request_id().to_owned();
+                    if let Err(error) = connected.dispatch(request).await {
+                        if let Some(reply) = pending.remove(&id) {
                             reply.fail(error.clone());
                         }
                         break Err(error);
@@ -3090,8 +3102,7 @@ impl HostTask {
                     }
                 }
                 _ = keepalive.tick() => {
-                    if let Err(error) = send_request(
-                        &mut connected.stdin,
+                    if let Err(error) = connected.send(
                         &RelayRequest::Ping { request_id: request_id() },
                     ).await {
                         break Err(error);
@@ -3103,6 +3114,7 @@ impl HostTask {
                         Instant::now(),
                         self.fleet.command_timeout_secs,
                     );
+                    connected.decision_batch.retain_pending(&pending);
                     if connected.last_frame.elapsed() > Duration::from_secs(self.fleet.offline_after_secs) {
                         break Err(format!(
                             "no relay frame received for {} seconds",
@@ -3260,55 +3272,24 @@ impl HostTask {
                 }
             }
             RelayFrame::Result { request_id, result } => {
-                let result = sanitize_command_result(*result);
-                if let Some(mut request) = pending.remove(&request_id) {
-                    let result = match request.decision_queue.take() {
-                        Some(read) => {
-                            let (limit, epoch) = (read.limit, read.epoch);
-                            let result = resolve_decision_queue_reply(
-                                &mut connected.decision_queues,
-                                read,
-                                result,
-                            );
-                            connected.decision_reuse.answered(
-                                limit,
-                                &request_id,
-                                epoch,
-                                result
-                                    .as_ref()
-                                    .ok()
-                                    .filter(|result| result.accepted)
-                                    .and_then(|result| result.decision_queue.as_deref()),
-                                Instant::now(),
-                            );
-                            result
-                        }
-                        None => Ok(result),
-                    };
-                    request.finish(result);
-                }
+                complete_result(&request_id, *result, connected, pending);
+            }
+            RelayFrame::DecisionQueues { results } => {
+                decision_batch::complete_batch(&self.alias, results, connected, pending);
             }
             RelayFrame::Error {
                 request_id,
                 code,
                 message,
             } => {
-                let code = sanitize_remote_error(&code);
-                let message = sanitize_remote_error(&message);
-                if let Some(request) = pending.remove(&request_id) {
-                    // A send's definite refusal keeps its type: the code
-                    // leads the error, where a dashboard reads it.
-                    request.fail(
-                        match tend::collaboration::refusal::SendRefusal::from_relay_code(&code) {
-                            Some(refusal) => refusal.fleet_error(&message),
-                            None => format!("remote {code}: {message}"),
-                        },
-                    );
-                } else if connected.auto_snapshot.failed(&request_id, Instant::now()) {
-                    tracing::warn!(host = %self.alias, %code, %message, "background snapshot failed");
-                } else {
-                    tracing::warn!(host = %self.alias, %code, %message, "unmatched relay error");
-                }
+                complete_error(
+                    &self.alias,
+                    &request_id,
+                    &code,
+                    &message,
+                    connected,
+                    pending,
+                );
             }
             RelayFrame::ResyncRequired { reason } => {
                 let reason = sanitize_remote_error(&reason);
@@ -3415,6 +3396,8 @@ struct Connected {
     decision_queues: DecisionQueueCache,
     /// Shares one decision queue read among callers polling the same page.
     decision_reuse: DecisionQueueReuse,
+    /// Filtered decision queue reads about to leave as one request.
+    decision_batch: decision_batch::DecisionBatcher,
     /// Coalesces the snapshots the manager asks for on its own.
     auto_snapshot: AutoSnapshot,
     /// The snapshots this connection sent lately, as sent, for the relay to
@@ -3438,6 +3421,67 @@ impl Connected {
                 .then(|| self.snapshots.latest().map(str::to_owned))
                 .flatten(),
         }
+    }
+}
+
+/// The relay's result for one request; a decision queue read's goes through
+/// the connection's caches.
+fn complete_result(
+    request_id: &str,
+    result: FleetCommandResult,
+    connected: &mut Connected,
+    pending: &mut HashMap<String, PendingRequest>,
+) {
+    let result = sanitize_command_result(result);
+    let Some(mut request) = pending.remove(request_id) else {
+        return;
+    };
+    let result = match request.decision_queue.take() {
+        Some(read) => {
+            let (limit, epoch) = (read.limit, read.epoch);
+            let result = resolve_decision_queue_reply(&mut connected.decision_queues, read, result);
+            connected.decision_reuse.answered(
+                limit,
+                request_id,
+                epoch,
+                result
+                    .as_ref()
+                    .ok()
+                    .filter(|result| result.accepted)
+                    .and_then(|result| result.decision_queue.as_deref()),
+                Instant::now(),
+            );
+            result
+        }
+        None => Ok(result),
+    };
+    request.finish(result);
+}
+
+/// The relay's error for one request, or for the background snapshot.
+fn complete_error(
+    alias: &str,
+    request_id: &str,
+    code: &str,
+    message: &str,
+    connected: &mut Connected,
+    pending: &mut HashMap<String, PendingRequest>,
+) {
+    let code = sanitize_remote_error(code);
+    let message = sanitize_remote_error(message);
+    if let Some(request) = pending.remove(request_id) {
+        // A send's definite refusal keeps its type: the code leads the
+        // error, where a dashboard reads it.
+        request.fail(
+            match tend::collaboration::refusal::SendRefusal::from_relay_code(&code) {
+                Some(refusal) => refusal.fleet_error(&message),
+                None => format!("remote {code}: {message}"),
+            },
+        );
+    } else if connected.auto_snapshot.failed(request_id, Instant::now()) {
+        tracing::warn!(host = %alias, %code, %message, "background snapshot failed");
+    } else {
+        tracing::warn!(host = %alias, %code, %message, "unmatched relay error");
     }
 }
 
@@ -3481,7 +3525,7 @@ async fn send_auto_snapshot(connected: &mut Connected, id: Option<String>) -> Re
     match id {
         Some(request_id) => {
             let request = connected.snapshot_request(request_id);
-            send_request(&mut connected.stdin, &request).await
+            connected.send(&request).await
         }
         None => Ok(()),
     }
@@ -3754,6 +3798,7 @@ mod relay_io_tests {
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
+            decision_batch: decision_batch::DecisionBatcher::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
             snapshots: SnapshotBases::default(),
         };
@@ -5336,7 +5381,7 @@ mod tests {
         assert!(result.await.unwrap().unwrap_err().contains("unavailable"));
     }
 
-    fn host_task(mode: HostAccessMode) -> HostTask {
+    pub(super) fn host_task(mode: HostAccessMode) -> HostTask {
         let (_commands_tx, commands) = mpsc::channel(1);
         let (_shutdown_tx, shutdown) = broadcast::channel(1);
         HostTask {
@@ -5668,7 +5713,7 @@ mod tests {
     }
 
     /// A connection whose requests end up in `requests`, never answered.
-    fn recorded_connection(requests: &Path) -> Connected {
+    pub(super) fn recorded_connection(requests: &Path) -> Connected {
         // fd 3 keeps the output pipe open: its end would mean a closed relay.
         let mut child = Command::new("sh")
             .args(["-c", "exec 3>&1; exec cat > \"$1\"", "sh"])
@@ -5687,6 +5732,7 @@ mod tests {
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
+            decision_batch: decision_batch::DecisionBatcher::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
             snapshots: SnapshotBases::default(),
         }

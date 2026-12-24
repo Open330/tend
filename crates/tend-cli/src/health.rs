@@ -41,6 +41,8 @@ const CAVEATS: &[&str] = &[
     "A coalesced line counts wholly in the window of its last read; boundary calls may belong to the window before.",
     "Relay-declared reads are the caller's own unverified claim. Undeclared does not mean local.",
     "Conditional hits cover only reads with a recorded outcome; older coalesced lines do not have one.",
+    "The overall conditional share mixes mailbox and queue reads. Judge polling by the queue share and its coverage.",
+    "Unchanged is not free: the daemon still reads and compares the whole queue. At most the reply is smaller.",
 ];
 
 #[derive(Debug, clap::Args)]
@@ -161,6 +163,29 @@ impl Row {
                 .coalesced_reads
                 .is_none_or(|reads| reads == 1 || (reads > 1 && self.ok))
     }
+
+    /// The conditional outcomes this line recorded for its `calls`.
+    fn conditional(&self, calls: u64) -> Conditional {
+        let mut outcome = Conditional::default();
+        match (self.conditional_samples, self.conditional_hits) {
+            // A failed read has no conditional outcome, whatever it claims.
+            _ if !self.ok => {}
+            (Some(samples), Some(hits)) if hits <= samples && samples <= calls => {
+                outcome.samples = samples;
+                outcome.hits = hits;
+            }
+            // Without usable counters a coalesced line's flag describes only
+            // its last read, so it says nothing about the others.
+            _ if calls > 1 => outcome.unknown_calls = calls,
+            _ => {
+                if let Some(unchanged) = self.conditional_unchanged {
+                    outcome.samples = 1;
+                    outcome.hits = u64::from(unchanged);
+                }
+            }
+        }
+        outcome
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -213,12 +238,51 @@ struct OperationCounts {
     failed: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize)]
 struct Conditional {
     samples: u64,
     hits: u64,
     /// Calls on coalesced lines whose conditional outcomes were not recorded.
     unknown_calls: u64,
+}
+
+impl Conditional {
+    fn add(&mut self, other: Self) {
+        add(&mut self.samples, other.samples);
+        add(&mut self.hits, other.hits);
+        add(&mut self.unknown_calls, other.unknown_calls);
+    }
+}
+
+/// `decision_queue` reads alone. Every call is exactly one of `failed`,
+/// `conditional.samples`, `conditional.unknown_calls` or `no_outcome_calls`.
+#[derive(Debug, Default, Serialize)]
+struct QueueReads {
+    calls: u64,
+    failed: u64,
+    conditional: Conditional,
+    /// Successful reads known to have recorded no outcome, such as plain ones.
+    no_outcome_calls: u64,
+}
+
+impl QueueReads {
+    fn add(&mut self, calls: u64, ok: bool, outcome: Conditional) {
+        add(&mut self.calls, calls);
+        if ok {
+            self.conditional.add(outcome);
+            add(
+                &mut self.no_outcome_calls,
+                calls - outcome.samples - outcome.unknown_calls,
+            );
+        } else {
+            add(&mut self.failed, calls);
+        }
+    }
+
+    /// Reads that could have an outcome: the denominator of its coverage.
+    fn succeeded(&self) -> u64 {
+        self.calls - self.failed
+    }
 }
 
 /// Logical calls: a coalesced line counts as every read it stands for.
@@ -231,13 +295,18 @@ struct Counts {
     coalesced_lines: u64,
     /// Calls on coalesced lines that began before this window.
     boundary_calls: u64,
+    /// Every operation together: mailbox reads record outcomes too.
     conditional: Conditional,
+    queue: QueueReads,
+    /// The part of `queue` whose caller declared itself a relay.
+    queue_relay_declared: QueueReads,
     by_operation: BTreeMap<String, OperationCounts>,
 }
 
 impl Counts {
     fn add(&mut self, row: Row, window_start: OffsetDateTime) {
         let calls = row.coalesced_reads.unwrap_or(1);
+        let outcome = row.conditional(calls);
         // Print only names this build knows; the ledger is still just a file.
         let known = serde_json::from_value::<CollaborationAuditOperation>(
             serde_json::Value::String(row.operation.clone()),
@@ -250,8 +319,13 @@ impl Counts {
         };
 
         add(&mut self.calls, calls);
+        self.conditional.add(outcome);
         if operation == "decision_queue" {
             add(&mut self.queue_reads, calls);
+            self.queue.add(calls, row.ok, outcome);
+            if row.decision_relay {
+                self.queue_relay_declared.add(calls, row.ok, outcome);
+            }
         }
         if row.decision_relay {
             add(&mut self.relay_declared, calls);
@@ -266,23 +340,6 @@ impl Counts {
             self.coalesced_lines += 1;
             if row.first_at.is_some_and(|first| first < window_start) {
                 add(&mut self.boundary_calls, calls);
-            }
-        }
-        match (row.conditional_samples, row.conditional_hits) {
-            // A failed read has no conditional outcome, whatever it claims.
-            _ if !row.ok => {}
-            (Some(samples), Some(hits)) if hits <= samples && samples <= calls => {
-                add(&mut self.conditional.samples, samples);
-                add(&mut self.conditional.hits, hits);
-            }
-            // Without usable counters a coalesced line's flag describes only
-            // its last read, so it says nothing about the others.
-            _ if calls > 1 => add(&mut self.conditional.unknown_calls, calls),
-            _ => {
-                if let Some(unchanged) = row.conditional_unchanged {
-                    self.conditional.samples += 1;
-                    self.conditional.hits += u64::from(unchanged);
-                }
             }
         }
     }
@@ -468,7 +525,14 @@ struct Window {
     relay_declared_per_hour: Option<f64>,
     error_share: Option<f64>,
     queue_share: Option<f64>,
+    /// Every operation together; see `queue_unchanged_share` for the queue.
     conditional_hit_share: Option<f64>,
+    /// Unchanged / known outcomes, `decision_queue` reads only.
+    queue_unchanged_share: Option<f64>,
+    /// Known outcomes / successful `decision_queue` reads.
+    queue_outcome_coverage: Option<f64>,
+    queue_relay_declared_unchanged_share: Option<f64>,
+    queue_relay_declared_outcome_coverage: Option<f64>,
 }
 
 impl Window {
@@ -512,6 +576,22 @@ impl Window {
             error_share: share_of(|c| c.failed, |c| c.calls),
             queue_share: share_of(|c| c.queue_reads, |c| c.calls),
             conditional_hit_share: share_of(|c| c.conditional.hits, |c| c.conditional.samples),
+            queue_unchanged_share: share_of(
+                |c| c.queue.conditional.hits,
+                |c| c.queue.conditional.samples,
+            ),
+            queue_outcome_coverage: share_of(
+                |c| c.queue.conditional.samples,
+                |c| c.queue.succeeded(),
+            ),
+            queue_relay_declared_unchanged_share: share_of(
+                |c| c.queue_relay_declared.conditional.hits,
+                |c| c.queue_relay_declared.conditional.samples,
+            ),
+            queue_relay_declared_outcome_coverage: share_of(
+                |c| c.queue_relay_declared.conditional.samples,
+                |c| c.queue_relay_declared.succeeded(),
+            ),
             counts,
         }
     }
@@ -815,7 +895,23 @@ fn render(report: &Report, explain: bool) -> String {
     row("queue reads/h", &|w| number(w.queue_reads_per_hour));
     row("queue share", &|w| percent(w.queue_share));
     row("relay-declared reads", &|w| count(w, |c| c.relay_declared));
-    row("conditional hits", &|w| percent(w.conditional_hit_share));
+    row("conditional hits (all)", &|w| {
+        percent(w.conditional_hit_share)
+    });
+    row("queue failed", &|w| count(w, |c| c.queue.failed));
+    row("queue unchanged", &|w| percent(w.queue_unchanged_share));
+    row("queue outcome coverage", &|w| {
+        percent(w.queue_outcome_coverage)
+    });
+    row("queue unknown coalesced", &|w| {
+        count(w, |c| c.queue.conditional.unknown_calls)
+    });
+    row("relay queue unchanged", &|w| {
+        percent(w.queue_relay_declared_unchanged_share)
+    });
+    row("relay outcome coverage", &|w| {
+        percent(w.queue_relay_declared_outcome_coverage)
+    });
 
     out.push_str("\nCompared per retained hour:\n");
     for item in &report.comparisons {
@@ -841,7 +937,10 @@ fn render(report: &Report, explain: bool) -> String {
     if explain {
         render_details(&mut out, report);
     } else {
-        out.push_str("\nCounts are IPC calls, not model usage. `--explain` shows limits.\n");
+        out.push_str(
+            "\nCounts are IPC calls, not model usage. Unchanged queue reads are not free: the\n\
+             daemon still reads the whole queue. `--explain` shows limits.\n",
+        );
     }
     out
 }
@@ -899,13 +998,28 @@ fn render_details(out: &mut String, report: &Report) {
         };
         let _ = writeln!(
             out,
-            "\n{label}: {} coalesced lines, {} boundary calls; conditional {} hits / {} known, {} unknown",
+            "\n{label}: {} coalesced lines, {} boundary calls; all conditional {} hits / {} known, {} unknown",
             counts.coalesced_lines,
             counts.boundary_calls,
             counts.conditional.hits,
             counts.conditional.samples,
             counts.conditional.unknown_calls
         );
+        for (label, reads) in [
+            ("queue", &counts.queue),
+            ("relay-declared queue", &counts.queue_relay_declared),
+        ] {
+            let _ = writeln!(
+                out,
+                "  {label}: {} reads, {} failed; {} unchanged / {} known, {} unknown coalesced, {} no outcome",
+                reads.calls,
+                reads.failed,
+                reads.conditional.hits,
+                reads.conditional.samples,
+                reads.conditional.unknown_calls,
+                reads.no_outcome_calls
+            );
+        }
         for (operation, entry) in &counts.by_operation {
             let _ = writeln!(
                 out,
@@ -1125,6 +1239,115 @@ mod tests {
         assert_eq!(counts.conditional.samples, 0);
         assert_eq!(counts.conditional.unknown_calls, 0);
         assert_eq!(report.current.conditional_hit_share, None);
+    }
+
+    #[test]
+    fn queue_outcomes_are_separate_from_mailbox_ones() {
+        let ledger = Fixture::new();
+        let at = NOW - Duration::minutes(5);
+        // Mailbox reads that all changed would drag the overall share down.
+        let mut rows: Vec<Value> = (0..10)
+            .map(|_| {
+                let mut read = row(at, "list", true);
+                read["conditional_unchanged"] = json!(false);
+                read
+            })
+            .collect();
+        let mut local = coalesced(at, at, 12);
+        local["conditional_samples"] = json!(10);
+        local["conditional_hits"] = json!(9);
+        let mut relayed = coalesced(at, at, 5);
+        relayed["decision_relay"] = json!(true);
+        relayed["conditional_samples"] = json!(4);
+        relayed["conditional_hits"] = json!(1);
+        let mut legacy = coalesced(at, at, 7);
+        legacy["decision_relay"] = json!(true);
+        legacy["conditional_unchanged"] = json!(true);
+        let mut failed = row(at, "decision_queue", false);
+        failed["decision_relay"] = json!(true);
+        failed["conditional_unchanged"] = json!(true);
+        rows.extend([local, relayed, legacy, failed]);
+        ledger.current(&rows);
+
+        let report = ledger.report(Duration::hours(1), Duration::hours(1));
+        let encoded = serde_json::to_value(&report).unwrap();
+        let counts = &encoded["current"]["counts"];
+        // The overall fields keep their names and meaning.
+        assert_eq!(
+            counts["conditional"],
+            json!({"samples": 24, "hits": 10, "unknown_calls": 7})
+        );
+        assert_eq!(
+            counts["queue"],
+            json!({
+                "calls": 25,
+                "failed": 1,
+                "conditional": {"samples": 14, "hits": 10, "unknown_calls": 7},
+                "no_outcome_calls": 3
+            })
+        );
+        assert_eq!(
+            counts["queue_relay_declared"],
+            json!({
+                "calls": 13,
+                "failed": 1,
+                "conditional": {"samples": 4, "hits": 1, "unknown_calls": 7},
+                "no_outcome_calls": 1
+            })
+        );
+        let current = &report.current;
+        close(current.conditional_hit_share, 10.0 / 24.0);
+        close(current.queue_unchanged_share, 10.0 / 14.0);
+        close(current.queue_outcome_coverage, 14.0 / 24.0);
+        close(current.queue_relay_declared_unchanged_share, 0.25);
+        close(current.queue_relay_declared_outcome_coverage, 4.0 / 12.0);
+
+        let text = render(&report, true);
+        for line in [
+            "queue: 25 reads, 1 failed; 10 unchanged / 14 known, 7 unknown coalesced, 3 no outcome",
+            "relay-declared queue: 13 reads, 1 failed; 1 unchanged / 4 known, 7 unknown coalesced, 1 no outcome",
+            "Unchanged is not free",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(render(&report, false).contains("Unchanged queue reads are not free"));
+    }
+
+    #[test]
+    fn queue_reads_without_samples_have_an_unknown_share() {
+        let at = NOW - Duration::minutes(5);
+        let mut mailbox = row(at, "list", true);
+        mailbox["conditional_unchanged"] = json!(true);
+        let mut legacy = coalesced(at, at, 20);
+        legacy["conditional_unchanged"] = json!(true);
+        let plain = row(at, "decision_queue", true);
+        // (queue reads, coverage, unknown coalesced, no outcome)
+        for (reads, coverage, unknown, no_outcome) in [
+            (vec![], None, 0, 0),
+            (vec![legacy], Some(0.0), 20, 0),
+            (vec![plain], Some(0.0), 0, 1),
+        ] {
+            let ledger = Fixture::new();
+            let mut rows = vec![mailbox.clone()];
+            rows.extend(reads);
+            ledger.current(&rows);
+            let report = ledger.report(Duration::hours(1), Duration::hours(1));
+            let current = &report.current;
+            // A mailbox hit never stands in for a missing queue outcome.
+            close(current.conditional_hit_share, 1.0);
+            assert_eq!(current.queue_unchanged_share, None);
+            assert_eq!(current.queue_outcome_coverage, coverage);
+            assert_eq!(current.queue_relay_declared_outcome_coverage, None);
+            let queue = &current.counts.as_ref().unwrap().queue;
+            assert_eq!(queue.conditional.unknown_calls, unknown);
+            assert_eq!(queue.no_outcome_calls, no_outcome);
+            let text = render(&report, false);
+            let shown = text
+                .lines()
+                .find(|line| line.trim_start().starts_with("queue unchanged"))
+                .unwrap();
+            assert!(shown.contains("unknown") && !shown.contains('%'), "{shown}");
+        }
     }
 
     #[test]

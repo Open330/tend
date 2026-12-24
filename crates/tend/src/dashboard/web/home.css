@@ -353,7 +353,7 @@ dialog label { display: grid; gap: 4px; font-size: var(--size-meta); color: var(
 #start-dialog select { background: var(--input-background); border: 1px solid var(--input-border); border-radius: var(--control-radius); min-height: var(--button-height); padding: 0 6px; }
 .start-fields { display: grid; gap: 12px; }
 .start-fields .start-toggle { display: flex; align-items: center; gap: 8px; }
-#start-team, #start-share { width: auto; min-height: 0; margin: 0; }
+#start-unattended, #start-team, #start-share { width: auto; min-height: 0; margin: 0; }
 #start-advanced summary { cursor: pointer; }
 #start-advanced .start-fields { margin-top: 10px; }
 #start-placement { margin: 0; }

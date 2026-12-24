@@ -74,6 +74,11 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 // Audit-only, caller-declared: never `via_fleet`.
                 context.decision_relay =
                     matches!(body, RequestBody::DecisionQueue { relay: true, .. });
+                // The console's filter is served as asked, so this is also
+                // the view the reply (and its validator) describes.
+                if let RequestBody::DecisionQueue { external, .. } = body {
+                    context.decision_filter = Some(*external);
+                }
                 context
             }),
         RequestBody::DecisionKeep {
@@ -155,6 +160,173 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+/// `decision_queues`: each read answered and audited as the operator
+/// console's own relay-tagged `decision_queue`, all over one snapshot of the
+/// waiting agents. A refused batch reads nothing and leaves no entry.
+pub(super) async fn queues(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    origin: Option<CollaborationOrigin>,
+    reads: Vec<crate::fleet::DecisionQueueBatchRead>,
+) -> Response {
+    turn.kind = "decision_queues";
+    let Some(origin) = origin.filter(|origin| origin.console) else {
+        return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
+    };
+    let first = reads.first().map_or("", |read| read.request_id.as_str());
+    if let Err(error) = crate::fleet::validate_decision_batch(first, &reads) {
+        return Response::err(error);
+    }
+    let mut response = Response::ok();
+    let mut results = Vec::with_capacity(reads.len());
+    // Distinct filters: at least one of them reads the waiting agents.
+    let agents = ctx.store.decision_agents().await;
+    for read in reads {
+        #[cfg_attr(not(feature = "dashboard"), allow(unused_mut))]
+        let mut queue = Box::pin(crate::decision_queue::read_pending_for(
+            &ctx.reviews,
+            &ctx.collaboration,
+            &agents,
+            read.limit,
+            true,
+            read.external,
+        ))
+        .await;
+        #[cfg(feature = "dashboard")]
+        if let Some(state) = &ctx.home_state {
+            Box::pin(crate::dashboard::turn_people::enrich(
+                state, &mut queue, None,
+            ))
+            .await;
+        }
+        let held = read.if_unchanged.as_deref();
+        let result = Box::new(FleetCommandResult::decision_queue_since(queue, held));
+        // As for a single read: no outcome without a validator on both sides.
+        let unchanged = (held.is_some() && result.decision_queue_token.is_some())
+            .then_some(result.decision_queue_unchanged);
+        audit_batch_read(conn, turn, &origin, &read, unchanged, &response);
+        results.push(crate::fleet::DecisionQueueBatchResult {
+            request_id: read.request_id,
+            external: read.external,
+            result: Ok(result),
+        });
+    }
+    response.decision_queues = Some(results);
+    response
+}
+
+/// Add one batch read's entry, from the single read's own context so the
+/// ledger reads (and coalesces) the two alike. Not async: its large
+/// temporaries stay out of the frame that polls the reads.
+fn audit_batch_read(
+    conn: &Conn,
+    turn: &mut Turn,
+    origin: &CollaborationOrigin,
+    read: &crate::fleet::DecisionQueueBatchRead,
+    unchanged: Option<bool>,
+    response: &Response,
+) {
+    let context = decision_audit(&RequestBody::DecisionQueue {
+        limit: read.limit,
+        origin: Some(origin.clone()),
+        external: read.external,
+        if_unchanged: None,
+        relay: true,
+    });
+    turn.batch_audit.extend(context.map(|context| {
+        let mut entry = collaboration_audit_entry(&conn.collaboration_actor, context, response);
+        entry.conditional_unchanged = unchanged;
+        entry
+    }));
+}
+
+/// Turn a batch reply whose encoded line is over the IPC cap into the split
+/// signal. Whether it did.
+pub(super) fn split_oversized(response: &mut Response, line_bytes: usize) -> bool {
+    if response.decision_queues.is_none() || line_bytes <= MAX_IPC_LINE_BYTES {
+        return false;
+    }
+    response.decision_queues = None;
+    response.decision_queues_split = true;
+    true
+}
+
+/// What one batch cost on the wire, to be shared among its entries.
+pub(super) struct BatchCost {
+    pub(super) response: usize,
+    pub(super) request: usize,
+    pub(super) started: Instant,
+    /// The reply went out in the current protocol, so its parts are measured.
+    pub(super) current: bool,
+}
+
+/// Share a batch's cost among its entries so that each counter adds up to
+/// what the one request cost. A read's response bytes are its own result's,
+/// the first read's also the envelope around them; request bytes and elapsed
+/// time, which no read owns, are shared evenly.
+pub(super) fn share_batch_cost(
+    entries: &mut [crate::collaboration_audit::CollaborationAuditEntry],
+    response: &Response,
+    cost: &BatchCost,
+) {
+    let results = response.decision_queues.as_deref().unwrap_or_default();
+    let sizes: Vec<usize> = results.iter().map(json_len).collect();
+    let shares = response_shares(cost.response, &sizes);
+    let elapsed = usize::try_from(cost.started.elapsed().as_micros()).unwrap_or(usize::MAX);
+    let count = entries.len();
+    for (index, (entry, bytes)) in entries.iter_mut().zip(shares).enumerate() {
+        let even = |total: usize| total / count + if index == 0 { total % count } else { 0 };
+        entry.response_bytes = Some(bytes);
+        entry.request_bytes = Some(even(cost.request));
+        entry.elapsed_us = Some(u64::try_from(even(elapsed)).unwrap_or(u64::MAX));
+        if cost.current {
+            // As `response_cost::measure` has it for any queue read: a queue
+            // carries no mailbox request bodies, so every byte is extra.
+            entry.response_body_bytes = Some(0);
+            entry.response_body_json_bytes = Some(0);
+            entry.response_unique_body_bytes = Some(0);
+            entry.response_duplicate_body_bytes = Some(0);
+            entry.response_extra_unique_bytes = Some(bytes);
+            entry.response_extra_bytes = Some(bytes);
+            entry.response_structure_bytes = Some(bytes);
+            entry.response_escape_bytes = Some(0);
+        }
+    }
+}
+
+/// `total` split by `sizes`, the first also taking what they leave. Always
+/// adds up to `total`, even when an older protocol's line is shorter than
+/// the sizes measured here.
+fn response_shares(total: usize, sizes: &[usize]) -> Vec<usize> {
+    let mut left = total;
+    let mut shares = sizes.to_vec();
+    for share in shares.iter_mut().skip(1) {
+        *share = (*share).min(left);
+        left -= *share;
+    }
+    if let Some(first) = shares.first_mut() {
+        *first = left;
+    }
+    shares
+}
+
+/// A value's JSON size, without keeping the JSON.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
+}
+
 // Keep Older out of the shared decisions dispatch frame. Its two reply
 // payloads stay boxed in Response so their size does not tax other requests.
 pub(super) async fn older(
@@ -167,7 +339,7 @@ pub(super) async fn older(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeOlder { request, surface } => {
             turn.kind = "home_older";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::HomeOlder).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             if !matches!(surface.as_str(), "mac" | "cli") {
@@ -199,7 +371,7 @@ pub(super) async fn older(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeOutside { request } => {
             turn.kind = "home_outside";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::HomeOutside).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -216,7 +388,8 @@ pub(super) async fn older(
         }
         RequestBody::DecisionOutside { action } => {
             turn.kind = "decision_outside";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::DecisionOutside).await
+            {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             if let Err(error) = action.verify_node(crate::worktree_change::local_node().as_deref())
@@ -234,7 +407,7 @@ pub(super) async fn older(
         }
         RequestBody::DecisionOlder { action } => {
             turn.kind = "decision_older";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::DecisionOlder).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             if let Err(error) =
@@ -273,22 +446,19 @@ pub(super) async fn handle(
     // caller is checked, a Fleet relay's too (its `via_fleet` is only an
     // audit claim): a relay or this tendd's own Fleet runtime is not an
     // agent, an agent's pane or a process under one is.
-    if matches!(body, RequestBody::DecisionSeen { .. }) && seen_refused(ctx, conn).await {
-        turn.kind = "decision_seen";
-        return Ok(Flow::Respond(Response::err(
-            "only the person marks an FYI seen: run this from your own terminal, \
-             not from an agent, or use the Mac app or the dashboard",
-        )));
+    if matches!(body, RequestBody::DecisionSeen { .. }) {
+        if let Some(refused) =
+            Box::pin(refuse_agent_caller(ctx, conn, OwnerAction::DecisionSeen)).await
+        {
+            turn.kind = "decision_seen";
+            return Ok(Flow::Respond(Response::err(refused)));
+        }
     }
     // Decline: only the person, as on the dashboard. An agent that could
     // decline would answer every other agent's question for them.
     if matches!(body, RequestBody::DecisionDecline { .. }) {
-        if let Some(refused) = Box::pin(refuse_agent_caller(
-            ctx,
-            conn,
-            "only the person declines a question",
-        ))
-        .await
+        if let Some(refused) =
+            Box::pin(refuse_agent_caller(ctx, conn, OwnerAction::DecisionDecline)).await
         {
             turn.kind = "decision_decline";
             return Ok(Flow::Respond(Response::err(refused)));
@@ -304,7 +474,7 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeTriage { request } => {
             *kind = "home_triage";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Batch triage").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::HomeTriage).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -325,7 +495,8 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeDismissSeen { request } => {
             *kind = "home_dismiss_seen";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Dismiss seen").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::HomeDismissSeen).await
+            {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -363,7 +534,9 @@ pub(super) async fn handle(
         RequestBody::HomeTurn { details } => {
             *kind = "home_turn";
             if details {
-                if let Some(error) = refuse_agent_caller(ctx, conn, "Home card details").await {
+                if let Some(error) =
+                    refuse_agent_caller(ctx, conn, OwnerAction::HomeTurnDetails).await
+                {
                     return Ok(Flow::Respond(Response::err(error)));
                 }
             }
@@ -382,7 +555,7 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeLater { request } => {
             *kind = "home_later";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Later").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::HomeLater).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -414,7 +587,9 @@ pub(super) async fn handle(
         }
         RequestBody::StartRecovery { recovery, target } => {
             *kind = "start_recovery";
-            if let Some(error) = Box::pin(refuse_agent_caller(ctx, conn, "Start recovery")).await {
+            if let Some(error) =
+                Box::pin(refuse_agent_caller(ctx, conn, OwnerAction::StartRecovery)).await
+            {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             if crate::worktree_change::local_node().as_deref() != Some(target.as_str()) {
@@ -431,7 +606,7 @@ pub(super) async fn handle(
             *kind = "start_failed";
             // The item's Retry replays the start it carries: only the
             // person's own tools (the CLI, the app, the dashboard) file it.
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Start failed").await {
+            if let Some(error) = refuse_agent_caller(ctx, conn, OwnerAction::StartFailed).await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match ctx.collaboration.report_start_failure(*report).await {
@@ -731,7 +906,7 @@ pub(super) async fn resolve_permission(
     if let Some(error) = Box::pin(refuse_agent_caller(
         ctx,
         conn,
-        "only the person can resolve provider permissions",
+        OwnerAction::ProviderPermission,
     ))
     .await
     {
@@ -756,7 +931,7 @@ async fn review_evidence_diff(
         if let Some(refusal) = Box::pin(refuse_agent_caller(
             ctx,
             conn,
-            "only the person opens a review diff on another host",
+            OwnerAction::ReviewDiffOnHost,
         ))
         .await
         {
@@ -830,12 +1005,8 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
     };
-    if let Some(refused) = Box::pin(refuse_agent_caller(
-        ctx,
-        conn,
-        "only the person keeps or closes questions on another host",
-    ))
-    .await
+    if let Some(refused) =
+        Box::pin(refuse_agent_caller(ctx, conn, OwnerAction::DecisionOnHost)).await
     {
         return Response::err(refused);
     }
@@ -851,39 +1022,154 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     response
 }
 
-/// Seen is the person's: refused when an agent asks.
-async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
-    Box::pin(refuse_agent_caller(ctx, conn, "seen"))
-        .await
-        .is_some()
+/// Every action only the person may take, as [`refuse_agent_caller`] checks
+/// it. A new one needs a tier in [`OwnerAction::over_ssh`] and a row in
+/// `caller_tests`; one whose check is dropped is a variant nothing builds,
+/// which clippy refuses. An IPC request that never asks is not caught.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerAction {
+    #[cfg(feature = "dashboard")]
+    HomeOlder,
+    DecisionOlder,
+    #[cfg(feature = "dashboard")]
+    HomeOutside,
+    DecisionOutside,
+    DecisionSeen,
+    DecisionDecline,
+    /// Keep, Seen and Close on another Fleet host.
+    DecisionOnHost,
+    #[cfg(feature = "dashboard")]
+    HomeTriage,
+    #[cfg(feature = "dashboard")]
+    HomeDismissSeen,
+    #[cfg(feature = "dashboard")]
+    HomeTurnDetails,
+    #[cfg(feature = "dashboard")]
+    HomeLater,
+    ReviewDiffOnHost,
+    StartRecovery,
+    StartFailed,
+    /// Any answer to a "did not start" item.
+    StartAnswer,
+    ProviderPermission,
+    #[cfg(feature = "dashboard")]
+    TrustedHubs,
 }
 
-/// Why this caller may not decide for the person over Fleet, if it may not.
+impl OwnerAction {
+    /// Whether it may come from an SSH terminal on macOS. Only an action on
+    /// one item that starts nothing, allows no tool call and changes no
+    /// trust: an agent can open such a terminal too.
+    #[allow(clippy::match_same_arms)] // the dashboard's own actions stand apart
+    fn over_ssh(self) -> OverSsh {
+        match self {
+            #[cfg(feature = "dashboard")]
+            Self::HomeOutside | Self::HomeTurnDetails | Self::HomeLater => OverSsh::Terminal,
+            Self::DecisionOutside
+            | Self::DecisionSeen
+            | Self::DecisionDecline
+            | Self::DecisionOnHost
+            | Self::ReviewDiffOnHost => OverSsh::Terminal,
+            #[cfg(feature = "dashboard")]
+            Self::HomeOlder | Self::HomeTriage | Self::HomeDismissSeen | Self::TrustedHubs => {
+                OverSsh::Refused
+            }
+            Self::DecisionOlder
+            | Self::StartRecovery
+            | Self::StartFailed
+            | Self::StartAnswer
+            | Self::ProviderPermission => OverSsh::Refused,
+        }
+    }
+
+    /// How a refusal names it.
+    #[allow(clippy::match_same_arms)] // one line per action
+    fn label(self) -> &'static str {
+        match self {
+            #[cfg(feature = "dashboard")]
+            Self::HomeOlder => "Bulk Older",
+            Self::DecisionOlder => "Bulk Older",
+            #[cfg(feature = "dashboard")]
+            Self::HomeOutside => "Waiting outside Tend",
+            Self::DecisionOutside => "Waiting outside Tend",
+            Self::DecisionSeen => "only the person marks an FYI seen",
+            Self::DecisionDecline => "only the person declines a question",
+            Self::DecisionOnHost => "only the person keeps or closes questions on another host",
+            #[cfg(feature = "dashboard")]
+            Self::HomeTriage => "Batch triage",
+            #[cfg(feature = "dashboard")]
+            Self::HomeDismissSeen => "Dismiss seen",
+            #[cfg(feature = "dashboard")]
+            Self::HomeTurnDetails => "Home card details",
+            #[cfg(feature = "dashboard")]
+            Self::HomeLater => "Later",
+            Self::ReviewDiffOnHost => "only the person opens a review diff on another host",
+            Self::StartRecovery => "Start recovery",
+            Self::StartFailed => "Start failed",
+            Self::StartAnswer => "Retry, Edit draft and Discard",
+            Self::ProviderPermission => "only the person can resolve provider permissions",
+            #[cfg(feature = "dashboard")]
+            Self::TrustedHubs => "only the person trusts or removes a Fleet hub",
+        }
+    }
+}
+
+/// Whether an action may come from an SSH terminal on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverSsh {
+    Refused,
+    Terminal,
+}
+
+/// Why this caller may not act for the person, if it may not. It stops an
+/// agent that acts for the person in passing, not one set on it: see
+/// [`crate::adapters::proc_ancestry::Caller`] for what it cannot tell.
 pub(super) async fn refuse_agent_caller(
     ctx: &ServerCtx,
     conn: &mut Conn,
-    action: &str,
+    action: OwnerAction,
 ) -> Option<String> {
-    let refused = || {
-        format!(
-            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
-        )
-    };
+    Box::pin(refuse_caller(ctx, conn, action)).await
+}
+
+async fn refuse_caller(ctx: &ServerCtx, conn: &mut Conn, action: OwnerAction) -> Option<String> {
+    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
     if caller_is_agent(ctx, conn).await {
-        return Some(refused());
+        return refusal(action, Some(Caller::Agent));
     }
     let Some(pid) = conn.collaboration_actor.caller_pid else {
         return Some("could not tell who is asking; use the dashboard".into());
     };
-    match tokio::task::spawn_blocking(move || {
-        crate::adapters::proc_ancestry::agent_in_ancestry(pid)
-    })
-    .await
-    {
-        Ok(Some(false)) => None,
-        Ok(Some(true)) => Some(refused()),
-        _ => Some("could not tell whether an agent runs this; use the dashboard".into()),
-    }
+    let caller = tokio::task::spawn_blocking(move || caller_in_ancestry(pid))
+        .await
+        .ok()
+        .flatten();
+    refusal(action, caller)
+}
+
+fn refusal(
+    action: OwnerAction,
+    caller: Option<crate::adapters::proc_ancestry::Caller>,
+) -> Option<String> {
+    use crate::adapters::proc_ancestry::Caller;
+    let why = match (caller, action.over_ssh()) {
+        (Some(Caller::Person), _) | (Some(Caller::PersonOverSsh), OverSsh::Terminal) => {
+            return None
+        }
+        (Some(Caller::PersonOverSsh | Caller::SshNoTerminal), OverSsh::Refused) => {
+            "not over SSH, where an agent looks the same as you; \
+             use the dashboard, or a terminal on this Mac itself"
+        }
+        (Some(Caller::SshNoTerminal), OverSsh::Terminal) => {
+            "this came over SSH without a terminal, where an agent looks the same as you; \
+             run it on this host in your own `ssh -t` session, or use the dashboard"
+        }
+        (Some(Caller::Agent), _) => {
+            "run this from your own terminal, not from an agent, or use the dashboard"
+        }
+        (None, _) => "could not tell whether an agent runs this; use the dashboard",
+    };
+    Some(format!("{}: {why}", action.label()))
 }
 
 async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Response {
@@ -1060,6 +1346,106 @@ async fn caller_is_agent(ctx: &ServerCtx, conn: &mut Conn) -> bool {
 }
 
 #[cfg(test)]
+mod caller_tests {
+    use super::{refusal, OverSsh, OwnerAction};
+    use crate::adapters::proc_ancestry::Caller;
+
+    /// The approved tier of each action, written out again on purpose: a
+    /// change in `over_ssh` alone fails, and a new action does not compile
+    /// until it is decided here too.
+    #[allow(clippy::match_same_arms)] // one line per action
+    fn approved(action: OwnerAction) -> OverSsh {
+        match action {
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeOlder => OverSsh::Refused,
+            OwnerAction::DecisionOlder => OverSsh::Refused,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeOutside => OverSsh::Terminal,
+            OwnerAction::DecisionOutside => OverSsh::Terminal,
+            OwnerAction::DecisionSeen => OverSsh::Terminal,
+            OwnerAction::DecisionDecline => OverSsh::Terminal,
+            OwnerAction::DecisionOnHost => OverSsh::Terminal,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeTriage => OverSsh::Refused,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeDismissSeen => OverSsh::Refused,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeTurnDetails => OverSsh::Terminal,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::HomeLater => OverSsh::Terminal,
+            OwnerAction::ReviewDiffOnHost => OverSsh::Terminal,
+            OwnerAction::StartRecovery => OverSsh::Refused,
+            OwnerAction::StartFailed => OverSsh::Refused,
+            OwnerAction::StartAnswer => OverSsh::Refused,
+            OwnerAction::ProviderPermission => OverSsh::Refused,
+            #[cfg(feature = "dashboard")]
+            OwnerAction::TrustedHubs => OverSsh::Refused,
+        }
+    }
+
+    const ALL: &[OwnerAction] = &[
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeOlder,
+        OwnerAction::DecisionOlder,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeOutside,
+        OwnerAction::DecisionOutside,
+        OwnerAction::DecisionSeen,
+        OwnerAction::DecisionDecline,
+        OwnerAction::DecisionOnHost,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeTriage,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeDismissSeen,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeTurnDetails,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::HomeLater,
+        OwnerAction::ReviewDiffOnHost,
+        OwnerAction::StartRecovery,
+        OwnerAction::StartFailed,
+        OwnerAction::StartAnswer,
+        OwnerAction::ProviderPermission,
+        #[cfg(feature = "dashboard")]
+        OwnerAction::TrustedHubs,
+    ];
+
+    #[test]
+    fn each_owner_action_keeps_its_approved_tier() {
+        for (index, action) in ALL.iter().copied().enumerate() {
+            assert_eq!(action as usize, index, "{action:?}: ALL skips an action");
+            assert_eq!(action.over_ssh(), approved(action), "{action:?}");
+            assert_eq!(refusal(action, Some(Caller::Person)), None);
+            assert_eq!(
+                refusal(action, Some(Caller::PersonOverSsh)).is_none(),
+                approved(action) == OverSsh::Terminal,
+                "{action:?}"
+            );
+            for caller in [Some(Caller::Agent), Some(Caller::SshNoTerminal), None] {
+                let refused = refusal(action, caller).unwrap();
+                assert!(refused.starts_with(action.label()), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_gives_the_reason_tendd_knows() {
+        let why = |action, caller| refusal(action, caller).unwrap();
+        let seen = OwnerAction::DecisionSeen;
+        let permission = OwnerAction::ProviderPermission;
+        assert!(why(seen, Some(Caller::Agent)).contains("not from an agent"));
+        assert!(why(seen, None).contains("could not tell"));
+        assert!(why(seen, Some(Caller::SshNoTerminal)).contains("`ssh -t`"));
+        // Where a terminal would not help either, it is not suggested.
+        for ssh in [Caller::SshNoTerminal, Caller::PersonOverSsh] {
+            let refused = why(permission, Some(ssh));
+            assert!(refused.contains("not over SSH"), "{refused}");
+            assert!(!refused.contains("ssh -t"), "{refused}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod capture_tests {
     /// A device's capture is redacted on the whole text before it is
     /// bounded: the front cut would otherwise keep only an id's last hex
@@ -1103,6 +1489,78 @@ mod relay_audit_tests {
         ] {
             assert!(!audit(body.clone()).decision_relay, "{body}");
         }
+    }
+
+    #[test]
+    fn only_a_console_queue_read_names_its_filter() {
+        use crate::collaboration::ExternalCards;
+        for (external, expected) in [
+            (None, ExternalCards::Include),
+            (Some("include"), ExternalCards::Include),
+            (Some("hide"), ExternalCards::Hide),
+            (Some("only"), ExternalCards::Only),
+            (Some("ordinary"), ExternalCards::Ordinary),
+        ] {
+            let mut body = serde_json::json!({ "kind": "decision_queue", "limit": 10 });
+            if let Some(external) = external {
+                body["external"] = external.into();
+            }
+            assert_eq!(audit(body.clone()).decision_filter, Some(expected));
+            // Without the console origin the read is not audited at all.
+            for origin in [
+                serde_json::Value::Null,
+                serde_json::json!({ "pane": "%1", "console": false }),
+            ] {
+                body["origin"] = origin;
+                let body: RequestBody = serde_json::from_value(body.clone()).unwrap();
+                assert!(decision_audit(&body).is_none(), "{body:?}");
+            }
+        }
+        let history = audit(serde_json::json!({
+            "kind": "decision_history", "limit": 10, "hide_external": true,
+        }));
+        assert_eq!(history.decision_filter, None);
+    }
+}
+
+#[cfg(test)]
+mod batch_cost_tests {
+    use super::{json_len, response_shares, split_oversized, Response, MAX_IPC_LINE_BYTES};
+
+    #[test]
+    fn shares_always_add_up_to_the_line() {
+        for (total, sizes, expected) in [
+            (100, vec![20, 30, 10], vec![60, 30, 10]),
+            // An older protocol's line can be shorter than its measured parts.
+            (35, vec![20, 30, 10], vec![0, 30, 5]),
+            (7, vec![3, 3], vec![4, 3]),
+        ] {
+            let shares = response_shares(total, &sizes);
+            assert_eq!(shares, expected);
+            assert_eq!(shares.iter().sum::<usize>(), total);
+        }
+        let value = serde_json::json!({"text": "한글\n\"", "n": [1, 2]});
+        assert_eq!(json_len(&value), serde_json::to_vec(&value).unwrap().len());
+    }
+
+    #[test]
+    fn only_a_batch_over_the_cap_is_split() {
+        let mut other = Response::ok();
+        assert!(!split_oversized(&mut other, MAX_IPC_LINE_BYTES + 1));
+        assert!(!other.decision_queues_split);
+        let mut batch = Response {
+            decision_queues: Some(Vec::new()),
+            ..Response::ok()
+        };
+        // The cap itself, newline included, is a line a client still reads.
+        assert!(!split_oversized(&mut batch, MAX_IPC_LINE_BYTES));
+        assert!(batch.decision_queues.is_some() && !batch.decision_queues_split);
+        assert!(split_oversized(&mut batch, MAX_IPC_LINE_BYTES + 1));
+        assert!(batch.ok && batch.decision_queues.is_none() && batch.decision_queues_split);
+        // A plain reply carries neither field.
+        let plain = serde_json::to_value(Response::ok()).unwrap();
+        assert!(plain.get("decision_queues").is_none());
+        assert!(plain.get("decision_queues_split").is_none());
     }
 }
 

@@ -865,9 +865,14 @@ enum MsgCmd {
     },
     /// Show who holds an open execute reservation: its recipient, status,
     /// age, reserved paths, whether the recipient is alive, and the revision
-    /// `release-hold` needs. Read-only; this host's operator only.
+    /// `release-hold` needs. With no request, list the reservations nothing
+    /// has happened on for a day, and how each can end; none is released for
+    /// its age. Read-only; this host's operator only.
     Hold {
-        request_id: String,
+        request_id: Option<String>,
+        /// How long without activity counts as stale, e.g. 90m, 24h, 7d.
+        #[arg(long, default_value = "24h", conflicts_with = "request_id")]
+        older_than: String,
         #[arg(long)]
         json: bool,
     },
@@ -1396,7 +1401,31 @@ fn parse_args() -> Args {
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
+/// Leave quietly when the reader of stdout has gone (`tend agents --json |
+/// head`). `println!` panics there, which showed a Rust panic for an ordinary
+/// pipeline. The exit code is the one a shell gives a tool that SIGPIPE ends.
+fn exit_quietly_on_closed_stdout() {
+    const SIGPIPE_EXIT: i32 = 128 + 13;
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| is_closed_stdout(message)) {
+            std::process::exit(SIGPIPE_EXIT);
+        }
+        default(info);
+    }));
+}
+
+/// The standard library's own message for a failed `println!`; it offers no
+/// typed error. Any other failure (a full disk) still shows.
+fn is_closed_stdout(panic: &str) -> bool {
+    panic
+        .strip_prefix("failed printing to stdout: ")
+        .is_some_and(|error| error.starts_with("Broken pipe"))
+}
+
 fn main() -> Result<()> {
+    exit_quietly_on_closed_stdout();
     let args = parse_args();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if matches!(args.cmd, Some(Cmd::Mcp)) {

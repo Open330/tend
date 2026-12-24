@@ -225,6 +225,16 @@ pub(super) enum RequestBody {
         #[serde(default)]
         relay: bool,
     },
+    /// Two or three filters' `decision_queue` reads for `tend relay`, from
+    /// one registry snapshot ([`DECISION_QUEUE_BATCH_CAPABILITY`]). The
+    /// operator console only; each read is audited as its own relay-tagged
+    /// `decision_queue` read. Checked by
+    /// [`crate::fleet::validate_decision_batch`] under the first read's id.
+    DecisionQueues {
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        reads: Vec<crate::fleet::DecisionQueueBatchRead>,
+    },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).
     DecisionHistory {
@@ -1367,6 +1377,12 @@ pub(super) enum RequestBody {
         origin: CollaborationOrigin,
         request_id: String,
     },
+    /// Review every open execute reservation with no activity for this long
+    /// (`tend msg hold` with no request). Operator console origin only.
+    CollaborationHoldList {
+        origin: CollaborationOrigin,
+        older_than_secs: u64,
+    },
     /// Preview or commit the release of one reviewed execute reservation
     /// (`tend msg release-hold`); a commit needs the preview's revision.
     CollaborationHoldRelease {
@@ -1578,6 +1594,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
     collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
+    collaboration::hold_review::HOLD_LIST_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_peek",
@@ -1624,6 +1641,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
     crate::decision_queue::DECISION_ORDINARY_CAPABILITY,
+    DECISION_QUEUE_BATCH_CAPABILITY,
     crate::decision_queue::DEVICE_DECISIONS_CAPABILITY,
     collaboration::AGENT_PUBLIC_VIEW_CAPABILITY,
     collaboration::redact::DEVICE_REDACTION_CAPABILITY,
@@ -1704,6 +1722,10 @@ pub const DAEMON_BOOT_ID_CAPABILITY: &str = "daemon_boot_id_v1";
 /// The daemon serves `collaboration_expire_quiet_group` and keys quiet
 /// notices in expiry summaries (`ExpireSample::recipient_key`).
 pub const QUIET_GROUP_EXPIRE_CAPABILITY: &str = "collaboration_expire_quiet_group_v1";
+
+/// The daemon serves `decision_queues`: several filters' queue reads for
+/// `tend relay` in one request.
+pub const DECISION_QUEUE_BATCH_CAPABILITY: &str = "decision_queue_batch_v1";
 
 /// A random identity drawn once per daemon process image.
 ///
@@ -1862,6 +1884,8 @@ pub struct Response {
     pub collaboration_expire_summary: Option<collaboration::ExpireSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_hold: Option<collaboration::hold_review::HoldReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_holds: Option<collaboration::hold_review::StaleHolds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_plan: Option<collaboration::WorkerDrainPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1965,6 +1989,14 @@ pub struct Response {
     /// was left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decision_queue_unchanged: bool,
+    /// `decision_queue_batch_v1`: each read's own outcome, in request order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_queues: Option<Vec<crate::fleet::DecisionQueueBatchResult>>,
+    /// `decision_queue_batch_v1`: the results together exceed one IPC line,
+    /// so none were sent; the caller reads each filter on its own. Set for
+    /// no other reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_queues_split: bool,
     #[cfg(feature = "dashboard")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
@@ -2112,6 +2144,7 @@ impl Response {
             collaboration_health: None,
             collaboration_expire_summary: None,
             collaboration_hold: None,
+            collaboration_holds: None,
             worker_drain_plan: None,
             worker_drain_acquire: None,
             worker_drain_token: None,
@@ -2149,6 +2182,8 @@ impl Response {
             decision_queue: None,
             decision_queue_token: None,
             decision_queue_unchanged: false,
+            decision_queues: None,
+            decision_queues_split: false,
             #[cfg(feature = "dashboard")]
             home_turn: None,
             home_older: None,

@@ -30,7 +30,7 @@ httparse = "1"
 [target.'cfg(windows)'.dependencies]
 # The shell: event loop and window, WebView2, the notification-area icon,
 # toasts through the WinRT projection (safe calls), and HKCU registry.
-tao = "0.34"
+tao = "0.37.2"
 wry = "0.53"
 tray-icon = "0.21"
 winreg = "0.55"
