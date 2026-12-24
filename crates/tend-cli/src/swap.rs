@@ -73,7 +73,7 @@ pub struct Args {
     /// Round-robin the agents over every account with quota left.
     #[arg(long)]
     spread: bool,
-    /// Also stop agents that are mid-turn.
+    /// Also stop agents that are mid-turn or have background work running.
     #[arg(long)]
     force: bool,
     /// Wait for busy/recently active targets to become idle (daemon jobs only).
