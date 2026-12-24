@@ -16,6 +16,7 @@
 mod chat_cursor;
 
 use super::DeviceAuth;
+use crate::config::MAX_KNOWN_PROJECTS;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
 use crate::work_control::{WorkUpError, WorkUpRequest};
@@ -632,13 +633,11 @@ async fn capture_for(
 /// Longest request text a device may send, in bytes.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Most project folders one work-options answer lists; `projects_truncated`
-/// says when the host has more, and `q` finds one among all of them.
+/// says when the host has more, and `q` finds one among all of them. A
+/// start is checked against all [`MAX_KNOWN_PROJECTS`], not only the ones
+/// one answer listed, so a folder past the first page is never refused for
+/// being listed late.
 const MAX_PROJECTS: usize = 12;
-/// Most folders a start may choose from on one host: every folder registered
-/// for work there or used by one of its agents now, up to this many. A start
-/// is checked against all of them, not only the ones one answer listed, so a
-/// folder past the first page is never refused for being listed late.
-const MAX_KNOWN_PROJECTS: usize = 512;
 /// Longest folder search a device may send, in bytes.
 const MAX_QUERY_BYTES: usize = 200;
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);

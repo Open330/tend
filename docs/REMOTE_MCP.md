@@ -113,7 +113,10 @@ folder's session. Now:
   for work on that host, then folders its agents use now, newest first, up
   to 512); `list_work_options` shows 12 of them. A path no agent uses and no
   one registered is still refused: widening the page never lets a remote
-  caller name an arbitrary folder.
+  caller name an arbitrary folder. A remote host reports its own registered
+  folders, and an older tend there reports only the first 12 of them: until
+  that host is upgraded, a later one is neither found nor accepted (unless
+  an agent uses it now), and `projects_total` does not count it.
 - **Search instead of guessing.** `projects_truncated: true` says the host
   has more folders than listed (`projects_total`). `list_work_options` with
   `query` (case ignored) returns the folders whose path is it, whose last

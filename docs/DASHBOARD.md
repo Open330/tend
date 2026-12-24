@@ -1008,6 +1008,9 @@ control-mode Fleet host, set `work_projects` in the config used by the
 host's `tend work options --json`. The dashboard host's
 `allow_work_start` setting controls whether phones can launch. Phone team
 launches also need a configured pipeline on the selected host.
+A Fleet host reports up to 512 registered folders (fewer when their paths
+are extremely long); an older tend on that host reports only the first 12,
+so upgrade it to use the rest.
 Registered folders appear first in the project picker, followed by
 folders discovered from existing agents. If the list is empty, use
 **Refresh projects** in the phone's task composer after registering a folder.

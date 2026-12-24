@@ -1360,6 +1360,12 @@ pub struct DashboardTomlConfig {
     pub remote_mcp: Option<bool>,
 }
 
+/// Most folders one host offers for new work: those registered in
+/// `[dashboard] work_projects`, then those its agents use. Shared by what a
+/// host reports (`tend work options --json`) and what the dashboard accepts,
+/// so a registered folder is never cut on the way.
+pub const MAX_KNOWN_PROJECTS: usize = 512;
+
 impl DashboardTomlConfig {
     /// Only existing, absolute directories become launch choices. Resolve them
     /// on the host whose operator registered them.
