@@ -21,6 +21,11 @@ use tend::work_presets::{self, PRESET_NAMES};
 /// Longest skill summary `options` reports, in characters.
 const SKILL_SUMMARY_CHARS: usize = 120;
 
+/// Most bytes of registered folders `options` reports. A Fleet host's answer
+/// over `MAX_WORK_COMMAND_OUTPUT_BYTES` is refused whole, pipelines
+/// included, so very long paths may only take part of it.
+const WORK_PROJECTS_BYTES: usize = tend::work_control::MAX_WORK_COMMAND_OUTPUT_BYTES / 2;
+
 #[derive(Debug, clap::Args)]
 pub struct OptionsArgs {
     /// Emit JSON for GUI launchers.
@@ -222,12 +227,25 @@ pub fn options(config: &Config, config_path: &Path, host_boot_id: Option<&str>) 
             .collect(),
         presets: preset_options(),
         ticket_agent: config.ticket.agent.clone(),
-        work_projects: tend::config::DashboardTomlConfig::approved_work_projects(
+        work_projects: listed_projects(tend::config::DashboardTomlConfig::approved_work_projects(
             &config.dashboard.work_projects,
-        )
-        .take(12)
-        .collect(),
+        )),
     }
+}
+
+/// The registered folders `options` reports, in config order: as many as the
+/// dashboard accepts, and no more bytes than [`WORK_PROJECTS_BYTES`].
+fn listed_projects(paths: impl Iterator<Item = String>) -> Vec<String> {
+    let mut bytes = 0_usize;
+    paths
+        .take(tend::config::MAX_KNOWN_PROJECTS)
+        .take_while(|path| {
+            // As written: escapes count.
+            let written = serde_json::to_string(path).map_or(path.len(), |json| json.len());
+            bytes = bytes.saturating_add(written);
+            bytes <= WORK_PROJECTS_BYTES
+        })
+        .collect()
 }
 
 /// The built-in presets in the same shape `options` uses for pipelines.
@@ -762,6 +780,42 @@ after = ['plan']
         let options = options(&config, &directory.path().join("config.toml"), None);
         let json = serde_json::to_value(options).unwrap();
         assert_eq!(json["work_projects"], serde_json::json!([project]));
+    }
+
+    /// Only the first twelve were reported, so the dashboard refused a
+    /// remote host's thirteenth registered folder and never found it.
+    #[test]
+    fn options_report_every_registered_folder_past_the_first_twelve() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folders: Vec<_> = (0..14).map(|n| root.join(format!("site-{n:02}"))).collect();
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut config = Config::default();
+        config.dashboard.work_projects.clone_from(&folders);
+
+        let options = options(&config, &root.join("config.toml"), None);
+        let json = serde_json::to_value(options).unwrap();
+        assert_eq!(json["work_projects"], serde_json::json!(folders));
+    }
+
+    #[test]
+    fn listed_projects_stay_within_the_shared_limit_and_the_output_cap() {
+        let limit = tend::config::MAX_KNOWN_PROJECTS;
+        let many: Vec<String> = (0..limit + 5).map(|n| format!("/w/{n}")).collect();
+        assert_eq!(listed_projects(many.iter().cloned()), many[..limit]);
+
+        // The longest paths a system allows, every byte escaped: cut short,
+        // in order, and the answer stays well under what the relay accepts.
+        let long: Vec<String> = (0..limit)
+            .map(|n| format!("/{n}{}", "\"".repeat(4000)))
+            .collect();
+        let listed = listed_projects(long.iter().cloned());
+        assert!(!listed.is_empty() && listed.len() < limit);
+        assert_eq!(listed, long[..listed.len()]);
+        let written = serde_json::to_string_pretty(&listed).unwrap();
+        assert!(written.len() < tend::work_control::MAX_WORK_COMMAND_OUTPUT_BYTES * 3 / 4);
     }
 
     #[test]

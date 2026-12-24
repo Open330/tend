@@ -778,6 +778,24 @@ pub(super) fn work_options(options: &Value, page: Page) -> Value {
     if not_listable > 0 {
         out["not_listable"] = json!(not_listable);
     }
+    // How the folders were cut: the host's count, whether it has more than
+    // listed (or a folder did not fit here), and a search's own counts.
+    let shown = out["projects"].as_array().map_or(0, Vec::len);
+    if let Some(total) = options.get("projects_total").and_then(Value::as_u64) {
+        out["projects_total"] = json!(total);
+    }
+    let cut = options.get("projects_truncated").and_then(Value::as_bool) == Some(true)
+        || shown < all_projects.len();
+    if options.get("projects_truncated").is_some() || cut {
+        out["projects_truncated"] = json!(cut);
+    }
+    if let Some(query) = options.get("projects_query").and_then(Value::as_str) {
+        out["projects_query"] = json!(query);
+        out["projects_matched"] = options
+            .get("projects_matched")
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
     if end < pipelines.len() {
         out["truncated"] = json!(true);
         out["next_cursor"] = json!(cursor(end));

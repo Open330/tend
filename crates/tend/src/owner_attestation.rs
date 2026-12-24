@@ -2,13 +2,15 @@
 //! dashboard (the Fleet **hub**) that authenticated the device, and verified
 //! by the target host's daemon against a hub key the person enrolled there.
 //!
-//! See `docs/design/paired-device-provenance.md`. Only two in-process
-//! dashboard paths sign ([`HubKey::sign`]): the device follow-up hand-off and
-//! the device decision route. No IPC request, MCP tool, CLI command, relay
-//! request or Fleet operation signs or returns the key; the Fleet manager and
-//! the relay only carry an already-signed [`Attestation`]. A daemon verifies
-//! one only in its dedicated attested requests, and records the result in
-//! daemon-set fields ([`VerifiedOwner`]) that no request input can carry.
+//! See `docs/design/paired-device-provenance.md`. Only three in-process
+//! dashboard paths sign: the device follow-up hand-off and the device decision
+//! route ([`HubKey::sign`]), and a person's Seen or "waiting outside" on
+//! another host's card ([`HubKey::sign_person`], [`person`]). No IPC request,
+//! MCP tool, CLI command, relay request or Fleet operation signs or returns the
+//! key; the Fleet manager and the relay only carry an already-signed
+//! [`Attestation`]. A daemon verifies one only in its dedicated attested
+//! requests, and records the result in daemon-set fields ([`VerifiedOwner`],
+//! the audit's `attested`) that no request input can carry.
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -18,6 +20,8 @@ use time::OffsetDateTime;
 
 use crate::collaboration::{ApprovalDecision, NewRequest, RequestStatus};
 use crate::fleet::NodeId;
+
+pub mod person;
 
 /// The daemon verifies attested follow-ups on its socket.
 pub const DAEMON_FOLLOWUP_CAPABILITY: &str = "owner_followup_attested_v1";
@@ -398,7 +402,7 @@ pub fn plausible_public_key(value: &str) -> bool {
 // Signing and verification (the daemon and its dashboard only).
 
 #[cfg(feature = "dashboard")]
-pub use crypto::{valid_public_key, verify, HubKey};
+pub use crypto::{valid_public_key, verify, verify_person, HubKey};
 
 /// A follow-up as an attested operation carries it: only what the hub
 /// signed. The target builds the request ([`followup_request`]).
@@ -500,6 +504,7 @@ pub fn check_approval(claims: &Claims, input: &ApprovalInput) -> Result<(), Stri
 
 #[cfg(feature = "dashboard")]
 mod crypto {
+    use super::person::PersonClaims;
     use super::{
         Attestation, Claims, TrustPaths, TrustedHubs, VerifiedOwner, CLOCK_SKEW_SECS,
         MAX_LIFETIME_SECS, MAX_PAYLOAD_BYTES, REFUSED, VERSION,
@@ -582,6 +587,15 @@ mod crypto {
 
         #[must_use]
         pub fn sign(&self, claims: &Claims) -> Attestation {
+            self.seal(claims)
+        }
+
+        #[must_use]
+        pub fn sign_person(&self, claims: &PersonClaims) -> Attestation {
+            self.seal(claims)
+        }
+
+        fn seal(&self, claims: &impl serde::Serialize) -> Attestation {
             let payload = serde_json::to_vec(claims).expect("claims serialize");
             let signature: Signature = self.key.sign(&payload);
             Attestation {
@@ -633,15 +647,71 @@ mod crypto {
         VerifyingKey::from_sec1_bytes(&bytes).ok()
     }
 
-    /// Check the envelope, the signature under a trusted hub's key (or this
-    /// host's own), the audience and the validity window. The caller then
-    /// checks the operation's bindings ([`super::check_followup`],
+    /// What every kind of claims says about its issuer, audience and window.
+    struct Bounds<'a> {
+        v: u32,
+        issuer: &'a NodeId,
+        audience: &'a NodeId,
+        iat: i64,
+        exp: i64,
+    }
+
+    /// [`open`] a follow-up or approval. The caller then checks the
+    /// operation's bindings ([`super::check_followup`],
     /// [`super::check_approval`]) before it commits anything.
     pub fn verify(
         attestation: &Attestation,
         paths: &TrustPaths,
         now: OffsetDateTime,
     ) -> Result<(Claims, VerifiedOwner), String> {
+        let claims: Claims = open(attestation, paths, now, |claims: &Claims| Bounds {
+            v: claims.v,
+            issuer: &claims.issuer_node,
+            audience: &claims.audience_node,
+            iat: claims.iat,
+            exp: claims.exp,
+        })?;
+        if claims.scope != "operate" {
+            return Err(format!("{REFUSED}the device does not hold operate"));
+        }
+        let verified = VerifiedOwner::from_claims(&claims, claims.request_id.clone(), now);
+        Ok((claims, verified))
+    }
+
+    /// [`open`] a person's Seen or "waiting outside". The caller then checks
+    /// the action ([`super::person::check`]) and spends the id
+    /// ([`super::person::SpentIds::spend`]) before it commits anything.
+    ///
+    /// This host's own dashboard changes its own cards directly and never
+    /// signs for them, so its own key is refused here: only an enrolled hub
+    /// speaks for a person.
+    pub fn verify_person(
+        attestation: &Attestation,
+        paths: &TrustPaths,
+        now: OffsetDateTime,
+    ) -> Result<PersonClaims, String> {
+        let claims = open(attestation, paths, now, |claims: &PersonClaims| Bounds {
+            v: claims.v,
+            issuer: &claims.issuer_node,
+            audience: &claims.audience_node,
+            iat: claims.iat,
+            exp: claims.exp,
+        })?;
+        // `open` checked that the audience is this host.
+        if claims.issuer_node == claims.audience_node {
+            return Err(format!("{REFUSED}a host does not sign for its own cards"));
+        }
+        Ok(claims)
+    }
+
+    /// Check the envelope, the signature under a trusted hub's key (or this
+    /// host's own), the audience and the validity window.
+    fn open<T: serde::de::DeserializeOwned>(
+        attestation: &Attestation,
+        paths: &TrustPaths,
+        now: OffsetDateTime,
+        bounds: impl Fn(&T) -> Bounds<'_>,
+    ) -> Result<T, String> {
         if attestation.v != VERSION {
             return Err(format!("{REFUSED}unsupported version {}", attestation.v));
         }
@@ -654,17 +724,18 @@ mod crypto {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(format!("{REFUSED}it is too large"));
         }
-        let claims: Claims = serde_json::from_slice(&payload)
+        let parsed: T = serde_json::from_slice(&payload)
             .map_err(|_| format!("{REFUSED}its claims do not parse"))?;
+        let claims = bounds(&parsed);
         if claims.v != VERSION {
             return Err(format!("{REFUSED}unsupported claims version {}", claims.v));
         }
         let own = crate::fleet::load_or_create_node_id(&paths.node_id)
             .map_err(|error| format!("{REFUSED}this host has no node id ({error})"))?;
-        if claims.audience_node != own {
+        if *claims.audience != own {
             return Err(format!("{REFUSED}it is for another host"));
         }
-        let public_key = trusted_key(&claims.issuer_node, &own, paths)?;
+        let public_key = trusted_key(claims.issuer, &own, paths)?;
         let key = key_of(&public_key)
             .ok_or_else(|| format!("{REFUSED}the trusted key for that hub is not valid"))?;
         let signature = URL_SAFE_NO_PAD
@@ -688,11 +759,7 @@ mod crypto {
         if at > claims.exp.saturating_add(CLOCK_SKEW_SECS) {
             return Err(format!("{REFUSED}it expired"));
         }
-        if claims.scope != "operate" {
-            return Err(format!("{REFUSED}the device does not hold operate"));
-        }
-        let verified = VerifiedOwner::from_claims(&claims, claims.request_id.clone(), now);
-        Ok((claims, verified))
+        Ok(parsed)
     }
 
     /// The issuer's key: an enrolled hub, or this host's own dashboard key
@@ -963,6 +1030,79 @@ mod tests {
         let mut later = verified.clone();
         later.verified_at += time::Duration::seconds(30);
         assert_eq!(later, verified);
+    }
+
+    fn seen() -> person::PersonAction {
+        person::PersonAction::Seen {
+            request_id: "req_1".into(),
+            surface: "web".into(),
+        }
+    }
+
+    fn person_claims(f: &Fixture, at: i64) -> person::PersonClaims {
+        person::PersonClaims {
+            v: VERSION,
+            op: person::PersonOp::Cleanup,
+            jti: uuid::Uuid::new_v4().to_string(),
+            issuer_node: f.hub_node.clone(),
+            issuer_label: "hub".into(),
+            audience_node: f.own.clone(),
+            iat: at,
+            exp: at + LIFETIME_SECS,
+            kind: person::PersonActionKind::Seen,
+            credential: crate::collaboration::ApprovalCredential::OperatorSession,
+            actor: "web:operator".into(),
+            device_id: None,
+            scope: None,
+            action_sha256: content_digest(&seen().encode()),
+        }
+    }
+
+    /// Follow-ups take this host's own key; a person's action needs a hub
+    /// enrolled here.
+    #[test]
+    fn a_persons_action_needs_an_enrolled_hub_not_this_hosts_own_key() {
+        let f = fixture();
+        let at = now().unix_timestamp();
+        let good = person_claims(&f, at);
+        assert!(verify_person(&f.hub.sign_person(&good), &f.paths, now()).is_ok());
+
+        let own_key = HubKey::load_or_create(&f.paths).unwrap();
+        let mut own = good;
+        own.issuer_node = f.own.clone();
+        let error = verify_person(&own_key.sign_person(&own), &f.paths, now()).unwrap_err();
+        assert!(error.contains("does not sign for its own cards"), "{error}");
+        // The existing operations are unchanged.
+        let mut followup = claims(&f, &input(), at);
+        followup.issuer_node = f.own.clone();
+        assert!(verify(&own_key.sign(&followup), &f.paths, now()).is_ok());
+    }
+
+    #[test]
+    fn a_followup_and_a_persons_action_never_read_as_each_other() {
+        let f = fixture();
+        let at = now().unix_timestamp();
+        let followup = f.hub.sign(&claims(&f, &input(), at));
+        let error = verify_person(&followup, &f.paths, now()).unwrap_err();
+        assert!(error.contains("claims do not parse"), "{error}");
+        let cleanup = f.hub.sign_person(&person_claims(&f, at));
+        let error = verify(&cleanup, &f.paths, now()).unwrap_err();
+        assert!(error.contains("claims do not parse"), "{error}");
+    }
+
+    #[test]
+    fn an_attestation_from_the_future_is_refused_beyond_the_clock_skew() {
+        let f = fixture();
+        let now = now();
+        let at = now.unix_timestamp();
+        let within = person_claims(&f, at + CLOCK_SKEW_SECS);
+        assert!(verify_person(&f.hub.sign_person(&within), &f.paths, now).is_ok());
+        let beyond = person_claims(&f, at + CLOCK_SKEW_SECS + 1);
+        let error = verify_person(&f.hub.sign_person(&beyond), &f.paths, now).unwrap_err();
+        assert!(error.contains("issued in the future"), "{error}");
+        let beyond = claims(&f, &input(), at + CLOCK_SKEW_SECS + 1);
+        let error = verify(&f.hub.sign(&beyond), &f.paths, now).unwrap_err();
+        assert!(error.contains("issued in the future"), "{error}");
     }
 
     #[test]

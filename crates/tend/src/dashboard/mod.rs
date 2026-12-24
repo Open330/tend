@@ -56,6 +56,10 @@ pub mod pane_scan;
 #[cfg(feature = "dashboard")]
 mod pane_stream;
 #[cfg(feature = "dashboard")]
+pub(crate) mod person_sign;
+#[cfg(all(test, feature = "dashboard"))]
+mod person_sign_tests;
+#[cfg(feature = "dashboard")]
 mod push;
 #[cfg(feature = "dashboard")]
 mod remote_mcp;

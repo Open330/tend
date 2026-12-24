@@ -54,7 +54,7 @@ async fn respond(ctx: &ServerCtx, conn: &mut Conn, body: RequestBody) -> Respons
     if let Some(refused) = Box::pin(super::decisions::refuse_agent_caller(
         ctx,
         conn,
-        "only the person trusts or removes a Fleet hub",
+        super::decisions::OwnerAction::TrustedHubs,
     ))
     .await
     {

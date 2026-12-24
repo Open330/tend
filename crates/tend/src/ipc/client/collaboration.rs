@@ -446,6 +446,30 @@ impl Client {
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// `person_cleanup_attested_v1`: hand a hub-signed Seen or "waiting
+    /// outside" to this daemon. The Seen mark comes back for a Seen.
+    pub async fn person_cleanup_attested(
+        &self,
+        origin: &CollaborationOrigin,
+        action: &str,
+        attestation: &crate::owner_attestation::Attestation,
+    ) -> Result<Option<crate::collaboration::fyi::SeenOutcome>, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "person_cleanup_attested",
+            "origin": origin,
+            "action": action,
+            "attestation": attestation,
+        });
+        let resp = self.call_checked(&req).await?;
+        match resp.get("decision_seen") {
+            Some(seen) if !seen.is_null() => serde_json::from_value(seen.clone())
+                .map(Some)
+                .map_err(RuntimeError::Json),
+            _ => Ok(None),
+        }
+    }
+
     /// Ask for turn-boundary offers of user-authorized work for `origin`.
     /// Nothing is claimed; the recipient model claims each offer by id.
     pub async fn collaboration_turn_boundary_offer(
@@ -1273,6 +1297,30 @@ impl Client {
             .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_hold_review","origin":origin,"request_id":request_id}))
             .await?;
         serde_json::from_value(response["collaboration_hold"].clone()).map_err(RuntimeError::Json)
+    }
+
+    /// `tend msg hold` with no request: every open execute reservation with
+    /// no activity for `older_than_secs`. `None` when the daemon predates
+    /// the list.
+    pub async fn collaboration_stale_holds(
+        &self,
+        origin: &CollaborationOrigin,
+        older_than_secs: u64,
+    ) -> Result<Option<collaboration::hold_review::StaleHolds>, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == collaboration::hold_review::HOLD_LIST_CAPABILITY)
+        {
+            return Ok(None);
+        }
+        let response = self
+            .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_hold_list","origin":origin,"older_than_secs":older_than_secs}))
+            .await?;
+        serde_json::from_value(response["collaboration_holds"].clone())
+            .map(Some)
+            .map_err(RuntimeError::Json)
     }
 
     /// `tend msg release-hold`: preview, or commit with the preview's
