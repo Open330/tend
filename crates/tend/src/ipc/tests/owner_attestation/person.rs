@@ -388,6 +388,16 @@ impl std::io::Write for Captured {
 /// One line for each refused request, with nothing the caller wrote.
 #[tokio::test]
 async fn a_refused_attestation_is_logged_in_fixed_words() {
+    let host = Host::start().await;
+    let action = seen("req_planted");
+    let mut signed = claims(&host.trust, &action);
+    signed.issuer_node = serde_json::from_value(serde_json::json!("planted\nline")).unwrap();
+    let attestation = host.trust.hub.sign_person(&signed);
+    // `tracing` caches whether a log line is wanted when it is first reached.
+    // Reached first by a parallel test with no subscriber, it would stay off
+    // here, so reach it before this subscriber exists: a new one refreshes it.
+    host.send(&action.encode(), &attestation).await.unwrap_err();
+
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -396,11 +406,6 @@ async fn a_refused_attestation_is_logged_in_fixed_words() {
         .with_ansi(false)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let host = Host::start().await;
-    let action = seen("req_planted");
-    let mut signed = claims(&host.trust, &action);
-    signed.issuer_node = serde_json::from_value(serde_json::json!("planted\nline")).unwrap();
-    let attestation = host.trust.hub.sign_person(&signed);
     for _ in 0..2 {
         let error = host.send(&action.encode(), &attestation).await.unwrap_err();
         assert!(error.contains("does not trust hub"), "{error}");
