@@ -46,6 +46,10 @@ pub const HOLD_LIST_CAPABILITY: &str = "collaboration_hold_list_v1";
 /// Most reviews one list carries; the counts cover every stale hold.
 const MAX_LISTED: usize = 20;
 
+/// What to do when the recipient is not there and Tend still cannot tell:
+/// waiting alone may never settle it (`subject_check::present_state`).
+const STILL_UNKNOWN: &str = "If the recipient is not there, review the hold again in a few minutes. It can stay unknown, and cannot be released, while an agent Tend has no session for runs on this host: give that agent a prompt or close it, then review again";
+
 /// Whether the holder's recipient is still there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -160,25 +164,25 @@ impl HoldReview {
         if self.wake_in_flight {
             return match &self.liveness {
                 HolderLiveness::Gone { .. } => format!(
-                    "a wake to it was started and is not confirmed, so it cannot be released while that stays open; look at it with `tend msg list --request-id {id} --full`"
+                    "a wake to it was started and is not confirmed, so it cannot be released while that stays open, and Tend has no command that ends it: resume the recipient's session and have it reply to {id}"
                 ),
                 _ => format!(
-                    "a wake to it was started and is not confirmed: open the recipient's pane and, if it is there, ask it to reply to {id}"
+                    "a wake to it was started and is not confirmed: open the recipient's pane and ask it to reply to {id}; if it is not there, resume its session first"
                 ),
             };
         }
         match &self.liveness {
             HolderLiveness::Alive if self.status == RequestStatus::Queued => format!(
-                "ask the recipient to claim it, or have its sender cancel it (`tend msg cancel {id}`)"
+                "ask the recipient to claim and answer it, or have the session that sent it cancel it (`tend msg cancel {id}`, refused from anywhere else)"
             ),
             HolderLiveness::Alive => format!(
                 "open the recipient's pane and ask it to reply to {id} (completed, blocked or declined); only that ends the hold while it is alive"
             ),
             HolderLiveness::Unknown if self.status == RequestStatus::Queued => format!(
-                "nobody claimed it: its sender can cancel it (`tend msg cancel {id}`), or look at the recipient's pane and ask it to claim it"
+                "nobody claimed it: the session that sent it can cancel it (`tend msg cancel {id}`, refused from anywhere else), or look at the recipient's pane and ask it to claim and answer it. {STILL_UNKNOWN}"
             ),
             HolderLiveness::Unknown => format!(
-                "look at the recipient's pane: if it still works there, ask it to reply to {id}; if it is closed, review the hold again once tend has seen that"
+                "look at the recipient's pane: if it still works there, ask it to reply to {id}. {STILL_UNKNOWN}"
             ),
             HolderLiveness::Gone { .. } if !self.open_follow_on.is_empty() => format!(
                 "end its open follow-on work first: {}",
@@ -575,7 +579,13 @@ impl CollaborationStore {
             ..StaleHolds::default()
         };
         for request in requests.values().filter(|request| {
-            (now - super::request_latest_activity(request)).whole_seconds() >= age
+            // Either way: activity dated far ahead (the clock was set back)
+            // says nothing recent happened, and would hide the hold until
+            // then. Less than `age` ahead counts as recent.
+            (now - super::request_latest_activity(request))
+                .whole_seconds()
+                .abs()
+                >= age
                 && is_hold(request)
         }) {
             list.total += 1;
@@ -946,7 +956,11 @@ mod tests {
         );
         assert!(alive.holds.iter().all(|hold| hold.release.is_none()));
         assert!(alive.holds[0].next_step().contains("ask it to reply"));
-        assert!(alive.holds[2].next_step().contains("tend msg cancel"));
+        // Claiming alone ends nothing, and only the sender's session cancels.
+        let queued = alive.holds[2].next_step();
+        assert!(queued.contains("claim and answer it"), "{queued}");
+        assert!(queued.contains("tend msg cancel"), "{queued}");
+        assert!(queued.contains("refused from anywhere else"), "{queued}");
 
         let left = store.stale_holds(DAY, &gone()).await.unwrap();
         assert_eq!((left.total, left.gone), (3, 3));
@@ -964,6 +978,10 @@ mod tests {
         assert!(unknown.holds.iter().all(|hold| hold.release.is_none()));
         assert!(unknown.holds[0].next_step().contains("look at"));
         assert!(unknown.holds[2].next_step().contains("tend msg cancel"));
+        // Neither ends once both sides are gone: it says what settles it.
+        for hold in &unknown.holds {
+            assert!(hold.next_step().contains(STILL_UNKNOWN), "{hold:?}");
+        }
 
         // A closed launch is never established gone; its way out is retire.
         let mut launch = unknown.holds[2].clone();
@@ -975,12 +993,56 @@ mod tests {
         let mut woken = left.holds[0].clone();
         woken.wake_in_flight = true;
         assert!(woken.next_step().contains("cannot be released while"));
+        assert!(woken.next_step().contains("resume the recipient's session"));
         woken.liveness = HolderLiveness::Alive;
         assert!(woken.next_step().contains("ask it to reply"));
 
         assert_eq!(store.stale_holds(0, &gone()).await.unwrap().total, 4);
         assert_eq!(store.stale_holds(30 * DAY, &gone()).await.unwrap().total, 0);
         assert_eq!(*store.requests.read().await, before, "nothing changed");
+    }
+
+    /// More holds than one list carries, some dated ahead of the clock.
+    #[tokio::test]
+    async fn a_cut_list_counts_every_hold_and_a_date_far_ahead_hides_none() {
+        const DAY: u64 = 86_400;
+        let fx = fixture();
+        let store = load(&fx.db).await;
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let now = OffsetDateTime::now_utc();
+        let mut rows = Vec::new();
+        for n in 0..=MAX_LISTED {
+            // The same request again within a while is the same row.
+            let new = NewRequest {
+                body: format!("edit {n}"),
+                ..task()
+            };
+            let request = store
+                .create(lead.clone(), holder.clone(), new)
+                .await
+                .unwrap();
+            let mut row = get(&store, &request.id).await;
+            row.created_at = if n == 0 {
+                now + time::Duration::days(40)
+            } else {
+                now - time::Duration::days(3) + time::Duration::minutes(i64::try_from(n).unwrap())
+            };
+            rows.push(row);
+        }
+        store.commit_request_rows(&rows).await.unwrap();
+
+        let list = store.stale_holds(DAY, &gone()).await.unwrap();
+        assert_eq!((list.total, list.gone), (MAX_LISTED + 1, MAX_LISTED + 1));
+        let listed: Vec<_> = list.holds.iter().map(|h| h.request_id.as_str()).collect();
+        let oldest: Vec<_> = rows[1..].iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(listed, oldest, "the oldest, cut at the limit");
+
+        // A date a little ahead is recent, not stale.
+        rows[0].created_at = now + time::Duration::hours(1);
+        store.commit_request_rows(&rows[..1]).await.unwrap();
+        let list = store.stale_holds(DAY, &gone()).await.unwrap();
+        assert_eq!(list.total, MAX_LISTED);
     }
 
     #[tokio::test]

@@ -335,6 +335,55 @@ async fn bounded_fleet_claim_refuses_legacy_daemon_before_any_claim() {
     server.await.unwrap();
 }
 
+/// A daemon without the hold list is told apart by its hello, and is never
+/// sent the kind it lacks.
+#[tokio::test]
+async fn listing_holds_asks_an_older_daemon_nothing_but_hello() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("legacy-holds.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        // The two frames of one `hello`, as in the claim test above.
+        for _ in 0..2 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+                "hello"
+            );
+            reader
+                .get_mut()
+                .write_all(
+                    b"{\"ok\":true,\"protocol\":6,\"capabilities\":[\"collaboration_hold_review_v1\"]}\n",
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "an older daemon must not receive collaboration_hold_list"
+        );
+    });
+    let operator = CollaborationOrigin {
+        exact_session: false,
+        pane: String::new(),
+        socket: None,
+        console: true,
+        agent_session_id: None,
+    };
+    let holds = Client::new(socket)
+        .collaboration_stale_holds(&operator, 86_400)
+        .await
+        .unwrap();
+    assert_eq!(holds, None);
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn fleet_recent_mailbox_bounds_transfer_without_losing_full_contracts() {
     let dir = tempdir().unwrap();
