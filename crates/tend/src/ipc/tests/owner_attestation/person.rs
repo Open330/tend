@@ -97,12 +97,18 @@ struct Host {
 
 impl Host {
     async fn start() -> Self {
+        Self::with_panes(Vec::new()).await
+    }
+
+    async fn with_panes(panes: Vec<PaneInfo>) -> Self {
         let dir = tempdir().unwrap();
         let socket = dir.path().join("person.sock");
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let audit = CollaborationAuditLog::in_memory();
         let trust = trust();
+        let backend: SharedBackend = Arc::new(CollaborationTestBackend { panes });
         let server = Server::new(socket.clone(), Store::shared())
+            .with_backends(vec![backend])
             .with_collaboration(mailbox.clone())
             .with_collaboration_audit(audit.clone())
             .with_owner_trust(Some(trust.paths.clone()));
@@ -285,22 +291,33 @@ async fn an_attestation_acts_once_and_only_as_what_it_is() {
 
     // Not a decision, and an approval is not one of these.
     let approval_card = approval_card(&host.mailbox).await;
-    let input = approval_input(
+    let approved = approval_input(
         &approval_card,
         collaboration::ApprovalDecision::Approved,
         "Ok",
     );
-    let approval = sign_approval(&host.trust, &input);
+    let approval = sign_approval(&host.trust, &approved);
     let error = host.send(&action.encode(), &approval).await.unwrap_err();
     assert!(error.contains(oa::REFUSED), "{error}");
     let fresh = host.trust.hub.sign_person(&claims(&host.trust, &action));
     let error = host
         .client
-        .collaboration_approval_attested(&console(), &input, &fresh)
+        .collaboration_approval_attested(&console(), &approved, &fresh)
         .await
         .unwrap_err();
     assert!(error.to_string().contains(oa::REFUSED), "{error}");
     assert!(host.row(&approval_card.id).await.reply.is_none());
+    // Nor is it a follow-up, or a follow-up one of these.
+    let followup = input("s-1", "push the release branch");
+    let signed = sign(&host.trust, &followup);
+    let error = host.send(&action.encode(), &signed).await.unwrap_err();
+    assert!(error.contains(oa::REFUSED), "{error}");
+    let error = host
+        .client
+        .collaboration_followup_attested(&console(), &followup, &fresh)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(oa::REFUSED), "{error}");
 
     // A question is never closed as if it were an FYI.
     let question = card(&host.mailbox, false, "s-1").await;
@@ -330,4 +347,73 @@ async fn a_device_never_reaches_an_external_participants_card() {
         assert!(host.sign_and_send(&action, &operator).await.is_ok());
     }
     host.end().await;
+}
+
+/// The relay's caller is in the audit, as for an approval.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_audit_names_the_pane_that_carried_the_attestation() {
+    let pid = std::process::id();
+    let mut pane = collaboration_test_pane("%7", "0");
+    pane.pane_pid = pid;
+    let host = Host::with_panes(vec![pane]).await;
+    let action = seen(&card(&host.mailbox, true, "s-1").await);
+    let signed = claims(&host.trust, &action);
+    host.sign_and_send(&action, &signed).await.unwrap();
+    let audited = host.audited().await;
+    let entry = audited
+        .iter()
+        .find(|entry| entry.operation == CollaborationAuditOperation::DecisionSeen)
+        .unwrap();
+    // Under a shared Codex app-server a caller has no pane of its own.
+    let borrowed = crate::adapters::proc_ancestry::under_shared_codex_app_server(pid);
+    let expected = (!borrowed).then_some("%7");
+    assert_eq!(entry.actor.observed_pane.as_deref(), expected);
+    host.end().await;
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One line for each refused request, with nothing the caller wrote.
+#[tokio::test]
+async fn a_refused_attestation_is_logged_in_fixed_words() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let host = Host::start().await;
+    let action = seen("req_planted");
+    let mut signed = claims(&host.trust, &action);
+    signed.issuer_node = serde_json::from_value(serde_json::json!("planted\nline")).unwrap();
+    let attestation = host.trust.hub.sign_person(&signed);
+    for _ in 0..2 {
+        let error = host.send(&action.encode(), &attestation).await.unwrap_err();
+        assert!(error.contains("does not trust hub"), "{error}");
+    }
+    host.end().await;
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let refused: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("owner attestation refused"))
+        .collect();
+    assert_eq!(refused.len(), 2, "{log}");
+    assert!(refused[0].contains("this host does not trust hub"), "{log}");
+    for secret in ["planted", &attestation.payload, &attestation.sig] {
+        assert!(!log.contains(secret), "{log}");
+    }
 }

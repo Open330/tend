@@ -13,7 +13,7 @@ use crate::collaboration_audit::{
 };
 use crate::ipc::config::collaboration_audit_entry;
 use crate::ipc::protocol::Response;
-use crate::owner_attestation::person::{PersonAction, PersonClaims};
+use crate::owner_attestation::person::{logged, PersonAction, PersonClaims};
 use crate::owner_attestation::{Attestation, REFUSED};
 
 pub(super) async fn apply(
@@ -27,8 +27,20 @@ pub(super) async fn apply(
     turn.kind = "person_cleanup_attested";
     let (claims, action) = match verified(ctx, &origin, action, attestation) {
         Ok(verified) => verified,
-        Err(refused) => return Response::err(refused),
+        Err(refused) => {
+            // One line per request, as for a refused follow-up or approval,
+            // in fixed words: the message may quote the attestation.
+            tracing::warn!(
+                request = "person_cleanup",
+                caller_pid = ?conn.collaboration_actor.caller_pid,
+                reason = logged(&refused),
+                "owner attestation refused"
+            );
+            return Response::err(refused);
+        }
     };
+    // The audit names the pane that carried it, as for an approval.
+    conn.collaboration_actor.observe_pane(&ctx.backends).await;
     let device = claims.from_device();
     let (operation, surface, response) = match &action {
         PersonAction::Seen {

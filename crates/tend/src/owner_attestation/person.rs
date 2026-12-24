@@ -140,6 +140,49 @@ pub fn check(claims: &PersonClaims, action: &str) -> Result<PersonAction, String
     Ok(action)
 }
 
+/// How each refusal starts, after [`REFUSED`]: what the host's log says of it.
+const LOGGED: [&str; 28] = [
+    "only the operator console sends an attested command",
+    "this daemon does not verify owner attestations",
+    "this daemon was built without verification",
+    "unsupported version",
+    "unsupported claims version",
+    "it is too large",
+    "its payload is not base64url",
+    "its claims do not parse",
+    "this host has no node id",
+    "it is for another host",
+    "this host has no hub key of its own",
+    "the trusted hubs file is unreadable",
+    "this host does not trust hub",
+    "the trusted key for that hub is not valid",
+    "its signature does not parse",
+    "the signature does not match the hub's key",
+    "its validity window is not allowed",
+    "it was issued in the future",
+    "it expired",
+    "a host does not sign for its own cards",
+    "its credential and device do not agree",
+    "the device may not decide",
+    "its action is too large",
+    "the action differs from what was signed",
+    "this host does not know the action",
+    "it is for another action",
+    "it was issued before tendd started here",
+    "it was already used",
+];
+
+/// `refusal` as fixed text for the log. The whole message may quote the
+/// attestation (the issuer it claims), which nobody has verified.
+#[must_use]
+pub fn logged(refusal: &str) -> &'static str {
+    let reason = refusal.strip_prefix(REFUSED).unwrap_or(refusal);
+    LOGGED
+        .into_iter()
+        .find(|known| reason.starts_with(known))
+        .unwrap_or("another reason")
+}
+
 /// Attestation ids already used, so each acts once. In memory: anything
 /// issued before this daemon started is refused instead of remembered.
 #[derive(Debug)]
@@ -177,5 +220,126 @@ impl SpentIds {
         }
         spent.insert(id, claims.exp.saturating_add(CLOCK_SKEW_SECS));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn at(second: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(second).unwrap()
+    }
+
+    fn claims(kind: PersonActionKind, action: &str) -> PersonClaims {
+        PersonClaims {
+            v: super::super::VERSION,
+            op: PersonOp::Cleanup,
+            jti: "jti-1".into(),
+            issuer_node: NodeId::generate(),
+            issuer_label: "hub".into(),
+            audience_node: NodeId::generate(),
+            iat: NOW,
+            exp: NOW + super::super::LIFETIME_SECS,
+            kind,
+            credential: ApprovalCredential::OperatorSession,
+            actor: "web:operator".into(),
+            device_id: None,
+            scope: None,
+            action_sha256: content_digest(action),
+        }
+    }
+
+    /// [`check`] of an action the hub did sign, byte for byte.
+    fn signed(kind: PersonActionKind, action: &str) -> Result<PersonAction, String> {
+        check(&claims(kind, action), action)
+    }
+
+    #[test]
+    fn a_signed_action_with_unknown_or_repeated_fields_is_refused() {
+        use PersonActionKind::{Outside, Seen};
+        let seen = r#"{"kind":"seen","request_id":"r","surface":"web"}"#;
+        assert!(signed(Seen, seen).is_ok());
+        let outside = r#"{"kind":"outside","request_id":"r","generation":1,"waiting":{"recheck_at":"2027-01-01T00:00:00Z"}}"#;
+        assert!(signed(Outside, outside).is_ok());
+        for (kind, action) in [
+            (
+                Seen,
+                r#"{"kind":"seen","request_id":"r","surface":"web","force":true}"#,
+            ),
+            (
+                Seen,
+                r#"{"kind":"seen","request_id":"r","request_id":"s","surface":"web"}"#,
+            ),
+            (
+                Seen,
+                r#"{"kind":"seen","kind":"seen","request_id":"r","surface":"web"}"#,
+            ),
+            (
+                Outside,
+                r#"{"kind":"outside","request_id":"r","generation":1,"generation":2,"waiting":null}"#,
+            ),
+            (
+                Outside,
+                r#"{"kind":"outside","request_id":"r","generation":1,"waiting":{"recheck_at":"2027-01-01T00:00:00Z","also":"x"}}"#,
+            ),
+            (Seen, r#"{"kind":"close","request_id":"r"}"#),
+        ] {
+            let error = signed(kind, action).unwrap_err();
+            assert!(
+                error.contains("does not know the action"),
+                "{action}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_action_is_at_most_16_kib() {
+        let seen = r#"{"kind":"seen","request_id":"r","surface":"web"}"#;
+        // Trailing spaces are still JSON: only the size decides.
+        let largest = format!("{seen:<16384}");
+        assert_eq!(largest.len(), MAX_ACTION_BYTES);
+        assert!(signed(PersonActionKind::Seen, &largest).is_ok());
+        let error = signed(PersonActionKind::Seen, &format!("{largest} ")).unwrap_err();
+        assert!(error.contains("action is too large"), "{error}");
+    }
+
+    #[test]
+    fn spent_ids_are_kept_exactly_as_long_as_they_could_be_used() {
+        let ids = SpentIds::new(at(NOW));
+        let kept = || ids.spent.lock().unwrap().len();
+        let first = claims(PersonActionKind::Seen, "{}");
+        ids.spend(&first, at(NOW)).unwrap();
+        // The last second `verify` would take it.
+        let last = first.exp + CLOCK_SKEW_SECS;
+        let error = ids.spend(&first, at(last)).unwrap_err();
+        assert!(error.contains("already used"), "{error}");
+        // Another hub may use the same id.
+        let mut second = claims(PersonActionKind::Seen, "{}");
+        second.exp = last + 100;
+        assert_ne!(second.issuer_node, first.issuer_node);
+        ids.spend(&second, at(last)).unwrap();
+        assert_eq!(kept(), 2);
+        // Later, the first is forgotten.
+        let mut third = second.clone();
+        third.jti = "jti-3".into();
+        ids.spend(&third, at(last + 1)).unwrap();
+        assert_eq!(kept(), 2);
+
+        // Nothing from before this daemon started, whether seen or not.
+        let mut early = claims(PersonActionKind::Seen, "{}");
+        early.iat = NOW - 1;
+        let error = ids.spend(&early, at(NOW)).unwrap_err();
+        assert!(error.contains("before tendd started"), "{error}");
+    }
+
+    #[test]
+    fn a_logged_refusal_never_quotes_the_attestation() {
+        let quoted = format!("{REFUSED}this host does not trust hub x\nit was already used");
+        assert_eq!(logged(&quoted), "this host does not trust hub");
+        assert_eq!(logged("it was already used here"), "it was already used");
+        assert_eq!(logged("something else: x"), "another reason");
     }
 }
