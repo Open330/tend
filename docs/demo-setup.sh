@@ -500,14 +500,17 @@ hook "$P_API_REV" codex user_prompt_submit \
   '{"session_id":"s-api-rev","prompt":"review the PaneBackend port — focus on whether the reap path still distinguishes a closed pane from an unreachable tmux server"}'
 hook "$P_API_REV" codex pre_tool_use '{"session_id":"s-api-rev","tool_name":"shell"}'
 
-# --- web: claude waiting on a permission prompt, e2e agent idle beside it --
+# --- web: claude waiting on a permission prompt, e2e agent idle beside it.
+#     Its turn is over but a command it started still runs, which reads
+#     "background" rather than idle.
 hook "$P_WEB" claude user_prompt_submit \
   '{"session_id":"s-web","prompt":"fix the SSE reconnect backoff"}'
 hook "$P_WEB" claude notification \
   '{"session_id":"s-web","notification_type":"permission_prompt","message":"Allow edit to crates/tend/src/dashboard/server.rs?"}'
 hook "$P_WEB_E2E" claude user_prompt_submit \
   '{"session_id":"s-web-e2e","prompt":"re-record the playwright traces for the timeline view"}'
-hook "$P_WEB_E2E" claude stop '{"session_id":"s-web-e2e"}'
+hook "$P_WEB_E2E" claude stop \
+  '{"session_id":"s-web-e2e","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Record the traces","command":"npx playwright test --trace on"}],"session_crons":[]}'
 
 # --- auth: blocked on a choice (distinct from waiting on input) ------------
 hook "$P_AUTH" claude user_prompt_submit \
@@ -556,15 +559,17 @@ hook "$P_BILLING" claude stop '{"session_id":"s-billing"}'
 # --- ctl: the operator's own session. Registered as an agent for one
 #     reason: the collaboration mailbox is scoped to its origin pane, so
 #     `b` and `m` need this pane to be hook-correlated. Left idle — it is
-#     the seat you are sitting in, not work in flight.
+#     the seat you are sitting in, with a monitor and a scheduled check left
+#     running behind it.
 hook "$PCTL" claude user_prompt_submit \
   '{"session_id":"s-ctl","prompt":"keep an eye on the fleet while the migration lands"}'
-hook "$PCTL" claude stop '{"session_id":"s-ctl"}'
+hook "$PCTL" claude stop \
+  '{"session_id":"s-ctl","background_tasks":[{"id":"m1","type":"monitor","status":"running","description":"Watch the migration"}],"session_crons":[{"id":"c1","schedule":"*/30 * * * *","recurring":true}]}'
 
 # --- data: idle, just finished a turn (the resting state) ------------------
 hook "$P_DATA" claude user_prompt_submit \
   '{"session_id":"s-data","prompt":"backfill the analytics rollups for last week"}'
-hook "$P_DATA" claude stop '{"session_id":"s-data"}'
+hook "$P_DATA" claude stop '{"session_id":"s-data","background_tasks":[],"session_crons":[]}'
 
 # --- ops: codex, idle ------------------------------------------------------
 hook "$P_OPS" codex user_prompt_submit \
