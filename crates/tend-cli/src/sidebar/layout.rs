@@ -74,43 +74,6 @@ pub(super) fn focus(
     Ok(format!("{checksum:04x},{body}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn focus_keeps_every_id_and_reserves_a_full_height_sidebar() {
-        for side in [Side::Left, Side::Right] {
-            let layout = focus(140, 40, 36, side, "%9", "%2", &["%1".into(), "%3".into()]).unwrap();
-            assert!(layout.contains("36x40"));
-            assert!(layout.contains("103x38"));
-            assert!(layout.contains("x1,"));
-            for id in [",9", ",2", ",1", ",3"] {
-                assert!(layout.contains(id));
-            }
-        }
-        assert!(focus(40, 30, 36, Side::Left, "%9", "%2", &[]).is_err());
-        assert!(focus(140, 4, 36, Side::Left, "%9", "%2", &["%1".into()]).is_err());
-    }
-    #[test]
-    fn docking_nested_content_keeps_all_panes_and_handles_both_sides() {
-        let base = "0000,150x45,0,0[150x22,0,0,0,150x22,0,23{75x22,0,23,1,74x22,76,23,2}]";
-        for side in [Side::Left, Side::Right] {
-            let docked = dock(base, 150, 45, 36, side, "%9", None).unwrap();
-            assert!(docked.contains("36x45"));
-            let content = undock(&docked, 150, 45, "%9").unwrap();
-            let tree = decode(&content).unwrap();
-            assert_eq!(tree.children.len(), 2);
-            assert_eq!(tree.children[1].children.len(), 2);
-            for id in [",0", ",1", ",2"] {
-                assert!(content.contains(id));
-            }
-            assert!(!content.ends_with(",9"));
-        }
-        assert!(dock(base, 40, 45, 36, Side::Left, "%9", None).is_ok());
-        assert!(decode("broken").is_err());
-    }
-}
-
 #[derive(Clone)]
 struct Node {
     width: u16,
@@ -317,4 +280,41 @@ pub(super) fn undock(base: &str, width: u16, height: u16, sidebar: &str) -> Resu
         .remove(sidebar)
         .context("sidebar has no content pane")?;
     Ok(checked(node.fit(width, height, 0, 0)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn focus_keeps_every_id_and_reserves_a_full_height_sidebar() {
+        for side in [Side::Left, Side::Right] {
+            let layout = focus(140, 40, 36, side, "%9", "%2", &["%1".into(), "%3".into()]).unwrap();
+            assert!(layout.contains("36x40"));
+            assert!(layout.contains("103x38"));
+            assert!(layout.contains("x1,"));
+            for id in [",9", ",2", ",1", ",3"] {
+                assert!(layout.contains(id));
+            }
+        }
+        assert!(focus(40, 30, 36, Side::Left, "%9", "%2", &[]).is_err());
+        assert!(focus(140, 4, 36, Side::Left, "%9", "%2", &["%1".into()]).is_err());
+    }
+    #[test]
+    fn docking_nested_content_keeps_all_panes_and_handles_both_sides() {
+        let base = "0000,150x45,0,0[150x22,0,0,0,150x22,0,23{75x22,0,23,1,74x22,76,23,2}]";
+        for side in [Side::Left, Side::Right] {
+            let docked = dock(base, 150, 45, 36, side, "%9", None).unwrap();
+            assert!(docked.contains("36x45"));
+            let content = undock(&docked, 150, 45, "%9").unwrap();
+            let tree = decode(&content).unwrap();
+            assert_eq!(tree.children.len(), 2);
+            assert_eq!(tree.children[1].children.len(), 2);
+            for id in [",0", ",1", ",2"] {
+                assert!(content.contains(id));
+            }
+            assert!(!content.ends_with(",9"));
+        }
+        assert!(dock(base, 40, 45, 36, Side::Left, "%9", None).is_ok());
+        assert!(decode("broken").is_err());
+    }
 }

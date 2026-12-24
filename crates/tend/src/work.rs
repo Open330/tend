@@ -879,8 +879,8 @@ fn finish_work(
     runs: Vec<RunSnapshot>,
     now: OffsetDateTime,
 ) -> WorkSnapshotItem {
-    let metadata = record.map_or_else(
-        || WorkMetadata {
+    let metadata = record.map_or(
+        WorkMetadata {
             title: None,
             goal: None,
             next_action: None,
