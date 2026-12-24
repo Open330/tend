@@ -639,6 +639,17 @@ async fn send_prompt_state_gate_refuses_a_busy_target_unless_forced() {
 
 #[tokio::test]
 async fn send_prompt_confirms_hook_without_repeating_body_or_enter() {
+    assert_hook_confirms_send(None).await;
+}
+
+/// MCP passes the socket path from its own `$TMUX`, not the recorded name.
+#[tokio::test]
+async fn send_prompt_confirms_hook_when_the_socket_is_spelled_as_a_path() {
+    let path = crate::tmux::socket_path_or_default("default");
+    assert_hook_confirms_send(path.to_str()).await;
+}
+
+async fn assert_hook_confirms_send(socket: Option<&str>) {
     let dir = tempdir().unwrap();
     let sock = dir.path().join("tend-send-confirm.sock");
     let store = Store::shared();
@@ -684,7 +695,7 @@ async fn send_prompt_confirms_hook_without_repeating_body_or_enter() {
             .await;
     });
     let outcome = Client::new(sock)
-        .send_prompt("%1", "continue", true)
+        .send_prompt_scoped("%1", "continue", true, socket, None)
         .await
         .unwrap();
     assert!(outcome.sent && outcome.submitted);
