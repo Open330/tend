@@ -39,8 +39,8 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` `get_home` (`lane: finished`) showed |
 | `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`, and `followup`: whether `send_followup` can reach it, or why not), for `capture_agent` and `send_followup` |
 | `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept; `followup` as in `list_hosts` |
-| `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; names and folders are never shortened |
-| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines` and `valid_projects` |
+| `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12 per answer, with `projects_total` and `projects_truncated` when the host has more) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; `query` finds folders by name among all of them; names and folders are never shortened. See [Choosing the folder](#choosing-the-folder) |
+| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines`, `valid_projects` and `similar_projects`. The home folder needs `confirm_home`; a folder where a session already runs answers 409 with `existing_sessions` unless `new_session`. See [Choosing the folder](#choosing-the-folder) |
 | `send_followup` | `POST /api/device/followup` | more work for one existing session (`host`, `session_id` from `list_hosts`, `text`, `idempotency_key` UUID); answers `delivered`, `accepted` (queued) or `failed`. Listed only with `allow_session_followup`; see [Follow-ups](#follow-ups) |
 | `get_followup` | `GET /api/device/followup/{id}` | a follow-up's state now, by the `id` `send_followup` returned |
 
@@ -98,6 +98,50 @@ the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
 `idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
 Tool calls are not rate limited: a client is one the owner approved, and
 removing it in Access stops it at the next call.
+
+## Choosing the folder
+
+A model that could not name the project's folder used to start the work
+somewhere it could: a phone client asked for a project folder that was the
+13th or later one that host's agents used, so not among the 12 listed;
+`start_work` refused it, and seconds later the client started the work in
+the home folder, which was listed. The work then piled up in the home
+folder's session. Now:
+
+- **Every folder of the host is accepted, not only the listed ones.** The
+  set `start_work` checks is the same as before in kind (folders registered
+  for work on that host, then folders its agents use now, newest first, up
+  to 512); `list_work_options` shows 12 of them. A path no agent uses and no
+  one registered is still refused: widening the page never lets a remote
+  caller name an arbitrary folder. A remote host reports its own registered
+  folders, and an older tend there reports only the first 12 of them: until
+  that host is upgraded, a later one is neither found nor accepted (unless
+  an agent uses it now), and `projects_total` does not count it.
+- **Search instead of guessing.** `projects_truncated: true` says the host
+  has more folders than listed (`projects_total`). `list_work_options` with
+  `query` (case ignored) returns the folders whose path is it, whose last
+  part is, starts with or contains it, then any path containing it, best
+  first, with `projects_matched`.
+- **A refusal names the folders like the one asked for.** A refused
+  `project` also returns `similar_projects` (the host's folders named like
+  the asked folder's last part, or its first word) and the hint never to
+  fall back to the home folder or another unrelated one.
+- **The home folder is chosen, not fallen back to.** A `project` that is the
+  home folder itself (`/Users/<name>`, `/home/<name>`, `/root`,
+  `C:\Users\<name>`) is refused (400) unless `confirm_home: true`, which a
+  client passes only when the person asked for work there.
+- **A running session comes first.** When follow-ups are on and a session
+  that `send_followup` can reach already runs in that folder on that host,
+  `start_work` answers 409 with `existing_sessions` (`session_id`, `kind`,
+  `state`, `title`, `followup`, at most 5) and starts nothing: continue one
+  with `send_followup`, or retry with `new_session: true` when the person
+  wants a separate session. With follow-ups off, a start is never refused
+  for a session the client could not continue.
+
+Both checks are the remote MCP endpoint's; the person picks from the phone
+app's own start form, which still lists only the first 12 folders. A retry with an
+`idempotency_key` already used returns the first start's outcome without
+either check.
 
 ## Follow-ups
 

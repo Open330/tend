@@ -16,6 +16,7 @@
 mod chat_cursor;
 
 use super::DeviceAuth;
+use crate::config::MAX_KNOWN_PROJECTS;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
 use crate::work_control::{WorkUpError, WorkUpRequest};
@@ -631,14 +632,23 @@ async fn capture_for(
 
 /// Longest request text a device may send, in bytes.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
-/// Most project folders offered per host.
+/// Most project folders one work-options answer lists; `projects_truncated`
+/// says when the host has more, and `q` finds one among all of them. A
+/// start is checked against all [`MAX_KNOWN_PROJECTS`], not only the ones
+/// one answer listed, so a folder past the first page is never refused for
+/// being listed late.
 const MAX_PROJECTS: usize = 12;
+/// Longest folder search a device may send, in bytes.
+const MAX_QUERY_BYTES: usize = 200;
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OptionsQuery {
     host: String,
+    /// Find folders by name among all of the host's folders.
+    #[serde(default)]
+    q: Option<String>,
 }
 
 /// What `tend work options --json` says, as far as a device start reads it.
@@ -750,13 +760,18 @@ fn target(
     } else {
         agents.sort_by_key(|agent| std::cmp::Reverse(agent.last_activity_at));
     }
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for cwd in agents.iter().filter_map(|agent| agent.cwd.as_deref()) {
         let absolute = cwd.starts_with('/') || cwd.get(1..3) == Some(":\\");
-        if absolute && !cwd.contains("..") && !projects.iter().any(|p: &String| p == cwd) {
+        if absolute
+            && !cwd.contains("..")
+            && !hidden(cwd)
+            && !projects.iter().any(|p: &String| p == cwd)
+        {
             projects.push(cwd.to_owned());
         }
-        if projects.len() == MAX_PROJECTS {
+        if projects.len() == MAX_KNOWN_PROJECTS {
             break;
         }
     }
@@ -774,29 +789,45 @@ pub(in crate::dashboard) async fn local_projects(
     let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
     let host = snapshot.hosts.iter().find(|host| host.local)?;
     let mut resolved = target(&snapshot, &host.alias, false).ok()?;
-    include_approved_projects(state, &mut resolved, Vec::new());
+    include_approved_projects(state, &mut resolved, Vec::new(), false);
+    resolved.projects.truncate(MAX_PROJECTS);
     Some((resolved.alias, resolved.projects))
+}
+
+/// Whether a folder's path names an external participant's request, which a
+/// device's Fleet answer leaves out ([`device_fleet`]): a device can neither
+/// find, be offered nor start work in it.
+fn hidden_folder(path: &str) -> bool {
+    crate::collaboration::redact::redact_text(path).is_some()
+        || crate::collaboration::holds_external_wake(path)
 }
 
 /// Put explicitly registered folders first while preserving discovered
 /// folders for existing installs. Remote registration comes from that host.
-fn include_approved_projects(state: &AppState, target: &mut Target, remote: Vec<String>) {
+/// For a paired device (`device`), none it may not see ([`hidden_folder`]).
+fn include_approved_projects(
+    state: &AppState,
+    target: &mut Target,
+    remote: Vec<String>,
+    device: bool,
+) {
     let approved: Vec<_> = if target.local {
         crate::config::DashboardTomlConfig::approved_work_projects(&state.config.work_projects)
-            .take(MAX_PROJECTS)
+            .take(MAX_KNOWN_PROJECTS)
             .collect()
     } else {
         remote
     };
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for path in approved
         .into_iter()
         .chain(std::mem::take(&mut target.projects))
     {
-        if !projects.contains(&path) {
+        if !projects.contains(&path) && !hidden(&path) {
             projects.push(path);
         }
-        if projects.len() == MAX_PROJECTS {
+        if projects.len() == MAX_KNOWN_PROJECTS {
             break;
         }
     }
@@ -844,6 +875,16 @@ pub(super) async fn work_options(
             "fleet manager is not enabled",
         );
     };
+    let search = match query.q.as_deref().map(str::trim) {
+        Some(q) if q.len() > MAX_QUERY_BYTES || q.chars().any(char::is_control) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                &format!("q must be at most {MAX_QUERY_BYTES} bytes of plain text"),
+            )
+        }
+        Some(q) if !q.is_empty() => Some(q.to_owned()),
+        _ => None,
+    };
     let snapshot = fleet.store.snapshot_selected(None).await;
     let mut target = match target(&snapshot, &query.host, true) {
         Ok(target) => target,
@@ -863,16 +904,106 @@ pub(super) async fn work_options(
         &state,
         &mut target,
         std::mem::take(&mut options.work_projects),
+        true,
     );
-    Json(json!({
+    let total = target.projects.len();
+    let matched = match &search {
+        Some(q) => find_projects(&target.projects, q),
+        None => target.projects,
+    };
+    let mut answer = json!({
         "allow_work_start": state.config.allow_work_start,
         "pipelines": options.pipelines.iter().map(|p| json!({
             "name": p.name, "description": p.description, "agents": p.agents.len(),
         })).collect::<Vec<_>>(),
-        "projects": target.projects,
+        "projects": matched.iter().take(MAX_PROJECTS).collect::<Vec<_>>(),
+        "projects_total": total,
+        "projects_truncated": matched.len() > MAX_PROJECTS,
         "task": quick,
-    }))
-    .into_response()
+    });
+    if let Some(q) = search {
+        answer["projects_query"] = json!(q);
+        answer["projects_matched"] = json!(matched.len());
+    }
+    Json(answer).into_response()
+}
+
+/// `text` as folder names are compared: case ignored, and in one Unicode
+/// form, so a name macOS keeps decomposed (NFD) matches the same name typed
+/// composed (NFC). Only for comparing; an answer keeps the path as it is.
+fn folded(text: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&text.to_lowercase())
+        .into_owned()
+}
+
+/// The folders whose name matches `query` ([`folded`]), best first: the
+/// folder itself (a full path), then a last component equal to it, starting
+/// with it, containing it, then any path containing it. Within one rank
+/// the host's order (registered, then newest) stays.
+pub(in crate::dashboard) fn find_projects(projects: &[String], query: &str) -> Vec<String> {
+    let wanted = folded(query.trim().trim_end_matches(['/', '\\']));
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, &String)> = projects
+        .iter()
+        .filter_map(|path| {
+            let lower = folded(path.trim_end_matches(['/', '\\']));
+            let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+            let rank = if lower == wanted {
+                0
+            } else if name == wanted {
+                1
+            } else if name.starts_with(&wanted) {
+                2
+            } else if name.contains(&wanted) {
+                3
+            } else if lower.contains(&wanted) {
+                4
+            } else {
+                return None;
+            };
+            Some((rank, path))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, path)| path.clone()).collect()
+}
+
+/// The folders named like `asked` (by its last part, then, when nothing
+/// matches, by that name's first word of three or more letters), at most
+/// [`MAX_PROJECTS`]: only by folder name, never by a path that merely
+/// contains the word.
+fn similar_projects(projects: &[String], asked: &str) -> Vec<String> {
+    // Folded first: a decomposed name's letters would be counted twice over.
+    let asked = folded(asked);
+    let trimmed = asked.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let named_like = |query: &str| -> Vec<String> {
+        find_projects(projects, query)
+            .into_iter()
+            .filter(|path| {
+                let lower = folded(path.trim_end_matches(['/', '\\']));
+                lower
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|last| last.contains(query))
+            })
+            .take(MAX_PROJECTS)
+            .collect()
+    };
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let found = named_like(name);
+    if !found.is_empty() {
+        return found;
+    }
+    match name.split(['-', '_', '.', ' ']).next() {
+        Some(word) if word != name && word.chars().count() >= 3 => named_like(word),
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -971,11 +1102,20 @@ pub(super) async fn work(
     }
     // The one id this start can launch, checked against the routes as is.
     let work = mint_work_id();
-    match prepare(&state, &body, &work).await {
+    let mut similar = Vec::new();
+    match prepare(&state, &body, &work, &mut similar).await {
         Err((status, message)) => {
             super::routes::audit_entry(&state, audit_refusal(status, &message, Some(&body.host)))
                 .await;
-            refuse(status, &message)
+            if similar.is_empty() {
+                refuse(status, &message)
+            } else {
+                (
+                    status,
+                    Json(json!({ "error": message, "similar_projects": similar })),
+                )
+                    .into_response()
+            }
         }
         Ok((fleet_target, pipeline)) => {
             dispatch(
@@ -995,10 +1135,12 @@ pub(super) async fn work(
 
 /// Every check before a reservation: the gate, the body, the host, the
 /// pipeline, the project and the routes.
+/// A refused project fills `similar` with the host's folders named like it.
 async fn prepare(
     state: &AppState,
     body: &WorkBody,
     work: &str,
+    similar: &mut Vec<String>,
 ) -> Result<(Target, String), (StatusCode, String)> {
     if !state.config.allow_work_start {
         return Err((
@@ -1033,8 +1175,10 @@ async fn prepare(
         state,
         &mut target,
         std::mem::take(&mut options.work_projects),
+        true,
     );
     if !target.projects.contains(&body.project) {
+        *similar = similar_projects(&target.projects, &body.project);
         return Err((
             StatusCode::BAD_REQUEST,
             "project must be one of the folders listed for this host".into(),
@@ -1840,5 +1984,61 @@ mod chat_route_tests {
         let agent = shown(remote_event(true, false), &mini(true, false));
         assert_eq!(agent["last_prompt"], "private prompt");
         assert_eq!(agent["last_response"], "public answer");
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::{find_projects, similar_projects};
+
+    /// A name macOS keeps decomposed (NFD) is found by the name a keyboard
+    /// types (NFC) and the other way round, and listed as the host has it.
+    #[test]
+    fn a_decomposed_folder_name_is_found_by_its_composed_form() {
+        // "한글-앱", composed and decomposed; "CAFÉ" and "café" likewise.
+        let composed = "/w/\u{d55c}\u{ae00}-\u{c571}".to_owned();
+        let decomposed =
+            "/w/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}-\u{110b}\u{1162}\u{11b8}"
+                .to_owned();
+        let accented = "/w/CAFE\u{301}".to_owned();
+        assert_ne!(composed, decomposed);
+        let name = |path: &str| path["/w/".len()..].to_owned();
+
+        for stored in [&composed, &decomposed] {
+            let folders = ["/w/other".to_owned(), stored.clone(), accented.clone()];
+            for typed in [&composed, &decomposed] {
+                // The whole path, the whole name, and the name's first word.
+                let word = name(typed).split('-').next().unwrap().to_owned();
+                for query in [typed.clone(), name(typed), word] {
+                    assert_eq!(
+                        find_projects(&folders, &query),
+                        std::slice::from_ref(stored),
+                        "{query}"
+                    );
+                }
+                let asked = format!("/elsewhere/{}", name(typed));
+                assert_eq!(
+                    similar_projects(&folders, &asked),
+                    std::slice::from_ref(stored)
+                );
+            }
+            assert_eq!(
+                find_projects(&folders, "caf\u{e9}"),
+                std::slice::from_ref(&accented)
+            );
+        }
+    }
+
+    /// The first word counts letters as a person does: two syllables are too
+    /// short to guess from in either form.
+    #[test]
+    fn a_short_first_word_is_short_in_either_form() {
+        let folders = ["/w/\u{d55c}\u{ae00}-\u{c571}".to_owned()];
+        for word in [
+            "\u{d55c}\u{ae00}",
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+        ] {
+            assert!(similar_projects(&folders, &format!("/w/{word}-other")).is_empty());
+        }
     }
 }

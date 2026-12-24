@@ -718,12 +718,13 @@ const TOOLS: &[Tool] = &[
         name: "list_work_options",
         scope: Scope::Operate,
         title: "List work options",
-        description: "What start_work accepts on one host: its project folders (folders registered for work, then folders its agents already use) and its pipelines (name, description), the pipelines in pages (cursor/limit). Asks the host itself, so it can take a few seconds. Call it before start_work and pass a pipeline name and a folder exactly as listed.",
+        description: "What start_work accepts on one host: its project folders (folders registered for work, then folders its agents already use) and its pipelines (name, description), the pipelines in pages (cursor/limit). Lists at most 12 folders: projects_truncated true means the host has more (projects_total); pass query (a folder name such as the project's) to find the one you need among all of them before choosing another. Asks the host itself, so it can take a few seconds. Call it before start_work and pass a pipeline name and a folder exactly as listed.",
         read_only: true,
         followup: false,
         schema: || {
             let mut properties = page_properties();
             properties["host"] = json!({ "type": "string", "description": "A host alias from list_hosts." });
+            properties["query"] = json!({ "type": "string", "maxLength": 200, "description": "Find project folders by name (case ignored) among all of the host's folders, not only the first 12." });
             json!({ "type": "object", "properties": properties, "required": ["host"], "additionalProperties": false })
         },
     },
@@ -731,7 +732,7 @@ const TOOLS: &[Tool] = &[
         name: "start_work",
         scope: Scope::Operate,
         title: "Start new work",
-        description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists). Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
+        description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists and similar_projects). Never fall back to another folder (such as the home folder) because the right one was refused or not listed: search with list_work_options query, or ask the person. The home folder itself needs confirm_home true, only when the person asked for work there. If agent sessions already run in that folder, it is refused with existing_sessions: continue one with send_followup, or pass new_session true only when the person wants a separate new session. Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
         read_only: false,
         followup: false,
         schema: || json!({
@@ -742,6 +743,8 @@ const TOOLS: &[Tool] = &[
                 "project": { "type": "string", "description": "A folder from list_work_options' projects, exactly." },
                 "pipeline": { "type": "string", "description": "A name from list_work_options' pipelines, exactly." },
                 "request": { "type": "string", "description": "What the agents should do." },
+                "new_session": { "type": "boolean", "description": "Start a new session even though agents already run in that folder (the person asked for a separate one)." },
+                "confirm_home": { "type": "boolean", "description": "The project is the home folder itself, and the person asked for work there." },
             },
             "required": ["idempotency_key", "host", "project", "pipeline", "request"],
             "additionalProperties": false,
@@ -1035,9 +1038,9 @@ async fn run(
             let Some(host) = arg(args, "host") else {
                 return refuse(StatusCode::BAD_REQUEST, "host is required");
             };
-            work_options(state, headers, host, page).await
+            work_options(state, headers, host, arg(args, "query"), page).await
         }
-        "start_work" => start(state, headers, args).await,
+        "start_work" => start(state, headers, device, args).await,
         "send_followup" | "get_followup" => followup(state, headers, name, args).await,
         _ => refuse(StatusCode::NOT_FOUND, "unknown tool"),
     }
@@ -1175,9 +1178,14 @@ async fn work_options(
     state: &AppState,
     headers: &HeaderMap,
     host: &str,
+    query: Option<&str>,
     page: Page,
 ) -> (StatusCode, Value) {
-    let path = format!("/api/device/work-options?host={}", segment(host));
+    let mut path = format!("/api/device/work-options?host={}", segment(host));
+    if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+        path.push_str("&q=");
+        path.push_str(&segment(query));
+    }
     let (status, options) = route(state, headers, Method::GET, &path, None).await;
     if !status.is_success() {
         return (status, options);
@@ -1194,10 +1202,168 @@ const CHOOSE_AGAIN: [&str; 2] = [
     "project must be one of the folders listed for this host",
 ];
 
-/// `start_work`: `POST /api/device/work` as the phone sends it; when the
-/// route refuses the pipeline or project, the result also names the valid
-/// ones, so the model can retry with one of them.
-async fn start(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCode, Value) {
+/// The home folder itself (`/Users/<name>`, `/home/<name>`, `/var/home/…`,
+/// `/export/home/…`, `/root`, WSL `/mnt/<drive>/Users/<name>`,
+/// `C:\Users\<name>` in any case or slash): where a model lands work when
+/// the project's own folder was refused, so starting there takes
+/// `confirm_home`. Shared folders (`/Users/Shared`) are not homes.
+fn home_folder(path: &str) -> bool {
+    let unified = path.replace('\\', "/");
+    let trimmed = unified
+        .strip_prefix("//?/")
+        .unwrap_or(&unified)
+        .trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/root" || lower == "/var/root" {
+        return true;
+    }
+    let windows_drive = |rest: &str| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':')
+    };
+    let rest = if windows_drive(&lower) {
+        lower.get(2..).and_then(|r| r.strip_prefix("/users/"))
+    } else if let Some(wsl) = lower.strip_prefix("/mnt/") {
+        wsl.split_once('/')
+            .filter(|(drive, _)| drive.len() == 1)
+            .and_then(|(_, r)| r.strip_prefix("users/"))
+    } else {
+        ["/users/", "/home/", "/var/home/", "/export/home/"]
+            .iter()
+            .find_map(|prefix| lower.strip_prefix(prefix))
+    };
+    rest.is_some_and(|name| {
+        !name.is_empty()
+            && !name.contains('/')
+            && !matches!(name, "shared" | "public" | "all users" | "default")
+    })
+}
+
+#[cfg(test)]
+pub(super) fn home_folder_for_test(path: &str) -> bool {
+    home_folder(path)
+}
+
+const HOME_REFUSAL: &str =
+    "project is the home folder itself; start work in the project's own folder";
+
+/// Most running sessions a refused start names.
+const MAX_EXISTING: usize = 5;
+
+/// Agent sessions already running in `project` on `host` that a follow-up
+/// can reach: what `start_work` offers before it makes another session
+/// there. Empty when follow-ups are off for this connection, so a start is
+/// never refused for a session the caller cannot continue.
+async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
+    let (None, Some(fleet)) = (followup_off(state, Scope::Operate), &state.fleet) else {
+        return Vec::new();
+    };
+    let snapshot = fleet.store.snapshot_selected(None).await;
+    let Some((section, remote)) = snapshot
+        .hosts
+        .iter()
+        .find(|section| section.alias == host)
+        .and_then(|section| Some((section, section.remote.as_ref()?)))
+    else {
+        return Vec::new();
+    };
+    // Each agent as a device's Fleet answer shows it: what its own host
+    // classified as private, or all free text from a host that classifies
+    // nothing, is gone before anything here is matched or cut.
+    let mut shown = serde_json::to_value(section).unwrap_or_default();
+    crate::fleet::public_remote_agents(&mut shown);
+    let wanted = project.trim_end_matches(['/', '\\']);
+    let mut rows = Vec::new();
+    for (index, agent) in remote.agents.iter().enumerate() {
+        let mut shown = shown
+            .pointer_mut(&format!("/remote/agents/{index}"))
+            .map(Value::take)
+            .unwrap_or_default();
+        crate::home_board::device_row(&mut shown);
+        if agent.pane.is_none()
+            || agent.session_id.is_empty()
+            || shown["cwd"]
+                .as_str()
+                .map(|cwd| cwd.trim_end_matches(['/', '\\']))
+                != Some(wanted)
+            || rows
+                .iter()
+                .any(|row: &Value| row["session_id"] == agent.session_id.as_str())
+        {
+            continue;
+        }
+        let followup = devices::followup_availability(&snapshot, host, &agent.session_id);
+        if !followup.starts_with("available") {
+            continue;
+        }
+        let mut row = json!({
+            "session_id": agent.session_id,
+            "kind": agent.kind,
+            "state": agent.state,
+            "followup": followup,
+        });
+        // Classified whole: cut first, a title naming an external
+        // participant's part past the cut would keep its beginning.
+        if let Some(title) = shown["ai_title"]
+            .as_str()
+            .map(compact::line)
+            .filter(|t| !t.is_empty())
+        {
+            row["title"] = json!(title);
+        }
+        rows.push(row);
+        if rows.len() == MAX_EXISTING {
+            break;
+        }
+    }
+    rows
+}
+
+/// `start_work`: `POST /api/device/work` as the phone sends it. Before a
+/// new start (not a retry of one already made with this key) it refuses
+/// the home folder without `confirm_home`, and offers the sessions already
+/// running in that folder unless `new_session`. When the route refuses the
+/// pipeline or project, the result also names the valid ones and the
+/// folders like the one asked for, so the model can retry with one of them.
+async fn start(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: &DeviceAuth,
+    args: &Value,
+) -> (StatusCode, Value) {
+    let flag = |name: &str| args.get(name).and_then(Value::as_bool).unwrap_or(false);
+    // A start the route refuses anyway (off, or no valid key) or a retry of
+    // one already made skips these checks: its own answer comes first.
+    let fresh = state.config.allow_work_start
+        && arg(args, "idempotency_key")
+            .filter(|key| uuid::Uuid::parse_str(key).is_ok())
+            .is_some_and(|key| state.devices.find_start(&device.id, key).is_none());
+    if let (true, Some(host), Some(project)) = (fresh, arg(args, "host"), arg(args, "project")) {
+        if home_folder(project) && !flag("confirm_home") {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": HOME_REFUSAL,
+                    "hint": "find the project's folder with list_work_options query (its name), or ask the person which folder; pass confirm_home true only when the person asked for work in the home folder itself",
+                }),
+            );
+        }
+        if !flag("new_session") {
+            let existing = running_in(state, host, project).await;
+            if !existing.is_empty() {
+                return (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "agent sessions already run in this folder; continue one instead of starting another",
+                        "host": host,
+                        "project": project,
+                        "existing_sessions": existing,
+                        "hint": "send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session",
+                    }),
+                );
+            }
+        }
+    }
     let body = json!({
         "idempotency_key": arg(args, "idempotency_key"),
         "host": arg(args, "host"),
@@ -1214,6 +1380,7 @@ async fn start(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCo
     )
     .await;
     let refused = answer.get("error").and_then(Value::as_str);
+    let project_refused = refused == Some(CHOOSE_AGAIN[1]);
     let (Some(host), true) = (
         arg(args, "host"),
         status == StatusCode::BAD_REQUEST && refused.is_some_and(|e| CHOOSE_AGAIN.contains(&e)),
@@ -1224,13 +1391,21 @@ async fn start(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCo
         offset: 0,
         limit: compact::MAX_LIMIT,
     };
-    let (listed, options) = work_options(state, headers, host, first).await;
+    let (listed, options) = work_options(state, headers, host, None, first).await;
     if listed.is_success() {
         answer["valid_pipelines"] = options["pipelines"].as_array().map_or(Value::Null, |all| {
             all.iter().map(|p| p["name"].clone()).collect()
         });
         answer["valid_projects"] = options["projects"].clone();
+        for key in ["projects_total", "projects_truncated"] {
+            if let Some(value) = options.get(key) {
+                answer[key] = value.clone();
+            }
+        }
         let mut hint = "retry start_work with a pipeline and a project exactly as listed here (list_work_options shows the pipelines' descriptions)".to_owned();
+        if project_refused {
+            hint.push_str("; similar_projects are the host's folders named like the one asked for; never fall back to the home folder or another unrelated folder: if none is the project, ask the person");
+        }
         if let Some(next) = options.get("next_cursor") {
             answer["pipelines_total"] = options["total"].clone();
             answer["pipelines_next_cursor"] = next.clone();
