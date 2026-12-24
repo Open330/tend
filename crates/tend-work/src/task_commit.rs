@@ -626,12 +626,15 @@ mod tests {
         let planned = plan(&checkout, &head, "t").unwrap().unwrap();
         let lock =
             PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
-        let deadline = Instant::now() + Duration::from_millis(300);
+        // Room for the Git commands before the lock on a slow machine; what is
+        // left of it once locked is slept away.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut was_locked = false;
         let result = commit_with(&checkout, "main", &planned, deadline, |stage, _| {
             if stage == Stage::Locked {
                 was_locked = lock.exists();
-                std::thread::sleep(Duration::from_millis(400));
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(left + Duration::from_millis(100));
             }
         });
         assert!(was_locked, "the lock was taken");
