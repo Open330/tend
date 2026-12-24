@@ -3140,9 +3140,10 @@ fn the_move_to_background_is_never_confirmed() {
         let io = FakeIo::new(
             CLAUDE_RESTING,
             Box::new(move |io: &FakeIo, line: &str| {
-                if line == "text \"\\r\"" && io.screen.borrow().as_str() == shown {
-                    panic!("confirmed the move to the background");
-                }
+                assert!(
+                    line != "text \"\\r\"" || io.screen.borrow().as_str() != shown,
+                    "confirmed the move to the background"
+                );
                 if line == "text \"\\u{1b}[A\"" {
                     if moves {
                         io.show(BACKGROUND);
@@ -3201,7 +3202,8 @@ fn a_forced_swap_keeps_scheduled_and_unreadable_background_work() {
 #[test]
 fn a_list_that_changed_past_its_shown_names_gets_no_enter() {
     let nine = |last: &str| {
-        let shells: String = (1..=8).map(|n| format!("   shell · {n}\n")).collect();
+        let shells: Vec<String> = (1..=8).map(|n| format!("   shell · {n}\n")).collect();
+        let shells = shells.concat();
         BACKGROUND
             .replace(
                 "   shell · Run the long check\n",

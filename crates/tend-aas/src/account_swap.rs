@@ -6576,9 +6576,10 @@ pub(crate) mod tests {
         assert_eq!(background_work(&resting), None);
         // A scheduled task above a list longer than the dialog's tail counts.
         let listed = |first: &str| {
-            let shells: String = (1..=12)
+            let shells: Vec<String> = (1..=12)
                 .map(|n| format!("   shell · {n}{}\n", "x".repeat(200)))
                 .collect();
+            let shells = shells.concat();
             background_work(&background.replace(
                 "   shell · bash /tmp/build.sh\n",
                 &format!("   {first}\n{shells}"),
