@@ -371,6 +371,46 @@ pub fn socket_path_or_default(socket: &str) -> PathBuf {
         .unwrap_or_else(|| default_socket_path(socket, &scanner::default_socket_dirs()))
 }
 
+/// Whether two spellings of a tmux socket (short name or path) are one
+/// server. A short name stands for every socket of that name the scanner
+/// sees, or for the path tmux would create; with two such sockets it proves
+/// neither.
+#[must_use]
+pub fn same_socket(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (left, right) = (named_sockets(left), named_sockets(right));
+    left.len() == 1 && left == right
+}
+
+/// The distinct sockets `socket` may name, symlinked directories resolved.
+fn named_sockets(socket: &str) -> Vec<PathBuf> {
+    let socket = socket.trim();
+    let mut paths: Vec<PathBuf> = if socket.contains('/') {
+        vec![PathBuf::from(socket)]
+    } else {
+        scanner::enumerate_sockets()
+            .into_iter()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(socket))
+            .collect()
+    };
+    if paths.is_empty() {
+        paths.push(default_socket_path(socket, &scanner::default_socket_dirs()));
+    }
+    for path in &mut paths {
+        // The socket file may be gone; its directory still resolves.
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            if let Ok(dir) = dir.canonicalize() {
+                *path = dir.join(name);
+            }
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
 /// Where tmux creates the socket for `-L <socket>`: the first of `dirs`.
 fn default_socket_path(socket: &str, dirs: &[PathBuf]) -> PathBuf {
     dirs.first()

@@ -2018,10 +2018,10 @@ impl Store {
             .values()
             .filter(|agent| {
                 agent.pane.as_deref() == Some(pane)
-                    && crate::backend::pane_endpoints_match(
+                    && crate::prompt_delivery::same_endpoint(
                         Some(pane),
-                        socket.unwrap_or(""),
-                        agent.tmux_socket.as_deref().unwrap_or(""),
+                        agent.tmux_socket.as_deref(),
+                        socket,
                     )
             })
             .map(|agent| agent.session_id.clone())
@@ -2070,7 +2070,7 @@ impl Store {
     /// later than the
     /// hook's own time, consumed; else unknown. A hook stamped before the
     /// registration is an older prompt and never takes it.
-    fn take_expected_prompt(
+    pub(crate) fn take_expected_prompt(
         &self,
         agent: &Agent,
         prompt: &str,
@@ -2082,13 +2082,13 @@ impl Store {
         let found = expected.iter().position(|entry| {
             entry.session == agent.session_id
                 && agent.pane.as_deref() == Some(entry.pane.as_str())
-                && crate::backend::pane_endpoints_match(
-                    Some(&entry.pane),
-                    entry.socket.as_deref().unwrap_or(""),
-                    agent.tmux_socket.as_deref().unwrap_or(""),
-                )
-                && entry.text == prompt
+                && crate::prompt_delivery::reports_prompt(agent.kind, prompt, &entry.text)
                 && at >= entry.registered_at
+                && crate::prompt_delivery::same_endpoint(
+                    Some(&entry.pane),
+                    agent.tmux_socket.as_deref(),
+                    entry.socket.as_deref(),
+                )
         });
         found.map_or(PromptOrigin::Unknown, |index| {
             let entry = expected.remove(index);
