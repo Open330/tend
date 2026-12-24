@@ -83,7 +83,11 @@ impl SubmissionObserver {
 /// tmux rows hold a short name (`default`) while a caller may pass the full
 /// `-S` path: those match only when that name is this very path here, since
 /// another directory can hold a socket of the same name.
-fn same_endpoint(pane: Option<&str>, recorded: Option<&str>, socket: Option<&str>) -> bool {
+pub(crate) fn same_endpoint(
+    pane: Option<&str>,
+    recorded: Option<&str>,
+    socket: Option<&str>,
+) -> bool {
     match (recorded, socket) {
         (Some(recorded), Some(socket)) => {
             crate::backend::pane_endpoints_match(pane, recorded, socket)
@@ -482,6 +486,43 @@ mod tests {
         tmux_event(&store, Some(&reported)).await;
         assert_eq!(observer.confirm().await, Some(true));
         assert_eq!(prompts.recv().await.unwrap().origin, PromptOrigin::Peer);
+    }
+
+    /// A prompt typed into another server's socket of the same name is never
+    /// this row's: nothing is registered for it, so this row's own hook keeps
+    /// an unknown origin and a delivery registered here stays unconsumed.
+    #[tokio::test]
+    async fn a_namesake_tmux_server_never_takes_a_registration() {
+        let store = Store::shared();
+        tmux_event(&store, None).await;
+        let mut prompts = store.subscribe_prompts();
+        let text = "Run the checks.\n\n- lint";
+        let elsewhere = store
+            .expect_prompt("%7", Some("/elsewhere/default"), text, PromptOrigin::Peer)
+            .await;
+        assert_eq!(elsewhere, None);
+        let reported =
+            format!("<pasted_content id=\"3f9a\">\n{text}\n</pasted_content id=\"3f9a\">");
+        tmux_event(&store, Some(&reported)).await;
+        assert_eq!(prompts.recv().await.unwrap().origin, PromptOrigin::Unknown);
+
+        // Registered here by path, a hook naming the other server leaves it.
+        let path = crate::tmux::socket_path_or_default("default");
+        let token = store
+            .expect_prompt("%7", path.to_str(), text, PromptOrigin::Peer)
+            .await
+            .unwrap();
+        let mut row = store.by_pane("%7").await.remove(0);
+        row.tmux_socket = Some("/elsewhere/default".into());
+        let at = OffsetDateTime::now_utc();
+        assert_eq!(
+            store.take_expected_prompt(&row, text, at),
+            PromptOrigin::Unknown
+        );
+        assert!(!store.expected_prompt_consumed(token));
+        tmux_event(&store, Some(&reported)).await;
+        assert_eq!(prompts.recv().await.unwrap().origin, PromptOrigin::Peer);
+        assert!(store.expected_prompt_consumed(token));
     }
 
     #[test]
