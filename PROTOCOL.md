@@ -78,6 +78,33 @@ those tokens as `basis` (from the same connection) may be answered with a
 `projects` present only when it changed. The relay keeps the last few
 snapshots it sent; an unknown basis gets the whole snapshot again.
 
+A relay advertising `fleet_decision_batch_v1` answers several filters' reads of
+its decision queue in one `decision_queues` request:
+
+```json
+{ "kind": "decision_queues", "request_id": "r1", "reads": [
+  { "request_id": "r1", "limit": 100, "external": "ordinary", "if_unchanged": "dq1:…" },
+  { "request_id": "r2", "limit": 100, "external": "only" } ] }
+```
+
+A batch holds two or three reads with unique, nonempty ids, the same `limit`
+and distinct `external` filters among `hide`, `ordinary` and `only`; `include`
+is refused. The outer `request_id` is the first read's. `if_unchanged` is
+optional and belongs to its own read. The capability covers batching only: each
+read still needs the capabilities the same single `decision_queue` read needs.
+
+```json
+{ "kind": "decision_queues", "results": [
+  { "request_id": "r1", "external": "ordinary", "result": { "Ok": <FleetCommandResult> } },
+  { "request_id": "r2", "external": "only", "result": { "Err": "message" } } ] }
+```
+
+Each result settles only the pending read with its `request_id` and updates only
+that read's cached queue, so one read's error does not fail the others. When the
+reply would exceed the 8 MiB frame limit, the relay sends the usual `result` or
+`error` frame for each read instead. A controller sends single `decision_queue`
+requests to a relay without the capability.
+
 The controller itself is always represented as host `local`. Its snapshot and
 commands use the same `FleetSnapshot`/`FleetOperation` schema and exact pane
 keys, but tendd executes them against its in-process Store/backends without an
