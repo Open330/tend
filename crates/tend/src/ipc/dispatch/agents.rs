@@ -520,18 +520,20 @@ async fn send_prompt(
                     session_id.as_deref(),
                 );
                 // Judged under the input guard, on the resolved endpoint,
-                // before anything is typed.
+                // before anything is typed; it may narrow the endpoint to
+                // the server it judged.
                 let endpoint = match endpoint {
-                    Ok(socket) if force == Some(false) => crate::prompt_delivery::prompt_gate(
-                        store,
-                        &target,
-                        &pane,
-                        &agents,
-                        socket.as_deref(),
-                        session_id.as_deref(),
-                    )
-                    .await
-                    .map(|()| socket),
+                    Ok(socket) if force == Some(false) => {
+                        crate::prompt_delivery::prompt_gate(
+                            store,
+                            &target,
+                            &pane,
+                            &agents,
+                            socket.as_deref(),
+                            session_id.as_deref(),
+                        )
+                        .await
+                    }
                     endpoint => endpoint,
                 };
                 match endpoint {

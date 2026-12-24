@@ -28,7 +28,8 @@ dropped network, for example) also takes the prompt. Its own `StopFailure` hook
 must have set the row to `error`, which Claude sends only after its last retry,
 and the pane, read twice 400ms apart, must show that error last in the
 transcript above an empty composer. The row has to be on the very tmux server
-typed into (a namesake socket elsewhere is refused) and the session the same
+typed into (a namesake socket elsewhere is refused; the path found first is the
+one read twice and typed into) and the session the same
 before and after the reads. The composer is sampled, not locked: a person can
 still start typing between the second read and the paste. A retry still counting down, a running
 turn, a queued prompt, unsent text, a dialog, a usage limit and any screen Tend

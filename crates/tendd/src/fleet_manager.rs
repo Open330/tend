@@ -1652,19 +1652,20 @@ async fn local_send_prompt(
             backend.kind()
         ));
     }
-    let socket = pane.window.session.endpoint.socket;
+    let mut socket = Some(pane.window.session.endpoint.socket);
     // The same guarded path as IPC `send_prompt`: a fleet prompt waits out a
     // collaboration wake on this pane and is refused while it drains. A gated
     // prompt is judged under that guard, before anything is typed.
     let guard = tend::prompt_delivery::lock_pane(collaboration, &pane.pane_id).await;
     let agents = store.by_pane(&pane.pane_id).await;
     if force == Some(false) {
-        tend::prompt_delivery::prompt_gate(
+        // It may narrow the endpoint to the server it judged.
+        socket = tend::prompt_delivery::prompt_gate(
             store,
             &backend,
             &pane.pane_id,
             &agents,
-            Some(&socket),
+            socket.as_deref(),
             None,
         )
         .await?;
@@ -1677,7 +1678,7 @@ async fn local_send_prompt(
         backend,
         tend::prompt_delivery::PromptDelivery {
             pane: &pane.pane_id,
-            socket: Some(&socket),
+            socket: socket.as_deref(),
             text: &text,
             submit,
             origin: Some(tend::PromptOrigin::declared(origin)),

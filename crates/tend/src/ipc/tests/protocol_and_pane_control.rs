@@ -637,6 +637,9 @@ async fn send_prompt_state_gate_refuses_a_busy_target_unless_forced() {
     handle.await.unwrap();
 }
 
+/// A socket name no real server on the test machine has.
+const FAILED_SOCKET: &str = "tend-failed-turn";
+
 /// Rows that read `error`: %1 a Claude whose turn failed (returned), %2 a
 /// Codex, %3 a Claude only seen on screen to fail, %4 one at its usage limit.
 async fn failed_rows(store: &Store) -> AgentId {
@@ -646,7 +649,7 @@ async fn failed_rows(store: &Store) -> AgentId {
         session_id: session.into(),
         surface: None,
         pane: Some(pane.into()),
-        tmux_socket: Some("default".into()),
+        tmux_socket: Some(FAILED_SOCKET.into()),
         cwd: None,
     };
     let failed = |id| AgentEvent::NotificationFired {
@@ -707,7 +710,7 @@ async fn a_gated_prompt_reaches_a_claude_stopped_on_an_api_error() {
                     pane,
                     "continue",
                     true,
-                    Some("default"),
+                    Some(FAILED_SOCKET),
                     None,
                     Some(false),
                     None,
@@ -791,7 +794,7 @@ async fn a_failed_turn_opens_only_its_own_pane_and_session() {
     backend.show(&[stopped_screen()]);
 
     for session in [None, Some("stopped")] {
-        let refused = send("/elsewhere/default".into(), session)
+        let refused = send(format!("/elsewhere/{FAILED_SOCKET}"), session)
             .await
             .unwrap_err();
         assert!(refused.contains("target_not_idle"), "{refused}");
@@ -800,7 +803,7 @@ async fn a_failed_turn_opens_only_its_own_pane_and_session() {
     assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
 
     // This server's own path is as good as its name.
-    let path = crate::tmux::socket_path_or_default("default");
+    let path = crate::tmux::socket_path_or_default(FAILED_SOCKET);
     send(path.display().to_string(), Some("stopped"))
         .await
         .expect("the same server, spelled as a path");
@@ -808,7 +811,7 @@ async fn a_failed_turn_opens_only_its_own_pane_and_session() {
     sends.lock().unwrap().clear();
 
     // Replaced between the two reads by a session that is idle.
-    let (outcome, ()) = tokio::join!(send("default".into(), None), async {
+    let (outcome, ()) = tokio::join!(send(FAILED_SOCKET.into(), None), async {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let at = OffsetDateTime::now_utc();
         let next = AgentId {
