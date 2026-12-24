@@ -65,6 +65,7 @@ const AGENT_FIELDS: &[&str] = &[
     "recap",
     "ai_title",
     "model",
+    "last_input",
     "started_at",
     "state_entered_at",
     "last_activity_at",
@@ -75,6 +76,9 @@ const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 /// `awaiting_reply`'s fields the app reads.
 const AWAITING_FIELDS: &[&str] = &["question", "since"];
+
+/// `last_input`'s fields the app reads.
+const LAST_INPUT_FIELDS: &[&str] = &["tokens", "at", "cache_ttl_secs"];
 
 /// A selected value: a string capped at [`MAX_TEXT_BYTES`]; an object only
 /// through its own field list (`awaiting_reply`); anything else as is
@@ -94,6 +98,9 @@ fn bounded(field: &str, value: &Value) -> Option<Value> {
         }
         Value::Object(inner) if field == "awaiting_reply" => {
             Some(Value::Object(pick(inner, AWAITING_FIELDS)))
+        }
+        Value::Object(inner) if field == "last_input" => {
+            Some(Value::Object(pick(inner, LAST_INPUT_FIELDS)))
         }
         Value::Object(_) | Value::Array(_) => None,
         other => Some(other.clone()),

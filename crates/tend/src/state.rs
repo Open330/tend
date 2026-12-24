@@ -346,6 +346,13 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub last_response_at: Option<OffsetDateTime>,
+    /// What the latest finished turn last sent the model, and when: how much
+    /// a prompt now sends again if the provider's cache has expired. Set at
+    /// a turn's end (Claude only today), cleared by the next prompt and by a
+    /// session start, which also follows a compaction and an account swap.
+    /// Additive on the wire (`last_input_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input: Option<LastInput>,
     /// The latest turn ended by asking the person something, inferred from
     /// `last_response` (`crate::awaiting_reply`). Meaningful only while the
     /// row is `Idle`; read it through [`Agent::awaiting_reply`]. A persisted
@@ -378,6 +385,46 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_omit: Option<Vec<String>>,
 }
+
+/// The last model request of an agent's main conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastInput {
+    /// Everything the request sent: new, cache-written and cache-read
+    /// tokens.
+    pub tokens: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    /// How long the provider keeps that prompt cached after its last use,
+    /// when the record says. The cache can also go earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u32>,
+}
+
+impl LastInput {
+    /// The provider's cache time has passed, so the next prompt likely
+    /// sends all of [`Self::tokens`] again. False when the time is unknown.
+    #[must_use]
+    pub fn cache_may_have_expired(&self, now: OffsetDateTime) -> bool {
+        self.cache_ttl_secs
+            .is_some_and(|ttl| now - self.at >= time::Duration::seconds(ttl.into()))
+    }
+
+    /// `950`, `150k` or `1.2M`.
+    #[must_use]
+    pub fn tokens_label(&self) -> String {
+        match self.tokens {
+            0..=999 => self.tokens.to_string(),
+            1_000..=999_499 => format!("{}k", (self.tokens + 500) / 1_000),
+            tokens => {
+                let tenths = (tokens + 50_000) / 100_000;
+                format!("{}.{}M", tenths / 10, tenths % 10)
+            }
+        }
+    }
+}
+
+/// Capability a daemon advertises once its rows carry `last_input`.
+pub const LAST_INPUT_CAPABILITY: &str = "last_input_v1";
 
 /// Capability a daemon advertises once its rows carry
 /// `working_unverified_since`.
@@ -661,6 +708,7 @@ impl Agent {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -1255,6 +1303,10 @@ fn mutate_for_event(
             agent.subagents.clear();
             // A new or resumed session has asked nothing yet.
             agent.awaiting_reply = None;
+            // Claude also starts a session after compacting it, and an
+            // account swap resumes on another account's cache: the old size
+            // and age no longer hold.
+            agent.last_input = None;
             // A fresh session means whatever wall the previous turn ran
             // into has been cleared (or the user is starting over) —
             // drop the active-cap marker so the watch row stops glowing
@@ -1265,6 +1317,7 @@ fn mutate_for_event(
             agent.rate_limit_source = None;
         }
         AgentEvent::PromptSubmitted { prompt, .. } => {
+            agent.last_input = None;
             let history_key = agent
                 .pane
                 .clone()
@@ -1379,10 +1432,15 @@ fn mutate_for_event(
             response,
             recap,
             ai_title,
+            last_input,
             idle_confirmed,
             ..
         } => {
             agent.pending_command = None;
+            // An observer's stop carries none and must not erase the hook's.
+            if last_input.is_some() {
+                agent.last_input = *last_input;
+            }
             // Every response-bearing stop decides the marker afresh: an
             // answer that no longer asks clears an earlier question. A
             // response-less stop says nothing about the text, so it keeps
@@ -4428,6 +4486,7 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -5832,6 +5891,7 @@ mod tests {
                 response: Some("done".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -5949,6 +6009,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6283,6 +6344,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6307,6 +6369,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6738,6 +6801,7 @@ mod tests {
                 response: Some("recovered".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: t1,
             })
@@ -6781,6 +6845,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: t0,
             })
@@ -6811,6 +6876,7 @@ mod tests {
                 response: Some("the assistant said hi".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6830,6 +6896,7 @@ mod tests {
             response: response.map(Into::into),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at,
         }
@@ -7046,6 +7113,7 @@ mod tests {
                 response: Some("first answer".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7059,6 +7127,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7146,6 +7215,7 @@ mod tests {
                 ai_title: None,
                 // A bare (markerless) response-less stop — exactly the Codex
                 // permission-gap quirk.
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7184,6 +7254,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at: now,
             })
@@ -7222,6 +7293,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -9080,6 +9152,7 @@ mod tests {
                     last_prompt_origin: None,
                     last_event_at: None,
                     last_response_at: None,
+                    last_input: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -9124,6 +9197,7 @@ mod tests {
                     last_prompt_origin: None,
                     last_event_at: None,
                     last_response_at: None,
+                    last_input: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -9197,6 +9271,7 @@ mod tests {
                         last_prompt_origin: None,
                         last_event_at: None,
                         last_response_at: None,
+                        last_input: None,
                         awaiting_reply: None,
                         working_unverified_since: None,
                     },
@@ -9275,6 +9350,7 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };
@@ -9465,6 +9541,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at: OffsetDateTime::now_utc(),
             })
@@ -9621,6 +9698,7 @@ mod tests {
                     response: None,
                     recap: None,
                     ai_title: None,
+                    last_input: None,
                     idle_confirmed: true,
                     at: at + time::Duration::seconds(1),
                 },
@@ -9778,6 +9856,7 @@ mod tests {
             response: Some("old answer".into()),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: true,
             at,
         };
@@ -10070,6 +10149,7 @@ mod tests {
             response: Some("Done".into()),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at: read.last_activity_at,
         };
@@ -10176,6 +10256,7 @@ mod tests {
             response: Some("old".into()),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at,
         };
@@ -10183,5 +10264,71 @@ mod tests {
             .apply_observed_repair_if_unchanged(&repair, StateSource::ProviderRecord, at)
             .await;
         assert!(store.by_session("gone").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_last_input_holds_only_until_the_next_prompt_or_session_start() {
+        let store = Store::shared();
+        let at = datetime!(2026-12-25 01:00:00 UTC);
+        let input = LastInput {
+            tokens: 150_000,
+            at,
+            cache_ttl_secs: Some(3_600),
+        };
+        let stop = |last_input, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some("done".into()),
+            recap: None,
+            ai_title: None,
+            last_input,
+            idle_confirmed: false,
+            at: at + time::Duration::seconds(seconds),
+        };
+        store.apply(&stop(Some(input), 1)).await;
+        // An observer's stop knows nothing of the transcript.
+        store.apply(&stop(None, 2)).await;
+        let last = || async { store.by_session("s").await.unwrap().last_input };
+        assert_eq!(last().await, Some(input));
+
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id("s"),
+                prompt: "next".into(),
+                at: at + time::Duration::seconds(3),
+            })
+            .await;
+        assert_eq!(last().await, None);
+
+        store.apply(&stop(Some(input), 4)).await;
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at + time::Duration::seconds(5),
+            })
+            .await;
+        assert_eq!(last().await, None);
+    }
+
+    #[test]
+    fn a_last_input_says_its_size_and_when_its_cache_time_passed() {
+        let at = datetime!(2026-12-25 01:00:00 UTC);
+        let input = |tokens, cache_ttl_secs| LastInput {
+            tokens,
+            at,
+            cache_ttl_secs,
+        };
+        let hour = input(1, Some(3_600));
+        assert!(!hour.cache_may_have_expired(at + time::Duration::seconds(3_599)));
+        assert!(hour.cache_may_have_expired(at + time::Duration::seconds(3_600)));
+        assert!(!input(1, None).cache_may_have_expired(at + time::Duration::days(9)));
+        for (tokens, label) in [
+            (950, "950"),
+            (149_600, "150k"),
+            (999_499, "999k"),
+            (999_500, "1.0M"),
+            (1_240_000, "1.2M"),
+        ] {
+            assert_eq!(input(tokens, None).tokens_label(), label);
+        }
     }
 }

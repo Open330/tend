@@ -154,6 +154,29 @@ fn inspector_load(panes: &[PaneNode]) -> InspectorLoad {
     load
 }
 
+/// What a prompt now may send again: the size and age of the last input, and
+/// whether its cache time has passed. A running agent keeps its cache.
+fn last_input_line(agent: &Agent, now: OffsetDateTime) -> String {
+    let Some(input) = agent.last_input.filter(|_| {
+        !matches!(
+            agent.state,
+            tend::AgentState::Working | tend::AgentState::Starting
+        )
+    }) else {
+        return "input  —".into();
+    };
+    let expired = if input.cache_may_have_expired(now) {
+        "  ·  cache may have expired"
+    } else {
+        ""
+    };
+    format!(
+        "input  ~{} tokens  ·  {} ago{expired}",
+        input.tokens_label(),
+        relative_time(input.at, now)
+    )
+}
+
 fn inspector_field_line(
     label: &'static str,
     value: String,
@@ -904,6 +927,7 @@ pub(super) fn render_topology_inspector(
                             .cost_usd
                             .map_or_else(|| "—".into(), |value| format!("${value:.2}"))
                     )),
+                    Line::from(last_input_line(agent, now)),
                     Line::from(format!(
                         "processes  {}  ·  shells {}  ·  subagents {}",
                         agent.workload.process_count,
@@ -992,5 +1016,39 @@ pub(super) fn render_topology_inspector(
         ) {
             render_window_mosaic(f, mosaic_area, window, capture, theme, spin);
         }
+    }
+}
+
+#[cfg(test)]
+mod last_input_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_input_line_shows_only_at_rest() {
+        let now = OffsetDateTime::now_utc();
+        let mut agent = super::super::tests::fake_agent(
+            "s",
+            Some("%1"),
+            tend::AgentKind::ClaudeCode,
+            tend::AgentState::Idle,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(last_input_line(&agent, now), "input  —");
+        agent.last_input = Some(tend::state::LastInput {
+            tokens: 150_000,
+            at: now - time::Duration::minutes(5),
+            cache_ttl_secs: Some(3_600),
+        });
+        assert_eq!(
+            last_input_line(&agent, now),
+            "input  ~150k tokens  ·  5m ago"
+        );
+        let later = now + time::Duration::hours(1);
+        assert!(last_input_line(&agent, later).ends_with("cache may have expired"));
+        agent.state = tend::AgentState::Working;
+        assert_eq!(last_input_line(&agent, later), "input  —");
     }
 }

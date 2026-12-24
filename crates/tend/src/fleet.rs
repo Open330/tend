@@ -596,6 +596,7 @@ const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
     "state",
     "model",
     "context_used_pct",
+    "last_input",
     "rate_limited_until",
     "rate_limit_scope",
     "started_at",

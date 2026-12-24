@@ -287,6 +287,9 @@ pub enum AgentEvent {
         /// recap, so it's the practical steady-state summary.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ai_title: Option<String>,
+        /// The turn's last model request, from Claude's transcript.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_input: Option<crate::state::LastInput>,
         /// Positive evidence the agent is now idle: set by the SYNTHETIC
         /// detection producers (screen inference / the herdr bridge) when
         /// they have OBSERVED the pane go idle, and by the opencode adapter,
@@ -481,6 +484,7 @@ mod tests {
             response: None,
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at: datetime!(2026-04-24 12:00:00 UTC),
         };

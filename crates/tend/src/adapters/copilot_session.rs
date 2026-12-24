@@ -262,6 +262,7 @@ pub async fn poll(store: &crate::state::SharedStore, home: &Path) {
                 // `abort`). Without it the Store keeps a response-less stop
                 // on a waiting row waiting, as it must for Codex's early
                 // `Stop`.
+                last_input: None,
                 idle_confirmed: true,
                 at,
             },
@@ -708,6 +709,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at: OffsetDateTime::now_utc(),
             };

@@ -378,6 +378,12 @@ export function mountExplore(root, deps) {
     const text = item.latest || (item.state ? S.noSummary : item.command);
     if (text) box.append(el("p", `ex-card-text${item.latest ? "" : " none"}`, text));
     if (item.activityAt) box.append(el("div", "ex-card-meta", `${S.exploreSorts.recent} · ${when(item.activityAt)}`));
+    if (item.lastInput) {
+      const { size, at, expired } = item.lastInput;
+      const line = el("div", "ex-card-meta", [S.lastInput(size), when(at), expired ? S.cacheMayHaveExpired : null].filter(Boolean).join(" · "));
+      line.title = S.lastInputHelp;
+      box.append(line);
+    }
     return box;
   }
 

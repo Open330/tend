@@ -96,6 +96,8 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
     let lastPromptAt: Date?
     let lastResponseAt: Date?
     let startedAt: Date?
+    /// What its latest finished turn last sent the model (`last_input_v1`).
+    let lastInput: TendLastInput?
 
     var id: String { sessionID.isEmpty ? (pane ?? "") : sessionID }
 
@@ -114,6 +116,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         case lastPromptAt = "last_prompt_at"
         case lastResponseAt = "last_response_at"
         case startedAt = "started_at"
+        case lastInput = "last_input"
     }
 
     init(from decoder: Decoder) throws {
@@ -142,6 +145,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         lastPromptAt = text(.lastPromptAt).flatMap(Timestamp.parse)
         lastResponseAt = text(.lastResponseAt).flatMap(Timestamp.parse)
         startedAt = text(.startedAt).flatMap(Timestamp.parse)
+        lastInput = (try? values.decodeIfPresent(TendLastInput.self, forKey: .lastInput)) ?? nil
     }
 
     var status: AgentStatus { AgentStatus(state: state, awaitingReply: awaitingReply) }

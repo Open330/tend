@@ -594,6 +594,7 @@ async fn send_prompt_state_gate_refuses_a_busy_target_unless_forced() {
             response: None,
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at: OffsetDateTime::now_utc(),
         })

@@ -267,6 +267,7 @@ struct AgentDetailView: View {
                         if let pane = a.pane { row(String(localized: "Pane"), pane) }
                         if let cwd = a.cwd { row(String(localized: "Folder"), cwd) }
                         if let model = a.model { row(String(localized: "Model"), model) }
+                        if let input = a.lastInput?.text(state: a.state) { row(String(localized: "Last input"), input) }
                     }
                 }
             }

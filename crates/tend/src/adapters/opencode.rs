@@ -175,6 +175,7 @@ fn normalize(envelope: &Envelope, pane: Option<String>, at: OffsetDateTime) -> O
                 .map(|text| truncate(text, 8000)),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: true,
             at,
         }),

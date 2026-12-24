@@ -332,6 +332,7 @@ impl HookAdapter for ClaudeAdapter {
                     .map(transcript::last_session_summary)
                     .unwrap_or_default();
                 let recap = summary.recap.map(|r| truncate(r, 2_000));
+                let last_input = summary.last_input;
                 let ai_title = summary.ai_title.map(|t| truncate(t, 200));
                 let outcome = input
                     .transcript_path
@@ -346,6 +347,7 @@ impl HookAdapter for ClaudeAdapter {
                         response: Some(super::hook::truncate_response(text)),
                         recap,
                         ai_title,
+                        last_input,
                         idle_confirmed: false,
                         at,
                     },
@@ -354,6 +356,7 @@ impl HookAdapter for ClaudeAdapter {
                         response: None,
                         recap,
                         ai_title,
+                        last_input,
                         idle_confirmed: false,
                         at,
                     },
@@ -1059,6 +1062,21 @@ mod tests {
                 assert_eq!(response.as_deref(), Some("hello from the model"));
             }
             _ => panic!("expected TurnStopped"),
+        }
+    }
+
+    #[test]
+    fn stop_carries_the_last_input() {
+        let f = transcript_with(&[
+            r#"{"type":"assistant","timestamp":"2026-12-25T01:00:00Z","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":88,"cache_creation":{"ephemeral_1h_input_tokens":10}}}}"#,
+        ]);
+        let input = stop_input(Some(f.path().to_path_buf()));
+        match ClaudeAdapter::normalize(Event::Stop, input, None) {
+            AgentEvent::TurnStopped { last_input, .. } => {
+                let last = last_input.expect("the transcript has a request");
+                assert_eq!((last.tokens, last.cache_ttl_secs), (100, Some(3_600)));
+            }
+            other => panic!("expected TurnStopped, got {other:?}"),
         }
     }
 

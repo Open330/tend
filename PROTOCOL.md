@@ -1044,6 +1044,13 @@ Same fields as stored in the registry:
 }
 ```
 
+`last_input` (capability `last_input_v1`) is additive and optional:
+`{ "tokens": 150000, "at": "2026-04-24T12:03:20Z", "cache_ttl_secs": 3600 }`,
+the last model request of the agent's main conversation (Claude Code only).
+`tokens` counts new, cache-written and cache-read input. `cache_ttl_secs` is
+absent when the transcript does not say; the provider can drop a cache earlier.
+It is set by `turn_stopped` and cleared by `prompt_submitted` and `started`.
+
 `state_source` (capability `agent_state_source_v1`) is additive and optional:
 which kind of signal set the current `state`, and when that signal was
 observed. It is absent on rows restored from a snapshot written before it
