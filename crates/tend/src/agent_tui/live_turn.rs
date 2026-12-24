@@ -85,9 +85,7 @@ fn claude_spinner(text: &str, bullet_is_spinner: bool) -> bool {
         }
         // Also a message's mark, so the label alone is usually not enough.
         "●" | "⏺" => {
-            let timed = rest
-                .strip_prefix('(')
-                .is_some_and(|inside| inside.split(" · ").any(is_elapsed));
+            let timed = rest.strip_prefix('(').is_some_and(opens_with_counter);
             let quoted = label.contains(['✢', '✳', '✶', '✻', '✽', '"', '`']);
             let lone_verb = mark == "●"
                 && bullet_is_spinner
@@ -98,6 +96,21 @@ fn claude_spinner(text: &str, bullet_is_spinner: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a spinner's parenthesis opens with its counter, or with the hook
+/// status that takes the counter's place and moves it one part on
+/// (`running Stop hooks… 0/2 · 38s`). A time further in is a message's own:
+/// `(12 tests · 3s)`.
+fn opens_with_counter(inside: &str) -> bool {
+    let mut parts = inside.split(" · ");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let hook = first
+        .strip_prefix("running ")
+        .is_some_and(|rest| rest.contains(" hook"));
+    is_elapsed(first) || (hook && parts.next().is_some_and(is_elapsed))
 }
 
 /// `Baked for 2m`, `Waiting for 4 background agents`.
@@ -362,6 +375,12 @@ mod tests {
                 "⏺ Waiting for CI… (run 4512 · 12m elapsed)",
                 "  ⏵⏵ auto mode on",
             ),
+            (80, "⏺ Tests passed… (12 tests · 3s)", "  ⏵⏵ auto mode on"),
+            (
+                80,
+                "⏺ All green… (running total 12 · 3s)",
+                "  ⏵⏵ auto mode on",
+            ),
             (
                 80,
                 "⏺ Next check is scheduled… (2h from now)",
@@ -381,7 +400,9 @@ mod tests {
                 "{width}\n{screen}"
             );
         }
-        // `●` may be a message's mark: alone it is no evidence.
+        // `●` may be a message's mark: with no `⏺` message in view to tell
+        // them apart, and the footer's hint cut away, a bare `● Doodling…`
+        // reads as idle even when it is the spinner. A known limit.
         let rule = "─".repeat(20);
         let screen = format!("● Waiting…\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n");
         assert!(!turn_running(&screen), "{screen}");

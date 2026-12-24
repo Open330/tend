@@ -84,7 +84,9 @@ idle    = ['(?m)^\s*>\s*$']
   composer as `working` (`agent_tui::live_turn`, shared with the prompt, stop
   and account-swap checks). It knows Claude's and Codex's layout and accepts
   the forms a narrow pane leaves: a cut hint (`· esc to…`), a wrapped counter,
-  a spinner without its suffix. Off unless set; a user override of `claude` or
+  a spinner without its suffix. Known limit: `●` is also a message's mark, so
+  a bare `● Doodling…` with the hint cut away and no `⏺` message in view reads
+  as idle. Off unless set; a user override of `claude` or
   `codex` has to set it too.
 - **Unknown top-level keys are tolerated** (not rejected) so a manifest written
   for a newer tend still loads its known rules. A malformed regex, empty
