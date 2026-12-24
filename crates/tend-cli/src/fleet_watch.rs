@@ -3880,7 +3880,7 @@ fn window_inspector(host: Option<&FleetHostSnapshot>, window: &WindowNode) -> Ve
             pane.key.pane_id,
             pane.agent
                 .as_ref()
-                .map_or("process", |agent| agent_state_label(agent)),
+                .map_or_else(|| "process".to_owned(), agent_state_label),
             pane.agent
                 .as_ref()
                 .map_or_else(|| safe_text(&pane.current_command), agent_summary)
@@ -4747,7 +4747,7 @@ fn state_label(state: AgentState) -> &'static str {
 }
 
 /// An agent's state, naming the background work an idle one waits on.
-fn agent_state_label(agent: &Agent) -> String {
+fn agent_state_label(agent: &tend::Agent) -> String {
     agent.background().map_or_else(
         || state_label(agent.state).to_owned(),
         |work| format!("background · {}", work.label()),

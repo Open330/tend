@@ -462,10 +462,12 @@ const BACKGROUND_KINDS = ["shells", "agents", "others", "scheduled"];
 
 /// What an idle agent left running when its turn ended (`background`): the
 /// kinds and their counts, `[]` when it said nothing was left, null when it
-/// did not say.
+/// did not say, or not in numbers.
 export function backgroundWork(work) {
   if (!work || typeof work !== "object") return null;
-  return BACKGROUND_KINDS.map((kind) => [kind, Number(work[kind]) || 0]).filter(([, count]) => count > 0);
+  const counts = BACKGROUND_KINDS.map((kind) => [kind, work[kind] ?? 0]);
+  if (!counts.every(([, count]) => Number.isInteger(count))) return null;
+  return counts.filter(([, count]) => count > 0);
 }
 
 /// What the agent last sent the model (`last_input`): how much a prompt now

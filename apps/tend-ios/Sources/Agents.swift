@@ -206,9 +206,10 @@ struct HostDetailView: View {
             case .asked: 2
             case .limited: 3
             case .working: 4
-            case .idle: 5
-            case .done: 6
-            case .other: 7
+            case .background: 5
+            case .idle: 6
+            case .done: 7
+            case .other: 8
             }
         }
         if rank(left) != rank(right) { return rank(left) < rank(right) }

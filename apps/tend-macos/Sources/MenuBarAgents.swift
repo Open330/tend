@@ -20,7 +20,7 @@ struct TendMenuBarAgent: Identifiable {
     }
     var status: TendAgentStatus { hosted.agent.status }
     var appearance: TendMenuBarAgentAppearance { TendMenuBarAgentAppearance(identity: id, kind: hosted.agent.kind) }
-    var isUnreadCompletion: Bool { unread && hosted.agent.state == "idle" && !status.isBackground }
+    var isUnreadCompletion: Bool { unread && status == .idle }
     var menuStatusSymbol: String { isUnreadCompletion ? "checkmark.circle.fill" : status.symbol }
     var menuStatusColor: Color { TendMenuBarAgentAppearance.statusColor(status, finished: isUnreadCompletion) }
     var menuStatusLabel: String { isUnreadCompletion ? String(localized: "Finished") : status.label() }

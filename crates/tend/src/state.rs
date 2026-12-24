@@ -403,28 +403,38 @@ pub struct Agent {
 
 impl Agent {
     /// The background work an idle agent waits on; None when it is not idle,
-    /// has none, or did not say.
+    /// has none, did not say, or asked the person something (its question
+    /// comes first).
     #[must_use]
     pub fn background(&self) -> Option<BackgroundWork> {
-        self.background
-            .filter(|work| self.state == AgentState::Idle && !work.is_empty())
+        self.background.filter(|work| {
+            self.state == AgentState::Idle && self.awaiting_reply.is_none() && !work.is_empty()
+        })
     }
 
     /// Keep what a turn that ended at `at` left running, unless a later
-    /// prompt, session start or finished turn is already known.
+    /// prompt, session start or report is already known. Its own time, not
+    /// `last_response_at`: a turn can end without a response.
     fn record_background(&mut self, work: BackgroundWork, at: OffsetDateTime) {
         if self.last_input_after.is_none_or(|after| at >= after)
-            && self.last_response_at.is_none_or(|last| at >= last)
+            && self.background_at().is_none_or(|last| at >= last)
         {
-            self.background = Some(work);
+            self.background = Some(BackgroundWork {
+                at: Some(at),
+                ..work
+            });
         }
+    }
+
+    fn background_at(&self) -> Option<OffsetDateTime> {
+        self.background.and_then(|work| work.at)
     }
 
     /// A prompt or session start at `at`: a request up to then no longer
     /// describes the conversation. One made after it (the start arrived
     /// late) still does.
     fn end_last_input(&mut self, at: OffsetDateTime) {
-        if self.last_response_at.is_none_or(|last| at >= last) {
+        if self.background_at().is_none_or(|last| at >= last) {
             self.background = None;
         }
         self.last_input_after = self.last_input_after.max(Some(at));
@@ -457,12 +467,19 @@ pub struct BackgroundWork {
     pub others: u32,
     /// Scheduled prompts of the session itself.
     pub scheduled: u32,
+    /// When the turn that left it ended, set as tendd records it: hooks can
+    /// arrive out of order.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub at: Option<OffsetDateTime>,
 }
 
 impl BackgroundWork {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        [self.shells, self.agents, self.others, self.scheduled] == [0; 4]
     }
 
     /// `1 shell, 2 agents, 1 scheduled`; empty when there is none.
@@ -1553,7 +1570,7 @@ fn mutate_for_event(
             if let Some(input) = last_input {
                 agent.record_last_input(*input);
             }
-            // Likewise; and read before this stop's response sets its time.
+            // Likewise.
             if let Some(work) = background {
                 agent.record_background(*work, at);
             }
@@ -10546,7 +10563,7 @@ mod tests {
         store.apply(&stop(Some(shell), 10)).await;
         // An observer's stop does not know.
         store.apply(&stop(None, 11)).await;
-        assert_eq!(row().await.background(), Some(shell));
+        assert_eq!(row().await.background().unwrap().label(), "1 shell");
 
         // The shell finished and woke the agent: working, then nothing left.
         store.apply(&prompt(20)).await;
@@ -10557,9 +10574,8 @@ mod tests {
             .apply(&stop(Some(BackgroundWork::default()), 30))
             .await;
         assert_eq!(row().await.background(), None);
-        assert_eq!(
-            row().await.background,
-            Some(BackgroundWork::default()),
+        assert!(
+            row().await.background.is_some_and(|work| work.is_empty()),
             "nothing left is not the same as unknown"
         );
 
@@ -10576,6 +10592,75 @@ mod tests {
         assert_eq!(row().await.background(), None, "working, not waiting");
     }
 
+    /// Hooks out of order around a turn that ended without a response, and
+    /// across a daemon restart.
+    #[tokio::test]
+    async fn late_events_neither_bring_old_background_work_back_nor_drop_the_latest() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let stop = |shells, response: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: response.map(Into::into),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: Some(BackgroundWork {
+                shells,
+                ..BackgroundWork::default()
+            }),
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let prompt = |seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: "go".into(),
+            at: at(seconds),
+        };
+        let shells = |agent: &Agent| agent.background.map(|work| work.shells);
+
+        let store = Store::shared();
+        store.apply(&prompt(0)).await;
+        store.apply(&stop(1, Some("started"), 10)).await;
+        store.apply(&stop(0, None, 20)).await;
+        // The first stop again, before and after a restart.
+        store.apply(&stop(1, Some("started"), 10)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(shells(&row), Some(0));
+        let saved = serde_json::to_value(&row).unwrap();
+        let store = Store::shared();
+        store
+            .hydrate(vec![serde_json::from_value(saved).unwrap()])
+            .await;
+        store.apply(&stop(1, Some("started"), 10)).await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(0));
+
+        // A prompt from before the latest report arrives after it.
+        store.apply(&stop(2, None, 40)).await;
+        store.apply(&prompt(35)).await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(2));
+        store.apply(&prompt(50)).await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), None);
+    }
+
+    #[test]
+    fn a_question_comes_before_background_work() {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "kind": "claude_code", "agent_session_id": "s", "cwd": "/repo", "state": "idle",
+            "started_at": "2026-12-25T01:00:00Z", "last_activity_at": "2026-12-25T01:00:00Z",
+            "background": {"shells": 1},
+        }))
+        .unwrap();
+        assert!(agent.background().is_some());
+        let asked = Agent {
+            awaiting_reply: Some(AwaitingReply {
+                question: "Ship it?".into(),
+                since: agent.started_at,
+            }),
+            ..agent
+        };
+        assert_eq!(asked.background(), None);
+    }
+
     #[test]
     fn background_work_names_its_kinds() {
         let work = BackgroundWork {
@@ -10583,6 +10668,7 @@ mod tests {
             agents: 2,
             others: 1,
             scheduled: 1,
+            at: None,
         };
         assert_eq!(work.label(), "1 shell, 2 agents, 1 task, 1 scheduled");
         assert_eq!(BackgroundWork::default().label(), "");

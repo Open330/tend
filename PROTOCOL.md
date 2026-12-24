@@ -1059,7 +1059,8 @@ arrives.
 left running or scheduled when its latest turn ended (Claude Code only).
 `agents` counts subagents, teammates, workflows and cloud sessions; `others`
 counts monitors, MCP tasks and kinds the daemon does not know. All zero means
-the agent reported nothing left; absent means it did not report. It is set by
+the agent reported nothing left; absent means it did not report. An optional
+`at` is when that turn ended, by which late events are told. It is set by
 `turn_stopped`, cleared as `last_input` is, and means something only while
 `state` is `idle`. Commands and descriptions are never carried.
 

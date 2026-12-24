@@ -213,17 +213,26 @@ pub struct Input {
 }
 
 /// What a `Stop` payload says is still running or scheduled, as counts.
-/// None when it does not carry the task list (an older Claude Code).
+/// None when it carries neither list (an older Claude Code), or one in a
+/// shape this build cannot read: "nothing left" is never a guess.
 fn background_work(
     tasks: Option<&serde_json::Value>,
     crons: Option<&serde_json::Value>,
 ) -> Option<crate::state::BackgroundWork> {
-    let tasks = tasks?.as_array()?;
+    let scheduled = match crons {
+        Some(crons) => u32::try_from(crons.as_array()?.len()).unwrap_or(u32::MAX),
+        None => 0,
+    };
+    if tasks.is_none() && scheduled == 0 {
+        return None;
+    }
     let mut work = crate::state::BackgroundWork {
-        scheduled: crons
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, |crons| u32::try_from(crons.len()).unwrap_or(u32::MAX)),
+        scheduled,
         ..Default::default()
+    };
+    let tasks = match tasks {
+        Some(tasks) => tasks.as_array()?.as_slice(),
+        None => &[],
     };
     for task in tasks {
         let kind = match task.get("type").and_then(serde_json::Value::as_str) {
@@ -737,6 +746,8 @@ mod tests {
             error_details: None,
             last_assistant_message: None,
             tool_input: None,
+            background_tasks: None,
+            session_crons: None,
         }
     }
 
@@ -831,6 +842,8 @@ mod tests {
             error_details: None,
             last_assistant_message: None,
             tool_input: None,
+            background_tasks: None,
+            session_crons: None,
         }
     }
 
@@ -902,6 +915,8 @@ mod tests {
             error_details: None,
             last_assistant_message: None,
             tool_input: None,
+            background_tasks: None,
+            session_crons: None,
         }
     }
 
@@ -918,6 +933,8 @@ mod tests {
             error_details: Some(format!("{error} details")),
             last_assistant_message: last_assistant_message.map(Into::into),
             tool_input: None,
+            background_tasks: None,
+            session_crons: None,
         }
     }
 
@@ -1124,6 +1141,7 @@ mod tests {
                 agents,
                 others,
                 scheduled,
+                at: None,
             })
         };
         assert_eq!(
@@ -1151,6 +1169,14 @@ mod tests {
         assert_eq!(
             background(serde_json::json!({"background_tasks": "many"})),
             None
+        );
+        assert_eq!(
+            background(serde_json::json!({"background_tasks": [], "session_crons": "bad"})),
+            None
+        );
+        assert_eq!(
+            background(serde_json::json!({"session_crons": [{"id": "c"}]})),
+            work(0, 0, 0, 1)
         );
     }
 
