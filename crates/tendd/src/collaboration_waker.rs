@@ -1489,23 +1489,15 @@ async fn send_idle_primary_pointer(
         return false;
     };
     // The person may have started typing while the reservation committed.
-    let still_ready = match &ready {
-        PrimaryReady::Idle => Box::pin(idle_primary_prompt_empty(recipient, backends)).await,
-        // Read anew: a turn that ran and failed meanwhile is another error.
-        PrimaryReady::StoppedOnError { .. } => Box::pin(errored_primary_ready(
-            collaboration,
-            store,
-            recipient,
-            request,
-            backends,
-        ))
-        .await
-        .and_then(|again| {
-            (again == ready)
-                .then_some(())
-                .ok_or(PointerHoldReason::OccupantChanged)
-        }),
-    };
+    let still_ready = Box::pin(primary_still_ready(
+        collaboration,
+        store,
+        recipient,
+        request,
+        backends,
+        &ready,
+    ))
+    .await;
     if let Err(reason) = still_ready {
         let _ = collaboration
             .release_idle_primary_pointer(&request.id, reserved_at)
@@ -1521,10 +1513,7 @@ async fn send_idle_primary_pointer(
         backend,
         tend::prompt_delivery::PromptDelivery {
             pane: &recipient.pane,
-            socket: match &ready {
-                PrimaryReady::Idle => recipient.socket.as_deref(),
-                PrimaryReady::StoppedOnError { socket, .. } => Some(socket),
-            },
+            socket: ready.socket(recipient),
             text: &prompt,
             submit: true,
             origin: Some(tend::PromptOrigin::Peer),
@@ -1672,6 +1661,45 @@ async fn idle_primary_ready(
     }
     Box::pin(idle_primary_prompt_empty(recipient, backends)).await?;
     Ok(PrimaryReady::Idle)
+}
+
+impl PrimaryReady {
+    /// The server to type on.
+    fn socket<'a>(&'a self, recipient: &'a tend::collaboration::Participant) -> Option<&'a str> {
+        match self {
+            Self::Idle => recipient.socket.as_deref(),
+            Self::StoppedOnError { socket, .. } => Some(socket),
+        }
+    }
+}
+
+/// The last look before typing: the prompt is still empty, and an errored
+/// session still stands on the same error (read anew, as a turn that ran and
+/// failed meanwhile is another one).
+async fn primary_still_ready(
+    collaboration: &CollaborationStore,
+    store: &tend::Store,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    ready: &PrimaryReady,
+) -> Result<(), PointerHoldReason> {
+    if *ready == PrimaryReady::Idle {
+        return Box::pin(idle_primary_prompt_empty(recipient, backends)).await;
+    }
+    let again = Box::pin(errored_primary_ready(
+        collaboration,
+        store,
+        recipient,
+        request,
+        backends,
+    ))
+    .await?;
+    if again == *ready {
+        Ok(())
+    } else {
+        Err(PointerHoldReason::OccupantChanged)
+    }
 }
 
 /// The rows not stopped on `recipient`'s exact endpoint.
