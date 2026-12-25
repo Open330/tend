@@ -1317,19 +1317,12 @@ mod tests {
         }
     }
 
-    /// `holder`'s session on this host, idle since `ago`.
+    /// `holder`'s session on this host, idle since it started `ago`.
     async fn idle_since(ago: time::Duration) -> crate::state::Store {
         let registry = gone();
-        resume(&registry, "holder").await;
         registry
-            .apply(&AgentEvent::TurnStopped {
+            .apply(&AgentEvent::Started {
                 id: holder_id(),
-                response: None,
-                recap: None,
-                ai_title: None,
-                last_input: None,
-                background: None,
-                idle_confirmed: false,
                 at: OffsetDateTime::now_utc() - ago,
             })
             .await;
@@ -1364,6 +1357,17 @@ mod tests {
         row.claimed_at = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
         store.commit_request_rows(&[row.clone()]).await.unwrap();
 
+        // As it is now it holds nothing back, so what follows is refused for
+        // the reason named and no other.
+        let agents = rested.hold().await.agents();
+        assert_eq!(
+            rested_holds(
+                &store.requests.read().await,
+                &agents,
+                OffsetDateTime::now_utc()
+            ),
+            std::collections::HashSet::from([held.id.clone()])
+        );
         // Not positively at rest: gone, or idle only for a moment.
         refused(follow_up(&store, &gone(), &writer, 2, true).await);
         let just_now = idle_since(time::Duration::ZERO).await;
