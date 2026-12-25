@@ -2,7 +2,9 @@ use super::*;
 use crate::test_support::*;
 // The worker-drain test drives the waker's delivery paths as well.
 #[cfg(target_os = "linux")]
-use crate::collaboration_waker::{deliver_full_collaboration_request, send_collaboration_wake};
+use crate::collaboration_waker::{
+    deliver_full_collaboration_request, send_collaboration_wake_holding,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tend::backend::{BackendCaps, HostKind, PaneBackend};
@@ -633,9 +635,11 @@ async fn worker_drain_gates_ordinary_wakes_full_delivery_and_automation_io() {
         acquired,
         tend::collaboration::WorkerDrainAcquire::Acquired { .. }
     ));
-    assert_eq!(
-        send_collaboration_wake(&c, p, "notice", &backends, &store).await,
-        (false, false)
+    let guard = tend::prompt_delivery::lock_pane(&c, &p.pane).await;
+    assert!(
+        send_collaboration_wake_holding(guard, &rows, &c, p, "notice", &backends, &store)
+            .await
+            .is_none()
     );
     let other = CollaborationStore::in_memory(CollaborationOptions::default());
     let mut sender = p.clone();

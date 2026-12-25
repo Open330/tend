@@ -746,35 +746,35 @@ fn wakeable_sender<'a>(
     })
 }
 
-/// What allows typing a wake to a sender.
-enum SenderReady {
-    /// Idle in the scan; [`send_sender_wake`] looks at its row again.
-    Idle,
-    /// Stopped on an API error above an empty prompt, with the pane's input
-    /// guard held since that was read.
-    StoppedOnError {
-        guard: tend::prompt_delivery::PaneInputGuard,
-        ready: PrimaryReady,
-    },
+/// What allows typing a wake to a sender, with the pane's input guard held
+/// since that was read.
+struct SenderReady {
+    guard: tend::prompt_delivery::PaneInputGuard,
+    ready: PrimaryReady,
 }
 
-/// Whether `sender` can be woken now. One whose turn ended on an API error
-/// never goes idle by itself, so its replies would wait for someone to type;
-/// it qualifies on the same proof as a primary's pointer
-/// ([`stopped_on_error_ready`]).
+/// Whether `sender` can be woken now: idle with nobody typing there
+/// ([`idle_sender_ready`]), or stopped on an API error. The latter never goes
+/// idle by itself, so its replies would wait for someone to type; it qualifies
+/// on the same proof as a primary's pointer ([`stopped_on_error_ready`]).
 async fn sender_ready(
     collaboration: &CollaborationStore,
     store: &tend::Store,
     sender: &tend::collaboration::Participant,
     backends: &[tend::SharedBackend],
 ) -> Option<SenderReady> {
-    if sender.state != tend::AgentState::Error {
-        return Some(SenderReady::Idle);
-    }
     let guard = tend::prompt_delivery::lock_pane(collaboration, &sender.pane).await;
+    if sender.state != tend::AgentState::Error {
+        return Box::pin(idle_sender_ready(store, sender, backends))
+            .await
+            .then_some(SenderReady {
+                guard,
+                ready: PrimaryReady::Idle,
+            });
+    }
     let ready = stopped_on_error_ready(collaboration, store, sender, backends);
     match Box::pin(ready).await {
-        Ok(ready) => Some(SenderReady::StoppedOnError { guard, ready }),
+        Ok(ready) => Some(SenderReady { guard, ready }),
         Err(reason) => {
             tracing::debug!(pane = sender.pane, ?reason, "errored sender not woken");
             None
@@ -782,11 +782,43 @@ async fn sender_ready(
     }
 }
 
+/// `sender` still owns its pane and is idle, and no person has typed into its
+/// prompt: the wake would join their draft and submit it. Only a draft that is
+/// plainly on screen holds the wake, and only in a primary: a worker's
+/// leftover text is an earlier delivery's.
+async fn idle_sender_ready(
+    store: &tend::Store,
+    sender: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let drafting = !sender.accepts_peer_work() && Box::pin(draft_on_screen(sender, backends)).await;
+    // Read last: a turn may start while the screen is read.
+    let agents = store.by_pane(&sender.pane).await;
+    !drafting && tend::collaboration::still_idle_owner(&agents, sender)
+}
+
+async fn draft_on_screen(
+    sender: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &sender.pane) else {
+        return false;
+    };
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        backend
+            .capture_pane_on(sender.socket.as_deref(), &sender.pane)
+            .is_some_and(|raw| tend::worker_stop::draft_typed(&raw, sender.agent_kind))
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Type a reserved wake to its sender, as `(sent, submitted)`.
 ///
-/// `sender` came from a scan taken before the reservation. Nothing is typed
-/// into a pane whose agent has since started work, failed anew or been
-/// replaced; what it is owed stays owed.
+/// Checked again after the reservation: nothing is typed into a pane whose
+/// agent has since started work, failed anew or been replaced, or where a
+/// person began to type; what it is owed stays owed.
 async fn send_sender_wake(
     collaboration: &CollaborationStore,
     sender: &tend::collaboration::Participant,
@@ -795,18 +827,14 @@ async fn send_sender_wake(
     backends: &[tend::SharedBackend],
     store: &tend::Store,
 ) -> (bool, bool) {
-    let (guard, ready) = match ready {
-        SenderReady::Idle => {
-            let agents = store.by_pane(&sender.pane).await;
-            if !tend::collaboration::still_idle_owner(&agents, sender) {
-                return (false, false);
-            }
-            return send_collaboration_wake(collaboration, sender, prompt, backends, store).await;
-        }
-        SenderReady::StoppedOnError { guard, ready } => (guard, ready),
+    let SenderReady { guard, ready } = ready;
+    let still = if ready == PrimaryReady::Idle {
+        Box::pin(idle_sender_ready(store, sender, backends)).await
+    } else {
+        let still = primary_still_ready(collaboration, store, sender, backends, &ready);
+        Box::pin(still).await.is_ok()
     };
-    let still = primary_still_ready(collaboration, store, sender, backends, &ready);
-    if Box::pin(still).await.is_err() {
+    if !still {
         return (false, false);
     }
     // Typed on the very server whose screen was read.
@@ -2404,28 +2432,6 @@ fn clear_wake_inflight_for_agent(
         .retain(|(key_pane, key_socket, _)| key_pane != pane || *key_socket != agent.tmux_socket);
 }
 
-pub(super) async fn send_collaboration_wake(
-    collaboration: &CollaborationStore,
-    participant: &tend::collaboration::Participant,
-    prompt: &str,
-    backends: &[tend::SharedBackend],
-    store: &tend::Store,
-) -> (bool, bool) {
-    let guard = tend::prompt_delivery::lock_pane(collaboration, &participant.pane).await;
-    let agents = store.by_pane(&participant.pane).await;
-    let delivered = send_collaboration_wake_holding(
-        guard,
-        &agents,
-        collaboration,
-        participant,
-        prompt,
-        backends,
-        store,
-    )
-    .await;
-    wake_outcome(delivered, &participant.pane)
-}
-
 /// `(sent, submitted)` of a wake; a submitted one is confirmed in the
 /// background.
 fn wake_outcome(delivered: Option<tend::prompt_delivery::Delivered>, pane: &str) -> (bool, bool) {
@@ -2444,9 +2450,9 @@ fn wake_outcome(delivered: Option<tend::prompt_delivery::Delivered>, pane: &str)
     (true, submitted)
 }
 
-/// [`send_collaboration_wake`] with the pane's input guard already held and
+/// Type a wake with the pane's input guard already held and
 /// `agents` read after it was taken.
-async fn send_collaboration_wake_holding(
+pub(super) async fn send_collaboration_wake_holding(
     guard: tend::prompt_delivery::PaneInputGuard,
     agents: &[tend::state::Agent],
     collaboration: &CollaborationStore,
