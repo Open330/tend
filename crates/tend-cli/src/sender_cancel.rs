@@ -1,8 +1,8 @@
 //! `tend msg cancel` and `tend_update_request(action=cancel)`: the sender
 //! takes back its own request, here or on the Fleet host it was sent to.
 use tend::collaboration::sender_cancel::{SenderCancel, SENDER_CANCEL_CAPABILITY};
-use tend::collaboration::{CollaborationReadView, CollaborationRequest};
-use tend::ipc::{Client, CollaborationOrigin};
+use tend::collaboration::{CollaborationOrigin, CollaborationReadView, CollaborationRequest};
+use tend::ipc::Client;
 
 /// Cancel `request_id` for `origin`. `host` names the Fleet host that holds
 /// it, `duplicate_of` the sender's other request it repeats.

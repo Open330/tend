@@ -5,6 +5,8 @@ use crate::event::{AgentEvent, AgentId};
 use crate::state::Store;
 use time::Duration;
 
+type Change = fn(&mut CollaborationRequest);
+
 fn participant(pane: &str, session: &str) -> Participant {
     serde_json::from_value(serde_json::json!({
         "launch_purpose": "worker", "agent_kind": "codex", "agent_session_id": session,
@@ -78,7 +80,7 @@ fn execute(path: &str) -> NewRequest {
     }
 }
 
-fn mailbox() -> CollaborationStore {
+fn mailbox() -> std::sync::Arc<CollaborationStore> {
     CollaborationStore::in_memory(CollaborationOptions::default())
 }
 
@@ -90,7 +92,7 @@ fn duplicate_of(id: &str) -> SenderCancel {
 }
 
 struct Typed {
-    store: CollaborationStore,
+    store: std::sync::Arc<CollaborationStore>,
     registry: crate::SharedStore,
     sender: Participant,
     recipient: Participant,
@@ -237,7 +239,6 @@ async fn a_typed_request_that_may_have_started_is_kept() {
         .await;
     assert!(case.cancel(true).await.is_err());
 
-    type Change = fn(&mut CollaborationRequest);
     let changes: [(&str, Change); 5] = [
         ("typed moments ago", |row| {
             row.claimed_at = Some(OffsetDateTime::now_utc());
@@ -317,7 +318,7 @@ async fn a_duplicate_must_name_the_senders_other_open_request_to_that_recipient(
 }
 
 struct Relayed {
-    store: CollaborationStore,
+    store: std::sync::Arc<CollaborationStore>,
     registry: crate::SharedStore,
     recipient: Participant,
     id: String,
@@ -444,14 +445,14 @@ async fn a_cancel_racing_a_read_leaves_exactly_one_winner() {
                 case.store.claim_for(&case.recipient).await.unwrap()
             })
         };
-        let canceller = {
+        let sending = {
             let (case, start) = (case.clone(), start.clone());
             tokio::spawn(async move {
                 start.wait().await;
                 case.cancel(&case.sender).await
             })
         };
-        let (read, cancelled) = (reader.await.unwrap(), canceller.await.unwrap());
+        let (read, cancelled) = (reader.await.unwrap(), sending.await.unwrap());
         assert_ne!(read.is_empty(), cancelled.is_err(), "round {round}");
         let status = case.store.row_for_test(&case.id).await.unwrap().status;
         assert_eq!(
@@ -466,7 +467,7 @@ async fn a_cancel_racing_a_read_leaves_exactly_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_racing_the_typed_wake_leaves_exactly_one_winner() {
     for round in 0..100 {
-        let store = std::sync::Arc::new(mailbox());
+        let store = mailbox();
         let registry = idle_registry().await;
         let (sender, recipient) = (participant("%1", "sender"), participant("%2", "peer"));
         let mut ids = Vec::new();
@@ -490,7 +491,7 @@ async fn a_cancel_racing_the_typed_wake_leaves_exactly_one_winner() {
                 )
             })
         };
-        let canceller = {
+        let sending = {
             let (store, id, other) = (store.clone(), ids[0].clone(), duplicate_of(&ids[1]));
             tokio::spawn(async move {
                 start.wait().await;
@@ -500,7 +501,7 @@ async fn a_cancel_racing_the_typed_wake_leaves_exactly_one_winner() {
                     .is_ok()
             })
         };
-        let (typed, cancelled) = (waker.await.unwrap(), canceller.await.unwrap());
+        let (typed, cancelled) = (waker.await.unwrap(), sending.await.unwrap());
         assert_ne!(typed, cancelled, "round {round}");
     }
 }
