@@ -1459,6 +1459,7 @@ async fn send_idle_primary_pointer(
     {
         Box::pin(idle_primary_ready(
             collaboration,
+            store,
             &agents,
             recipient,
             request,
@@ -1468,10 +1469,13 @@ async fn send_idle_primary_pointer(
     } else {
         Err(PointerHoldReason::OccupantChanged)
     };
-    if let Err(reason) = ready {
-        hold(reason).await;
-        return false;
-    }
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(reason) => {
+            hold(reason).await;
+            return false;
+        }
+    };
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
@@ -1484,7 +1488,19 @@ async fn send_idle_primary_pointer(
         return false;
     };
     // The person may have started typing while the reservation committed.
-    if let Err(reason) = Box::pin(idle_primary_prompt_empty(recipient, backends)).await {
+    let still_ready = match &ready {
+        PrimaryReady::Idle => Box::pin(idle_primary_prompt_empty(recipient, backends)).await,
+        PrimaryReady::StoppedOnError { .. } => Box::pin(errored_primary_prompt_empty(
+            store, &agents, recipient, backends,
+        ))
+        .await
+        .and_then(|again| {
+            (again == ready)
+                .then_some(())
+                .ok_or(PointerHoldReason::OccupantChanged)
+        }),
+    };
+    if let Err(reason) = still_ready {
         let _ = collaboration
             .release_idle_primary_pointer(&request.id, reserved_at)
             .await;
@@ -1499,7 +1515,10 @@ async fn send_idle_primary_pointer(
         backend,
         tend::prompt_delivery::PromptDelivery {
             pane: &recipient.pane,
-            socket: recipient.socket.as_deref(),
+            socket: match &ready {
+                PrimaryReady::Idle => recipient.socket.as_deref(),
+                PrimaryReady::StoppedOnError { socket } => Some(socket),
+            },
             text: &prompt,
             submit: true,
             origin: Some(tend::PromptOrigin::Peer),
@@ -1565,20 +1584,33 @@ const IDLE_PRIMARY_QUIET: time::Duration = time::Duration::seconds(30);
 /// against the pane as it is now: one live row of the addressed provider in
 /// the addressed room. `Err` names the first check that refused, for the
 /// sender's diagnostics.
+///
+/// A Claude whose turn ended on an API error reaches no further turn boundary
+/// either, and its row stays `Error`: [`errored_primary_ready`] decides that
+/// one.
 async fn idle_primary_ready(
     collaboration: &CollaborationStore,
+    store: &tend::Store,
     agents: &[tend::state::Agent],
     recipient: &tend::collaboration::Participant,
     request: &CollaborationRequest,
     backends: &[tend::SharedBackend],
-) -> Result<(), PointerHoldReason> {
+) -> Result<PrimaryReady, PointerHoldReason> {
     if recipient.draining || recipient.console || recipient.is_external() {
         return Err(PointerHoldReason::RecipientUnavailable);
     }
     if tend::prompt_delivery::idle_gate(&recipient.pane, agents, recipient.socket.as_deref(), None)
         .is_err()
     {
-        return Err(PointerHoldReason::RecipientNotIdle);
+        return Box::pin(errored_primary_ready(
+            collaboration,
+            store,
+            agents,
+            recipient,
+            request,
+            backends,
+        ))
+        .await;
     }
     let now = time::OffsetDateTime::now_utc();
     // Only rows on the exact delivery endpoint: one pane id can exist on
@@ -1643,7 +1675,95 @@ async fn idle_primary_ready(
     if !registered_current {
         return Err(PointerHoldReason::NoHookIdleRow);
     }
-    Box::pin(idle_primary_prompt_empty(recipient, backends)).await
+    Box::pin(idle_primary_prompt_empty(recipient, backends)).await?;
+    Ok(PrimaryReady::Idle)
+}
+
+/// How a human primary was proven ready for its pointer.
+#[derive(Debug, PartialEq, Eq)]
+enum PrimaryReady {
+    /// Idle at an empty prompt.
+    Idle,
+    /// Stopped on an API error above an empty prompt, read on the server at
+    /// `socket`: the pointer has to be typed on that one.
+    StoppedOnError { socket: String },
+}
+
+/// [`idle_primary_ready`] for a session whose last turn ended on an API error
+/// (a dropped connection). Nobody but the person can start its next turn, so
+/// a user-authorized request would wait for them to type. Only the registered
+/// session the request names qualifies, quiet as long as an idle one has to
+/// be, waiting on no person, and passing the check a gated prompt passes
+/// ([`tend::prompt_delivery::prompt_gate`]).
+async fn errored_primary_ready(
+    collaboration: &CollaborationStore,
+    store: &tend::Store,
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+) -> Result<PrimaryReady, PointerHoldReason> {
+    let Some(session) = agents.iter().find(|agent| {
+        agent.state == tend::AgentState::Error
+            && agent.session_id == recipient.agent_session_id
+            && agent.kind == recipient.agent_kind
+    }) else {
+        return Err(PointerHoldReason::RecipientNotIdle);
+    };
+    if collaboration
+        .sessions_awaiting_person()
+        .await
+        .contains(&session.session_id)
+    {
+        return Err(PointerHoldReason::AwaitingPerson);
+    }
+    if time::OffsetDateTime::now_utc() - session.state_entered_at < IDLE_PRIMARY_QUIET {
+        return Err(PointerHoldReason::IdleTooShort);
+    }
+    if recipient.agent_kind != request.to.agent_kind {
+        return Err(PointerHoldReason::OccupantChanged);
+    }
+    Box::pin(errored_primary_prompt_empty(
+        store, agents, recipient, backends,
+    ))
+    .await
+}
+
+/// The pane runs the agent itself, and [`tend::prompt_delivery::prompt_gate`]
+/// lets a prompt through to it.
+async fn errored_primary_prompt_empty(
+    store: &tend::Store,
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> Result<PrimaryReady, PointerHoldReason> {
+    let backend =
+        text_backend(backends, &recipient.pane).ok_or(PointerHoldReason::PromptUnreadable)?;
+    let pane = Box::pin(addressed_pane(backend.clone(), recipient))
+        .await
+        .ok_or(PointerHoldReason::OccupantChanged)?;
+    let kind = recipient.agent_kind;
+    if !tokio::task::spawn_blocking(move || tend::discovery::foreground_is_agent(&pane, kind))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(PointerHoldReason::ForegroundNotAgent);
+    }
+    // Every live row on the endpoint counts, not only the session's own: a
+    // second one there is no proof of who would read the pointer.
+    match Box::pin(tend::prompt_delivery::prompt_gate(
+        store,
+        &backend,
+        &recipient.pane,
+        agents,
+        recipient.socket.as_deref(),
+        None,
+    ))
+    .await
+    {
+        Ok(Some(socket)) => Ok(PrimaryReady::StoppedOnError { socket }),
+        Ok(None) | Err(_) => Err(PointerHoldReason::RecipientNotIdle),
+    }
 }
 
 /// The unregistered pane a `pending-` request addresses, resolved again now:
