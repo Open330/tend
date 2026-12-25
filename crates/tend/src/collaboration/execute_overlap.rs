@@ -29,6 +29,12 @@
 //! completes when it is claimed, before any edit is made. An execute request
 //! whose recipient has no known working directory cannot be checked and is
 //! refused the same way.
+//!
+//! One exception, judged by the daemon as it reserves (`rested_holds` in
+//! `hold_review.rs`): a pathless follow-up from the person's verified device
+//! does not wait on another such follow-up whose session is at rest. The
+//! stored reservation stays, and holds again for everyone once that session
+//! works.
 
 use super::{CollaborationError, CollaborationRequest, NewRequest, Participant, WorkMode};
 use std::path::{Component, Path, PathBuf};

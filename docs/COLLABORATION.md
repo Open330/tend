@@ -934,6 +934,19 @@ so spell one worktree's name the same way in every request.
 `allow_path_overlap` is for files that really are shared, not for separate
 worktrees.
 
+The person's own follow-ups are judged by whether anyone is working. A
+follow-up from the person's paired device, verified on this host (its row
+carries the verified owner), that names no paths reserves the whole checkout, and its agent often answers in the pane without
+filing a reply, so the request stays open. Such a reservation does not hold
+back another verified pathless follow-up from the person while its session is at rest:
+the request claimed, the session live and `idle` for at least a minute, no
+background work, no recent progress update, no wake in flight, and no open
+request of its own or work it handed on. This is judged as the new request is
+stored. The stored reservation is unchanged
+and counts again once that session works. Requests from agents (on
+another host too), unverified follow-ups, requests that name paths, and holders that work, wait on a prompt, stopped on an error or a
+cap, or are gone or unknown, are compared as above.
+
 Neither age nor a lost binding releases a reservation. On the host, an overlap
 refusal names its holder: recipient, status, age, and whether the recipient is
 alive, judged as the subject check judges it (a live session anywhere on the

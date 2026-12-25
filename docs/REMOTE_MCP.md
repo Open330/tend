@@ -193,9 +193,9 @@ only once it sees the session idle. A host whose tend predates this
 handed off within 6 hours), `host_unsupported`, `host_refused`, `revoked`
 (the client lost `operate`, or follow-ups were turned off, before it was
 dispatched), `undeliverable` (the host's mailbox closed it unread) or
-`audit_unavailable`. **A follow-up is handed to the host once and never
-sent again automatically**, except after the host's definite conflict
-refusal (below). Only the host's own answer settles that send:
+`audit_unavailable`. **A follow-up becomes at most one request on its host.**
+Tend sends it again by itself only after the host's definite conflict
+refusal (below) or the host's own word that it never got it. Only the host's own answer settles that send:
 its request (then `handed_off` or `delivered`) or its refusal (`failed`,
 `host_refused`). A send with any other outcome (an error, a timeout, a lost
 answer, tendd stopping mid-send) may still commit on the host, so it is
@@ -207,7 +207,20 @@ node identity is never sent to: `failed`, `host_unsupported`), and moves it
 to `delivered`
 (or `failed`, unread after its session ended) only when that host's request
 carries the follow-up's dispatch id and names the same session; the send's
-own answer is checked the same way. Treat `unknown` as "maybe delivered": read the
+own answer is checked the same way.
+
+If that machine answers that it has no such request, Tend offers the same
+follow-up again: same id, dispatch id, key, text and session, checked again
+like any hand-off, with the same growing wait while sends stay unconfirmed.
+The host stores a dispatch id at most once, so a first send that commits late
+and the second are one request. This happens only within ten minutes of the
+last unconfirmed send (after that a later follow-up may have passed it, and
+the text is dropped), never after tendd stopped mid-send, and never when the
+host cannot be asked. A follow-up that may not be offered again (access
+removed, the switch off, the session gone), or whose second offer is refused,
+stays `unknown`, not `failed`: the first send may still land.
+
+Treat `unknown` as "maybe delivered": read the
 session with `capture_agent`, and if the person still wants it, send a new
 follow-up with a new key. An idle session gets it at once, also one that asked
 no question: `send_followup` then answers `delivered`. Otherwise it answers
@@ -226,7 +239,9 @@ Each offer is the same follow-up: same id, dispatch id, key, text, session
 and machine (if the host name now reaches another machine: `failed`,
 `host_refused`), checked again like any hand-off (access, the switch, the
 session still there, still idle). It never overrides the other agent's hold,
-and the device never sees the holder's request or paths. Follow-ups to one
+and the device never sees the holder's request or paths. An earlier follow-up
+of yours that named no files does not hold the next one back once its session
+is at rest, when that host verified both as yours ([COLLABORATION.md](COLLABORATION.md)). Follow-ups to one
 session go in the order they were accepted, so a later one waits for an
 earlier one waiting on a conflict (or, for ten minutes, for an earlier one
 whose send is `unknown`, which may still commit). Do not send it again; to retry, reuse
@@ -251,7 +266,8 @@ follow-up would still be one request on the host.
 escape sequences, other control characters (except newline and tab) and
 bidirectional overrides are removed; empty or longer text is `400`.
 There is no per-hour or waiting cap on follow-ups. The text is kept in the
-owner-only device store only until it is handed off. Removing the client
+owner-only device store only until its host has it, or for ten minutes while a
+send is unconfirmed. Removing the client
 in Access deletes its follow-ups, and one not yet dispatched is never sent:
 the client's access is checked again after the hand-off's audit line,
 under the same lock that removes or limits clients, and the follow-up is
@@ -481,7 +497,8 @@ same arguments returns the first result (`replayed: true`), the same key
 with other arguments is refused (`409`). Every call re-checks the
 engagement: a revoked or expired one answers `401` from the next call, an
 engagement of another participant looks like one that does not exist
-(`404`), and one on another host is refused (`403`). Like a device's, calls are
+(`404`), a participant with no open engagement is told so (`409`, not a
+sign-in failure), and one on another host is refused (`403`). Like a device's, calls are
 not rate limited, the request body stays under
 64 KiB (no uploads in P1), and each call is one audit line with ids and
 status, never a body.

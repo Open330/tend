@@ -618,7 +618,7 @@ fn next_view(followup: &Followup, now: i64) -> Value {
         ),
         FollowupState::Unknown if followup.open(now) => (
             "tend",
-            "reads it back from its host; it is never sent again",
+            "reads it back from its host; offers it again only if the host never got it",
             check(followup.next_check_at.or(Some(now))),
         ),
         FollowupState::Delivered if overdue(followup, now) && reading(followup, now) => (

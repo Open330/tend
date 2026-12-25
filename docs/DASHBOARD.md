@@ -736,7 +736,7 @@ two scopes:
   "session_id": "…"}` (one agent's recent output: the pane is the one the
   current snapshot lists for that agent session, captured through Fleet
   under `[fleet] capture_policy`; sanitized text only, the last 400 lines
-  and at most 64 KiB, one capture per device at a time, each attempt an
+  and at most 64 KiB, one capture per device at a time (another waits up to 15 seconds, then 429), each attempt an
   audit line without the output), and `GET /api/device/home`, Home's
   board (`/api/home`, below) with only the fields the app shows: no pane
   ids or sockets in its agent references (a capture names the agent by

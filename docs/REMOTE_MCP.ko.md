@@ -73,11 +73,17 @@ allow_session_followup = true   # 기본값 false
   `host_unreachable` host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
   session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감,
   `reason`), `unknown`(host에 갔을 수도 있지만 host가 어떻게 됐는지 답하지 못함).
-  host에는 한 번만 넘기고 자동으로 다시 보내지 않습니다. host가 요청을 돌려주거나
+  host에는 많아야 요청 하나만 생깁니다. Tend가 알아서 다시 넘기는 것은 아래의 겹침
+  거절을 받았을 때와, host가 직접 "받은 적 없다"고 답했을 때뿐입니다. host가 요청을 돌려주거나
   거절했을 때만 결과가 정해지고, 오류·시간 초과·답 유실처럼 그 밖의 경우는 host에
   들어갔을 수도 있으니 `unknown`입니다. 권한을 받은 그 기기(Fleet node)에서 dispatch
   id로 하루 동안 다시 읽고, dispatch id와 session이 모두 맞을 때만 `delivered`로
   바꿉니다. node 정보가 없는 원격 host에는 보내지 않습니다(`host_unsupported`).
+  그 기기가 그런 요청이 없다고 답하면 같은 id·dispatch id·키·본문·session으로 다시
+  넘깁니다. host는 dispatch id 하나를 한 번만 저장하므로 처음 보낸 것이 늦게 들어가도
+  요청은 하나입니다. 마지막으로 확인받지 못한 전송에서 10분 안에만 하며(그 뒤에는 본문을
+  지웁니다), 넘길 때마다 권한·설정·session·idle을 다시 확인합니다. tendd가 넘기던 중에
+  멈췄거나 host에 물어볼 수 없으면 다시 보내지 않습니다.
   `unknown`은 "전달됐을 수도 있음"이니 `capture_agent`로 확인하고, 그래도 필요하면 새
   키로 새 후속 지시를 보냅니다.
   질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
@@ -90,7 +96,9 @@ allow_session_followup = true   # 기본값 false
   포함)으로 원래 `expires_at`까지 Tend가 알아서 다시 넘깁니다. 같은 id·dispatch id·키·
   본문·session·기기로만 다시 넘기고(host 이름이 다른 기기를 가리키면 `host_refused`),
   넘길 때마다 권한·설정·session·idle을 다시 확인합니다. 다른 agent의 점유를 무시하지
-  않고, 기기에는 그 요청 id나 경로를 보여 주지 않습니다. 같은 session으로 가는 후속
+  않고, 기기에는 그 요청 id나 경로를 보여 주지 않습니다. 파일을 지정하지 않은 이전
+  후속 지시는, 그 session이 일을 마치고 쉬고 있고 두 지시 모두 host가 사용자의 기기에서
+  온 것으로 확인했다면 다음 지시를 막지 않습니다. 같은 session으로 가는 후속
   지시는 받은 순서대로 갑니다. 다시 보내지 말고, 재시도할 때는 같은 `idempotency_key`를
   씁니다. `unknown`은 처음엔 바로, 그다음엔 점점 긴 간격(최대 30분)으로 다시 읽습니다.
 - **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는
@@ -106,7 +114,7 @@ allow_session_followup = true   # 기본값 false
 - **한 번만.** 같은 앱이 같은 `idempotency_key`(UUID)로 다시 보내면 처음 것의 상태를
   돌려주고 다시 보내지 않습니다. 다른 앱의 키와는 겹치지 않습니다.
 - **제한.** 정리한 뒤 8 KB까지(제어 문자·escape sequence 제거), 앱마다 대기 10개,
-  시간당 30개. 글은 넘길 때까지만 기기 저장소에 남고, 감사 기록에는 크기만 남습니다.
+  시간당 30개. 글은 host가 받을 때까지만(확인받지 못하면 10분) 기기 저장소에 남고, 감사 기록에는 크기만 남습니다.
   Access에서 앱을 지우거나 권한을 낮추면 아직 넘기지 않은 후속 지시는 보내지 않습니다.
   넘기기 직전, 감사 기록을 쓴 뒤 앱을 지우는 것과 같은 잠금 안에서 권한을 다시
   확인하고 `dispatching`으로 저장한 다음에야 보냅니다.

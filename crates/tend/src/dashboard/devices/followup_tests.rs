@@ -941,22 +941,180 @@ async fn a_lost_reply_is_read_back_by_its_dispatch_id() {
 }
 
 #[tokio::test]
-async fn an_unconfirmed_send_is_never_sent_again_and_a_late_commit_still_counts() {
+async fn an_unconfirmed_send_its_host_never_got_is_offered_again_under_its_id() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "lost on the way").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    let id = out["id"].as_str().unwrap().to_owned();
+
+    // The host cannot be asked: it may be there, so nothing is sent.
+    rig.host.lock().unwrap().get_fails = true;
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 1, "silence is not an absence");
+
+    // It says it has none, and the next send is lost too: still unknown,
+    // and not offered on every tick.
+    rig.host.lock().unwrap().get_fails = false;
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 2);
+    for _ in 0..5 {
+        super::followup::reconcile(&rig.state).await;
+    }
+    assert_eq!(rig.attempts(), 2, "a growing wait between offers");
+    let row = rig.state.devices.followup(&id).unwrap();
+    assert!(row
+        .next_check_at
+        .is_some_and(|at| at <= row.updated_at + 600));
+    assert_eq!(stored(&rig, &out["id"])["state"], "unknown");
+
+    // The host answers: delivered once, under the first id and text.
+    rig.host.lock().unwrap().fail_send = false;
+    for _ in 0..3 {
+        rig.reconcile_due().await;
+    }
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!((rig.attempts(), rig.sends()), (3, 1));
+    let host = rig.host.lock().unwrap();
+    let (_, request, session) = &host.sends[0];
+    assert_eq!(request.dispatch_id.as_deref(), Some(id.as_str()));
+    assert!(request.body.ends_with("lost on the way"));
+    assert_eq!(session.as_deref(), Some("s1"));
+    drop(host);
+    assert!(rig.state.devices.followup(&id).unwrap().text.is_none());
+}
+
+/// The first send may land while another is being offered, so nothing that
+/// stops the other says the follow-up failed.
+#[tokio::test]
+async fn a_refused_second_offer_never_fails_a_follow_up_whose_first_send_landed() {
+    for limited in [true, false] {
+        let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+        rig.host.lock().unwrap().fail_send = true;
+        let (_, out) = rig.send(&key(), "s1", "slow to land").await;
+        assert_eq!(out["state"], "unknown", "{out}");
+        rig.host.lock().unwrap().fail_send = false;
+        if limited {
+            // Limited between the second authorization and its signature.
+            let gate = rig.state.devices.hold_followup_attestations();
+            rig.state.devices.followups_due();
+            let running = rig.state.clone();
+            let task = tokio::spawn(async move { super::followup::reconcile(&running).await });
+            gate.reached.notified().await;
+            assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+            rig.state.devices.drop_followup_gates();
+            gate.release.notify_one();
+            task.await.unwrap();
+        } else {
+            rig.refuse(Some(overlap_refusal()));
+            rig.reconcile_due().await;
+        }
+        let now = stored(&rig, &out["id"]);
+        assert_eq!(now["state"], "unknown", "{now}");
+        assert!(now.get("conflict").is_none_or(Value::is_null), "{now}");
+
+        let request = out["request_id"].as_str().unwrap().to_owned();
+        let mut late = mailbox_request_for(&request, "s1");
+        late.dispatch_id = out["id"].as_str().map(str::to_owned);
+        late.notified_at = Some(time::OffsetDateTime::now_utc());
+        rig.host.lock().unwrap().requests.insert(request, late);
+        rig.reconcile_due().await;
+        assert_eq!(stored(&rig, &out["id"])["state"], "delivered");
+        assert_eq!(rig.sends(), 0, "the first send, not another");
+    }
+}
+
+/// A refusal is an answer: the ten minutes still run from the send nobody
+/// confirmed, for the offers and for the follow-ups behind it.
+#[tokio::test]
+async fn a_refused_second_offer_does_not_extend_the_ten_minutes() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "lost").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    rig.host.lock().unwrap().fail_send = false;
+    rig.state.devices.age_followups(590);
+    let sent = rig.state.devices.followup(&id).unwrap().updated_at;
+
+    rig.refuse(Some(overlap_refusal()));
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 2);
+    let row = rig.state.devices.followup(&id).unwrap();
+    assert_eq!(row.updated_at, sent);
+    assert!(row.next_check_at.is_some_and(|at| at <= sent + 600));
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "unknown", "{now}");
+    assert!(
+        !now["detail"].as_str().unwrap().contains("nothing was"),
+        "the first send may have been: {now}"
+    );
+
+    rig.state.devices.age_followups(20);
+    rig.refuse(None);
+    let (_, next) = rig.send(&key(), "s1", "the next one").await;
+    assert_eq!(next["state"], "delivered", "not held any longer: {next}");
+    rig.reconcile_due().await;
+    assert_eq!((rig.attempts(), rig.sends()), (3, 1), "the next one only");
+    assert!(rig.state.devices.followup(&id).unwrap().text.is_none());
+}
+
+/// Its ten minutes run out while the second hand-off's audit is written: a
+/// later follow-up may pass it from then on, so it is not sent after all.
+#[tokio::test]
+async fn a_second_offer_that_outlasts_its_ten_minutes_is_not_sent() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "held up").await;
+    rig.host.lock().unwrap().fail_send = false;
+    let gate = rig.state.devices.hold_followup_handoffs();
+    rig.state.devices.followups_due();
+    let running = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&running).await });
+    gate.reached.notified().await;
+    rig.state.devices.age_followups(11 * 60);
+    rig.state.devices.drop_followup_gates();
+    gate.release.notify_one();
+    task.await.unwrap();
+    assert_eq!(rig.attempts(), 1);
+    assert_eq!(stored(&rig, &out["id"])["state"], "unknown");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_send_is_not_offered_again_after_ten_minutes() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "too old by then").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    rig.host.lock().unwrap().fail_send = false;
+    rig.state.devices.age_followups(11 * 60);
+    let aged = rig.state.devices.followup(&id).unwrap();
+    assert!(aged.text.is_some());
+    rig.reconcile_due().await;
+    let kept = rig.state.devices.followup(&id).unwrap();
+    assert!(kept.text.is_none(), "its text is dropped");
+    assert_eq!(kept.updated_at, aged.updated_at, "which is not news");
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 1, "later follow-ups may have passed it");
+    assert_eq!(stored(&rig, &out["id"])["state"], "unknown");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_send_of_a_limited_device_is_not_sent_again_and_a_late_commit_counts() {
     let rig = rig(json!([agent("s1", "%3", "idle")])).await;
     rig.host.lock().unwrap().fail_send = true;
     let (_, out) = rig.send(&key(), "s1", "maybe sent").await;
     assert_eq!(out["state"], "unknown", "{out}");
     let request = out["request_id"].as_str().unwrap().to_owned();
 
-    // The host says it has none (the send may still be in flight): still
-    // unknown, nothing sent again, whatever the device or the switch.
+    // The host says it has none, but the switch is off, then the device no
+    // longer operates: still unknown, not failed, and nothing sent again.
     rig.host.lock().unwrap().fail_send = false;
-    super::followup::reconcile(&rig.state).await;
-    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
     let mut off = rig.state.clone();
     off.config = Arc::new(config(false));
     super::followup::reconcile(&off).await;
-    super::followup::reconcile(&rig.state).await;
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    rig.reconcile_due().await;
     assert_eq!(stored(&rig, &out["id"])["state"], "unknown");
     assert_eq!(rig.host.lock().unwrap().attempts, 1, "never sent again");
 
@@ -1565,7 +1723,7 @@ async fn refusals_are_read_by_their_type_and_old_hosts_are_understood() {
     assert_eq!(rig.attempts(), 3);
 
     // The words of a refusal anywhere but at the start prove nothing: the
-    // send may have landed, so it is unknown and never sent again.
+    // send may have landed, so it is unknown until the host says it has none.
     rig.refuse(Some(format!(
         "fleet command timed out after 20s; {}",
         legacy_overlap_refusal()
@@ -1579,8 +1737,8 @@ async fn refusals_are_read_by_their_type_and_old_hosts_are_understood() {
     );
     rig.refuse(None);
     rig.reconcile_due().await;
-    assert_eq!(stored(&rig, &timed_out["id"])["state"], "unknown");
-    assert_eq!(rig.attempts(), 4);
+    assert_eq!(stored(&rig, &timed_out["id"])["state"], "delivered");
+    assert_eq!(rig.attempts(), 5);
 }
 
 #[tokio::test]
@@ -1790,7 +1948,7 @@ async fn an_unknown_follow_up_is_not_asked_about_every_tick() {
     rig.host.lock().unwrap().fail_send = true;
     let (_, out) = rig.send(&key(), "s1", "never reached the host").await;
     assert_eq!(out["state"], "unknown", "{out}");
-    rig.host.lock().unwrap().fail_send = false;
+    rig.host.lock().unwrap().get_fails = true;
     let before = stored(&rig, &out["id"]);
     for _ in 0..20 {
         super::followup::reconcile(&rig.state).await;

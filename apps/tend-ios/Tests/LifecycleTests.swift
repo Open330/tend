@@ -145,12 +145,12 @@ final class LifecycleTests: XCTestCase {
                         .init(status: 0, body: "", drop: true))
         let model = AppModel()
         model.startPairing(address: "https://tend.test", name: "phone")
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        await eventually { model.pairingProblem != nil }
         XCTAssertNotNil(model.pairingProblem)
         XCTAssertTrue(model.pairingTimedOut)
         // The next attempt starts clean, and a dropped connection is not a timeout.
         model.startPairing(address: "https://tend.test", name: "phone")
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        await eventually { model.pairingProblem != nil }
         XCTAssertNotNil(model.pairingProblem)
         XCTAssertFalse(model.pairingTimedOut)
     }

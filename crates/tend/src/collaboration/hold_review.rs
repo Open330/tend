@@ -28,8 +28,8 @@
 //!   it.
 use super::{
     subject_check::{self, GoneCause, Purpose, SubjectInputs, Verdict},
-    CollaborationError, CollaborationRequest, CollaborationStore, RequestKind, RequestRetirement,
-    RequestStatus, WorkMode,
+    CollaborationError, CollaborationRequest, CollaborationStore, NewRequest, RequestKind,
+    RequestRetirement, RequestStatus, WorkMode,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,10 @@ pub const HOLD_LIST_CAPABILITY: &str = "collaboration_hold_list_v1";
 
 /// Most reviews one list carries; the counts cover every stale hold.
 const MAX_LISTED: usize = 20;
+
+/// How long a session that took a follow-up must have been idle before the
+/// follow-up's reservation stops holding back the person's next one.
+const RESTED_AFTER: time::Duration = time::Duration::minutes(1);
 
 /// What to do when the recipient is not there and Tend still cannot tell:
 /// waiting alone may never settle it (`subject_check::present_state`).
@@ -265,6 +269,64 @@ pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
 /// Whether legacy age-based expiry must leave `request` alone.
 pub(super) fn is_execute_hold(request: &CollaborationRequest) -> bool {
     is_hold(request)
+}
+
+/// Execute work that names no files: its reservation is the whole checkout
+/// only because nobody said which files it is about.
+pub(super) fn is_pathless_execute(input: &NewRequest) -> bool {
+    input.kind == RequestKind::Task
+        && input.work_mode == WorkMode::Execute
+        && input.paths.iter().all(|path| path.trim().is_empty())
+}
+
+/// The open reservations that do not hold back the person's next follow-up:
+/// their earlier ones whose sessions are at rest ([`rested`]).
+pub(super) fn rested_holds(
+    requests: &HashMap<String, CollaborationRequest>,
+    agents: &[crate::Agent],
+    now: OffsetDateTime,
+) -> std::collections::HashSet<String> {
+    if agents.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    requests
+        .values()
+        .filter(|held| rested(held, requests, agents, now))
+        .map(|held| held.id.clone())
+        .collect()
+}
+
+/// Whether `held` is a pathless follow-up from the person's verified device
+/// (an agent on another host also sends as the console, under a dispatch id)
+/// that its session took and is no longer working on: positively idle for
+/// [`RESTED_AFTER`], with nothing left running, asked or handed on. An agent
+/// often answers the person in its pane and never files a reply, so the row
+/// alone stays open for good. Anything else (working, waiting on a prompt,
+/// stopped on a cap or an error, gone, or not known) keeps holding.
+fn rested(
+    held: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+    agents: &[crate::Agent],
+    now: OffsetDateTime,
+) -> bool {
+    held.status == RequestStatus::Claimed
+        && held.verified_owner().is_some()
+        && held.kind == RequestKind::Task
+        && held.work_mode == WorkMode::Execute
+        && held.paths.iter().all(|path| path.trim().is_empty())
+        && held.wake_delivery.is_none()
+        && super::recovery::exact_agent(&held.to, agents).is_some_and(|agent| {
+            agent.state == crate::AgentState::Idle
+                // The field, not the accessor: that hides it behind a question.
+                && agent.background.is_none_or(|work| work.is_empty())
+                && now - agent.state_entered_at >= RESTED_AFTER
+                && held.claimed_at.is_some_and(|at| now - at >= RESTED_AFTER)
+        })
+        && !super::turn_offer::progress_reported_recently(held, now)
+        && !super::turn_offer::waits_on_own_request(requests.values(), &held.to, None)
+        && descendants(held, requests)
+            .iter()
+            .all(|child| child.status.is_terminal() || child.to.console)
 }
 
 fn judge_holder(
@@ -1194,6 +1256,239 @@ mod tests {
             .unwrap();
         assert_eq!(late.status, RequestStatus::Cancelled);
         assert_eq!(late.late_replies.len(), 1);
+    }
+
+    /// A follow-up to `to` as a dashboard's reaches the host: from the
+    /// console, under a dispatch id, naming no files. `verified`: from the
+    /// person's device, not from an agent on another host.
+    async fn follow_up(
+        store: &CollaborationStore,
+        registry: &crate::state::Store,
+        to: &Participant,
+        dispatch: u128,
+        verified: bool,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let console = Participant::console(to.room.clone());
+        let dispatch = uuid::Uuid::from_u128(dispatch).to_string();
+        let mut provenance: super::super::CollaborationProvenance =
+            serde_json::from_value(serde_json::json!({
+                "client_kind": "unknown", "origin_match": "unverifiable"
+            }))
+            .unwrap();
+        provenance.owner = verified.then(|| {
+            Box::new(crate::owner_attestation::VerifiedOwner {
+                op: crate::owner_attestation::AttestedOp::Followup,
+                request_id: format!("dispatch-{dispatch}"),
+                attestation_id: dispatch.clone(),
+                hub_node: crate::fleet::NodeId::parse("00000000-0000-4000-8000-000000000001")
+                    .unwrap(),
+                hub_label: "hub".into(),
+                device_id: "dev".into(),
+                device_label: "phone".into(),
+                owner: "owner".into(),
+                verified_at: OffsetDateTime::now_utc(),
+            })
+        });
+        let input = NewRequest {
+            dispatch_id: Some(dispatch),
+            ..task()
+        };
+        store
+            .create_watching(
+                Some(registry),
+                console,
+                to.clone(),
+                input,
+                Some(provenance),
+                None,
+                None,
+            )
+            .await
+    }
+
+    fn holder_id() -> AgentId {
+        AgentId {
+            kind: AgentKind::Codex,
+            session_id: "holder".into(),
+            surface: None,
+            pane: Some("%42".into()),
+            tmux_socket: Some("default".into()),
+            cwd: None,
+        }
+    }
+
+    /// `holder`'s session on this host, idle since it started `ago`.
+    async fn idle_since(ago: time::Duration) -> crate::state::Store {
+        let registry = gone();
+        registry
+            .apply(&AgentEvent::Started {
+                id: holder_id(),
+                at: OffsetDateTime::now_utc() - ago,
+            })
+            .await;
+        registry
+    }
+
+    /// A command from the phone waited out its six hours behind one a
+    /// session had finished days before, answered in its pane, and never
+    /// replied to.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one holder through every reason to wait
+    async fn a_rested_follow_up_does_not_hold_back_the_persons_next_one() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let rested = idle_since(time::Duration::minutes(5)).await;
+        let held = follow_up(&store, &rested, &holder, 1, true).await.unwrap();
+        let refused = |result: Result<CollaborationRequest, CollaborationError>| {
+            assert!(
+                matches!(&result, Err(CollaborationError::PathOverlap { request_id, .. })
+                    if *request_id == held.id),
+                "{result:?}"
+            );
+        };
+        // Not taken yet.
+        refused(follow_up(&store, &rested, &writer, 2, true).await);
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        // Taken just now.
+        refused(follow_up(&store, &rested, &writer, 2, true).await);
+        let mut row = get(&store, &held.id).await;
+        row.claimed_at = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
+        store.commit_request_rows(&[row.clone()]).await.unwrap();
+
+        // As it is now it holds nothing back, so what follows is refused for
+        // the reason named and no other.
+        let agents = rested.hold().await.agents();
+        let passed = {
+            let rows = store.requests.read().await;
+            rested_holds(&rows, &agents, OffsetDateTime::now_utc())
+        };
+        assert_eq!(passed, [held.id.clone()].into());
+        // Not positively at rest: gone, or idle only for a moment.
+        refused(follow_up(&store, &gone(), &writer, 2, true).await);
+        let just_now = idle_since(time::Duration::ZERO).await;
+        refused(follow_up(&store, &just_now, &writer, 2, true).await);
+        // Files were named, or an agent sent it: an ordinary reservation.
+        for change in [
+            (|row: &mut CollaborationRequest| row.paths = vec!["src".into()])
+                as fn(&mut CollaborationRequest),
+            // As an agent on another host sends it.
+            |row| row.provenance.as_mut().unwrap().owner = None,
+            |row| row.wake_delivery = Some(WakeDeliveryState::Prepared),
+        ] {
+            let mut other = row.clone();
+            change(&mut other);
+            store.commit_request_rows(&[other]).await.unwrap();
+            refused(follow_up(&store, &rested, &writer, 2, true).await);
+        }
+        // Work it handed on is still open.
+        let mut child = row.clone();
+        child.id = "child".into();
+        child.from = holder.clone();
+        child.to = agent("%50", "child", &fx.home);
+        child.parent_request_id = Some(held.id.clone());
+        child.allow_path_overlap = true;
+        child.execute_scope = None;
+        child.dispatch_id = None;
+        child.status = RequestStatus::Queued;
+        store
+            .commit_request_rows(&[row.clone(), child.clone()])
+            .await
+            .unwrap();
+        refused(follow_up(&store, &rested, &writer, 2, true).await);
+        child.status = RequestStatus::Completed;
+        child.expects_reply = false;
+        store.commit_request_rows(&[child]).await.unwrap();
+
+        // Other senders wait on it as before; the person's next does not.
+        let lead = agent("%1", "lead", &fx.repo);
+        let from_agent = store
+            .create_watching(
+                Some(&rested),
+                lead,
+                writer.clone(),
+                task(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        refused(from_agent);
+        refused(follow_up(&store, &rested, &writer, 4, false).await);
+        // Something the session asked before it took the follow-up.
+        let mut asked = row.clone();
+        asked.id = "asked".into();
+        asked.from = holder.clone();
+        asked.to = agent("%50", "child", &fx.home);
+        asked.kind = RequestKind::Question;
+        asked.work_mode = WorkMode::ReadOnly;
+        asked.execute_scope = None;
+        asked.dispatch_id = None;
+        asked.created_at = row.created_at - time::Duration::hours(2);
+        asked.status = RequestStatus::Queued;
+        store.commit_request_rows(&[asked.clone()]).await.unwrap();
+        refused(follow_up(&store, &rested, &writer, 2, true).await);
+        asked.status = RequestStatus::Cancelled;
+        asked.expects_reply = false;
+        store.commit_request_rows(&[asked]).await.unwrap();
+        // It works again by the time the next one reserves.
+        resume(&rested, "holder").await;
+        rested
+            .apply(&AgentEvent::PromptSubmitted {
+                id: holder_id(),
+                prompt: "go on".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        refused(follow_up(&store, &rested, &writer, 2, true).await);
+        let rested = idle_since(time::Duration::minutes(5)).await;
+        let next = follow_up(&store, &rested, &writer, 2, true).await.unwrap();
+        assert_eq!(next.to.agent_session_id, "writer");
+        // Its own reservation is untouched, and the new one holds.
+        assert_eq!(get(&store, &held.id).await, row);
+        let third = agent("%44", "third", &fx.repo);
+        assert!(matches!(
+            follow_up(&store, &rested, &third, 3, true).await,
+            Err(CollaborationError::PathOverlap { request_id, .. }) if request_id == next.id
+        ));
+        // The same follow-up again is the same request.
+        let again = follow_up(&store, &rested, &writer, 2, true).await.unwrap();
+        assert_eq!(again.id, next.id);
+    }
+
+    /// A prompt that arrives while the next follow-up is being stored waits
+    /// for it: the session is not put to work between the two.
+    #[tokio::test]
+    async fn a_rested_session_stays_at_rest_until_the_next_follow_up_is_stored() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let registry = idle_since(time::Duration::minutes(5)).await;
+        let held = follow_up(&store, &registry, &holder, 1, true)
+            .await
+            .unwrap();
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        let mut row = get(&store, &held.id).await;
+        row.claimed_at = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
+        store.commit_request_rows(&[row]).await.unwrap();
+
+        let moment = std::time::Duration::from_millis(100);
+        // The commit cannot write while the mailbox is being read.
+        let reading = store.requests.read().await;
+        let mut next = Box::pin(follow_up(&store, &registry, &writer, 2, true));
+        assert!(tokio::time::timeout(moment, &mut next).await.is_err());
+        let event = AgentEvent::PromptSubmitted {
+            id: holder_id(),
+            prompt: "go on".into(),
+            at: OffsetDateTime::now_utc(),
+        };
+        let mut prompt = Box::pin(registry.apply(&event));
+        assert!(tokio::time::timeout(moment, &mut prompt).await.is_err());
+        drop(reading);
+        next.await.unwrap();
+        prompt.await;
     }
 
     #[tokio::test]

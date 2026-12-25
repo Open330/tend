@@ -29,10 +29,14 @@
 //! - `delivered`: the host delivered it to that session (`delivered_at`).
 //! - `unknown`: it was handed to the host once and the host did not
 //!   confirm it (a lost or failed answer), or later lost track of it. It
-//!   is never sent again and never reported as failed without the host's
-//!   word; Tend keeps reading it back for a day, and it turns `delivered`
-//!   (or `failed`, unread) if the host answers. Send a new follow-up with
-//!   a new key if the person still wants it.
+//!   is never reported as failed without the host's word; Tend keeps
+//!   reading it back for a day, and it turns `delivered` (or `failed`,
+//!   unread) if the host answers. Only when that host itself says it has no
+//!   such request, within [`UNKNOWN_HOLDS_ORDER`] of a send that got no
+//!   answer, is the same follow-up offered again: under the same dispatch
+//!   id, which the host's mailbox stores at most once, so a first send that
+//!   commits late and the second are one request. Otherwise send a new
+//!   follow-up with a new key if the person still wants it.
 //! - `failed`, with `reason`: `session_ended`, `session_replaced` (the pane
 //!   now runs another session, named in `handoff`), `expired` (not handed
 //!   off within [`TTL`], also while it waited on a conflict),
@@ -46,8 +50,9 @@
 //! the person is alerted once if it expires, fails, is not completed or
 //! gets no reply ([`super::followup_outcome`]).
 //!
-//! The text is kept (in the owner-only device store) only until it is
-//! handed off; the audit names its size, never the text.
+//! The text is kept (in the owner-only device store) only until its host
+//! has it, or for [`UNKNOWN_HOLDS_ORDER`] while a hand-off is unconfirmed;
+//! the audit names its size, never the text.
 use super::followup_outcome as outcome;
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
 use crate::collaboration::refusal::SendRefusal;
@@ -187,7 +192,7 @@ pub(in crate::dashboard) struct Followup {
     /// reserved local alias, which never names another machine).
     #[serde(default)]
     pub local: bool,
-    /// The cleaned text, held only until it is handed off.
+    /// The cleaned text, held only until its host has it.
     #[serde(default)]
     pub text: Option<String>,
     pub text_bytes: usize,
@@ -288,6 +293,20 @@ impl Followup {
                 self.phase,
                 Some(Phase::QueuedUntilIdle | Phase::HostUnreachable)
             )
+    }
+
+    /// Handed off, not confirmed, and may be offered again: its text is
+    /// still here and no later follow-up may have passed it.
+    fn unconfirmed(&self, now: i64) -> bool {
+        self.state == FollowupState::Unknown
+            && self.text.is_some()
+            && now - self.updated_at < UNKNOWN_HOLDS_ORDER
+            && now < self.expires_at
+    }
+
+    /// Whether `target` is on the machine this was last handed to.
+    fn same_machine(&self, target: &Target) -> bool {
+        self.local == target.local && (target.local || self.node == target.node)
     }
 
     /// The host may hold its mailbox request.
@@ -622,18 +641,26 @@ impl Devices {
         let slot = list
             .iter_mut()
             .find(|f| f.id == id)
-            .filter(|f| f.before_handoff())?;
+            .filter(|f| f.before_handoff() || f.unconfirmed(now_unix()))?;
         let allowed = enabled && operators.contains(&slot.device);
         let mut next = slot.clone();
+        if slot.state == FollowupState::Unknown {
+            // Its first send may have landed: what stops another leaves it
+            // `unknown`, never failed.
+            if !allowed || !next.same_machine(target) {
+                return None;
+            }
+            next.state = FollowupState::Accepted;
+            next.provenance = None;
+            next.provenance_reason = None;
+        }
         if !allowed {
             next.fail(Reason::Revoked, REVOKED);
         } else if now_unix() >= next.expires_at {
             next.fail(Reason::Expired, expired(&next));
         } else if !target.local && target.node.is_none() {
             next.fail(Reason::HostUnsupported, NO_NODE);
-        } else if next.conflict.is_some()
-            && (next.local != target.local || (!target.local && next.node != target.node))
-        {
+        } else if next.conflict.is_some() && !next.same_machine(target) {
             // Offered again only to the machine it was first sent to.
             next.fail(Reason::HostRefused, MOVED);
         } else {
@@ -680,6 +707,16 @@ impl Devices {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// Later passes run through; one already held still waits for its release.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn drop_followup_gates(&self) {
+        for gate in [&self.followup_gate, &self.attest_gate] {
+            *gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     #[cfg(test)]
@@ -852,6 +889,9 @@ fn backoff(n: u32, (first, most): (i64, i64)) -> i64 {
     let random = uuid::Uuid::new_v4().as_u128() % (u128::try_from(half).unwrap_or(0) + 1);
     full - half + i64::try_from(random).unwrap_or(0)
 }
+
+/// How a refused first hand-off ends its reason.
+const NOT_DELIVERED: &str = "; nothing was delivered";
 
 const REVOKED: &str =
     "the device lost operate access or follow-ups were turned off before it was sent";
@@ -1322,11 +1362,15 @@ async fn record(state: &AppState, followup: &Followup) {
 /// Store and audit a change, if there was one.
 /// `read`: this pass looked its request up on its host (`Some`), and
 /// whether the host answered.
+/// `unconfirmed_since`: when the last send nobody confirmed was, if a later
+/// offer was refused. The refusal is an answer, so it does not hold later
+/// follow-ups, or keep the text, any longer.
 async fn settle(
     state: &AppState,
     before: &Followup,
     mut after: Followup,
     read: Option<bool>,
+    unconfirmed_since: Option<i64>,
 ) -> Followup {
     let now = now_unix();
     // A no-reply or unconfirmed alert is judged only right after a lookup:
@@ -1337,18 +1381,25 @@ async fn settle(
     }
     // A read-back that only moved its own schedule changed nothing a
     // device sees, nor how long an `unknown` one is still asked about.
-    // Nor did recording its alert or its host's silence (which must not
-    // reopen an `unknown` one's read-backs or order hold).
+    // Nor did recording its alert or its host's silence, or dropping its
+    // text (which must not reopen an `unknown` one's read-backs or order
+    // hold).
     let mut rescheduled = Followup {
         next_check_at: before.next_check_at,
         checks: before.checks,
+        text: before.text.clone(),
         ..after.clone()
     };
     rescheduled.outcome.alert.clone_from(&before.outcome.alert);
     rescheduled.outcome.final_read = before.outcome.final_read;
     rescheduled.outcome.silent_since = before.outcome.silent_since;
     if &rescheduled != before {
-        after.updated_at = now_unix();
+        after.updated_at = unconfirmed_since.unwrap_or_else(now_unix);
+    }
+    // Its text goes when it may not be offered again, not a backoff later.
+    if after.state == FollowupState::Unknown && after.text.is_some() {
+        let until = after.updated_at + UNKNOWN_HOLDS_ORDER;
+        after.next_check_at = after.next_check_at.map(|at| at.min(until));
     }
     state.devices.put_followup(&after);
     if (after.state, after.phase, after.reason) != (before.state, before.phase, before.reason) {
@@ -1658,6 +1709,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     let mut after = before.clone();
     // The host answered about its request this pass.
     let mut read = None;
+    let mut unconfirmed_since = None;
     // A delivered one is only ever read back, never handed off again.
     if after.maybe_on_host()
         || after.state == FollowupState::Delivered
@@ -1666,8 +1718,25 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         if before.next_check_at.is_some_and(|at| now < at) {
             return Some(before);
         }
-        read = Some(follow(fleet, &mut after, hub_node(state).as_ref()).await);
+        let (said, absent) = follow(fleet, &mut after, hub_node(state).as_ref()).await;
+        read = Some(said);
         schedule_check(&before, &mut after);
+        let schedule = (after.checks, after.next_check_at);
+        let sent = before.updated_at;
+        if let Some(authorized) = offer_again(state, fleet, &mut after, absent).await {
+            let text = authorized.text.clone();
+            before = authorized;
+            dispatch(state, fleet, &mut after).await;
+            if still_unknown(&mut after, text) {
+                unconfirmed_since = Some(sent);
+            }
+            // Unconfirmed again: asked about, and offered, ever less often.
+            (after.checks, after.next_check_at) = if after.state == FollowupState::Unknown {
+                schedule
+            } else {
+                (0, None)
+            };
+        }
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
         let located = locate(
@@ -1704,7 +1773,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             }
         }
     }
-    Some(settle(state, &before, after, read).await)
+    Some(settle(state, &before, after, read, unconfirmed_since).await)
 }
 
 /// Whether a follow-up not yet handed off may go now: the pane to send it
@@ -1786,6 +1855,76 @@ fn ready(state: &AppState, followup: &mut Followup, located: Located) -> Option<
             None
         }
     }
+}
+
+/// A hand-off nobody confirmed, and whose host (the machine it was
+/// authorized for) now says it has no such request: authorize it once more,
+/// as any hand-off is, or leave it `unknown`. It keeps its id, so its host's
+/// mailbox holds one request however late the first send commits. Its text
+/// is dropped once later follow-ups may pass it ([`UNKNOWN_HOLDS_ORDER`]).
+async fn offer_again(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    followup: &mut Followup,
+    absent: bool,
+) -> Option<Followup> {
+    if !followup.unconfirmed(now_unix()) {
+        if followup.state == FollowupState::Unknown {
+            followup.text = None;
+        }
+        return None;
+    }
+    if !absent {
+        return None;
+    }
+    let snapshot = fleet.store.snapshot_selected(None).await;
+    let located = locate(
+        &snapshot,
+        &followup.host,
+        &followup.session_id,
+        followup.pane.as_deref(),
+    );
+    let mut again = followup.clone();
+    again.state = FollowupState::Accepted;
+    again.phase = Some(Phase::QueuedUntilIdle);
+    // Access, the switch, the session and its idleness, checked afresh. What
+    // stops it here does not make the first send a failure.
+    let target = ready(state, &mut again, located)?;
+    if !followup.same_machine(&target) {
+        return None;
+    }
+    let authorized = hand_off(state, &mut again, &target).await?;
+    *followup = again;
+    Some(authorized)
+}
+
+/// What another offer may conclude: that its host has the request, or
+/// nothing. A refusal (access removed since, another agent's hold, the
+/// host's no) speaks for that offer only; the first send may still commit,
+/// so the follow-up stays `unknown` and is read back. Returns whether the
+/// offer was refused.
+fn still_unknown(followup: &mut Followup, text: Option<String>) -> bool {
+    let waits = followup.before_handoff();
+    if !waits && followup.state != FollowupState::Failed {
+        return false;
+    }
+    let said = followup.detail.take().unwrap_or_default();
+    let refused = if waits {
+        "another agent's open work on that host holds files this session would change"
+    } else {
+        // True of that offer, not of the first send.
+        said.trim_end_matches(NOT_DELIVERED)
+    };
+    unknown(
+        followup,
+        &format!("an earlier send was not confirmed and may still arrive; another was not taken: {refused}"),
+    );
+    followup.phase = Some(Phase::Dispatching);
+    followup.reason = None;
+    followup.conflict = None;
+    // Another agent's hold may end; any other refusal is final.
+    followup.text = text.filter(|_| waits);
+    true
 }
 
 /// Audit the hand-off, then authorize it against the device as it is now
@@ -1931,7 +2070,7 @@ fn route(
 /// host's own answer settles it here: its request (handed off or
 /// delivered) or its refusal (failed). Anything else (an error, a timeout,
 /// an answer without the request) may still have committed there, so it is
-/// `unknown`, read back later and never sent again.
+/// `unknown` and read back later ([`offer_again`] is the only other send).
 async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup: &mut Followup) {
     let (Some(text), Some(key)) = (followup.text.take(), followup.pane_key.clone()) else {
         unknown(followup, "the hand-off lost its text or pane; not sent");
@@ -2000,7 +2139,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         Ok(result) => followup.fail(
             Reason::HostRefused,
             format!(
-                "the host refused it ({}); nothing was delivered",
+                "the host refused it ({}){NOT_DELIVERED}",
                 line_of(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
@@ -2015,7 +2154,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             }
             Some(SendRefusal::ExecuteUnreserved) => followup.fail(
                 Reason::HostRefused,
-                "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",
+                format!("the host could not reserve the files this session would change (it may not know the session's folder yet){NOT_DELIVERED}"),
             ),
             None => {
                 // The host's words stay out of what a device reads: they
@@ -2023,8 +2162,12 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
                 tracing::info!(followup = %followup.id, error = %line_of(&error), "a follow-up hand-off was not confirmed");
                 unknown(
                     followup,
-                    "the host did not confirm the hand-off; it may still arrive, and is not sent again",
+                    "the host did not confirm the hand-off; it may still arrive. Tend asks the host, and offers it again only if the host never got it",
                 );
+                // A refused attestation is an answer, not a lost one.
+                if !error.contains(crate::owner_attestation::REFUSED) {
+                    followup.text = Some(text);
+                }
             }
         },
     }
@@ -2265,24 +2408,25 @@ pub(in crate::dashboard) fn confirm_provenance(
 }
 
 /// A follow-up that may be on its host: settle it by what the host says
-/// about its request; it is never sent again from here. The session is
-/// looked at first, so a request still unread after the session was seen
-/// gone was never read.
+/// about its request; nothing is sent from here. The session is looked at
+/// first, so a request still unread after the session was seen gone was
+/// never read. Returns whether the host answered, and whether its answer
+/// was that it has no such request.
 async fn follow(
     fleet: &crate::fleet::FleetRuntime,
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
-) -> bool {
-    let said = look(fleet, followup, hub).await;
+) -> (bool, bool) {
+    let (said, absent) = look(fleet, followup, hub).await;
     outcome::looked(followup, now_unix(), said);
-    said
+    (said, absent)
 }
 
 async fn look(
     fleet: &crate::fleet::FleetRuntime,
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
-) -> bool {
+) -> (bool, bool) {
     if followup.state == FollowupState::Delivered {
         // Delivered: only its reply is read back. A request that names
         // another session concludes nothing.
@@ -2290,19 +2434,20 @@ async fn look(
             Lookup::Found(request) if request.to.agent_session_id == followup.session_id => {
                 outcome::capture(followup, &request);
                 outcome::answered(followup, now_unix());
-                true
+                (true, false)
             }
             Lookup::Absent => {
                 outcome::lost(followup);
-                true
+                (true, true)
             }
-            Lookup::Found(_) | Lookup::Unreachable => false,
+            Lookup::Found(_) | Lookup::Unreachable => (false, false),
         };
     }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
     let looked = lookup(fleet, followup).await;
-    let host_said = matches!(looked, Lookup::Found(_) | Lookup::Absent);
+    let absent = matches!(looked, Lookup::Absent);
+    let host_said = absent || matches!(looked, Lookup::Found(_));
     match looked {
         Lookup::Found(request) => {
             read_back(followup, &request, hub);
@@ -2340,7 +2485,7 @@ async fn look(
     {
         followup.outcome.final_read = true;
     }
-    host_said
+    (host_said, absent)
 }
 
 /// Possibly on the host, and the host cannot say: never called failed.

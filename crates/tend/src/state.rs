@@ -1085,9 +1085,10 @@ impl Store {
 
     /// Keep the registry still: no hook is applied, and no scan, binding or
     /// fact is recorded (each does so under the registry's write guard)
-    /// until the hold is dropped. Only Close all of unanswerable questions
-    /// takes it, after the collaboration locks, and keeps it through its one
-    /// durable commit, so a resume or new evidence either lands before its
+    /// until the hold is dropped. Mailbox changes judged by what a session
+    /// is doing (Close all, a released reservation, the person's follow-up
+    /// past a rested one) take it under the mailbox's transaction lock and
+    /// keep it through their one durable commit, so a resume or new evidence either lands before its
     /// evaluation or after its commit. An exception to the rule that the
     /// registry guard is never held across an `.await`: the commit awaits
     /// only the mailbox's own lock and write, never the registry.

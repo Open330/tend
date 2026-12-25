@@ -484,6 +484,23 @@ async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the
     assert!(env.external.principal_for_device(&device_id).is_none());
 }
 
+/// Connected but given no work yet is not a sign-in failure: a client that
+/// reads `401` tells its person to connect again.
+#[tokio::test]
+async fn a_participant_with_no_open_engagement_is_told_so_and_not_401() {
+    let env = env().await;
+    let (_, token) = env.participant("dots");
+    let (status, out) = env
+        .rpc(
+            &token,
+            "tools/call",
+            json!({"name": "ext_events", "arguments": {}}),
+        )
+        .await;
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{out}");
+    assert!(out.to_string().contains("no open engagement"), "{out}");
+}
+
 #[tokio::test]
 async fn a_revoked_participants_token_and_a_garbage_tex_token_are_401() {
     let env = env().await;
