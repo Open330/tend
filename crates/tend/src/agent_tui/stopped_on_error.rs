@@ -185,6 +185,14 @@ pub(crate) mod tests {
             stopped_on_error(&claude(wrapped, HINT, "  ⏵⏵ auto mode on")),
             StoppedOnError::Empty
         );
+        // A connection lost during the answer, drawn in italics, with a
+        // status line and background agents under the composer.
+        let lost = "\x1b[38;5;211m∷\x1b[39m \x1b[3m\x1b[38;5;211mAPI Error: Connection lost mid-response. The response above may be incomplete.\x1b[0m";
+        let footer = "  ~/p/app  Opus 5.6  44%\n  ⎇ main  (+0,-0)\n  ⏵⏵ bypass permissions on · 1 shell · ← 2 agents · ↓ to manage";
+        assert_eq!(
+            stopped_on_error(&claude(lost, EMPTY, footer)),
+            StoppedOnError::Empty
+        );
     }
 
     #[test]

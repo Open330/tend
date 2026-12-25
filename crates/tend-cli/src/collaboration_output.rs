@@ -123,7 +123,7 @@ fn primary_turn_wait_hint(request: &CollaborationRequest) -> &'static str {
     } else if has_turn_offer(request) {
         "The primary hook recorded an offer. A claim is still pending. Do not resend it."
     } else if request.user_authorized {
-        "Waiting for the primary's turn to end or its next prompt; once it sits idle at an empty prompt, Tend types one claim-by-id pointer. Do not resend it."
+        "Waiting for the primary's turn to end or its next prompt; once it sits idle, or stopped on an API error, at an empty prompt, Tend types one claim-by-id pointer. Do not resend it."
     } else {
         "Waiting for the primary's turn to end or its next prompt. Do not resend it."
     }
