@@ -501,6 +501,10 @@ impl LocalTask {
     }
 
     async fn run_command(&self, command: HostCommand) {
+        // It may have waited behind decision queue reads.
+        if command.reply.is_closed() {
+            return;
+        }
         if command.expected_node.is_some() {
             let _ = command
                 .reply
@@ -2350,6 +2354,8 @@ impl HostTask {
                 Ok(connected) => {
                     backoff = Duration::from_secs(1);
                     let result = self.serve_connection(connected, &mut desired).await;
+                    // The shared connection may have come back meanwhile.
+                    route = SshRoute::Configured;
                     if let Err(error) = result {
                         self.record_disconnect(&error).await;
                     }
@@ -5360,6 +5366,92 @@ mod tests {
         drop(changes);
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A command held behind a decision queue read is not run once its caller
+    /// gave up.
+    #[tokio::test]
+    async fn the_local_manager_drops_an_abandoned_command_held_behind_a_read() {
+        let store = Arc::new(FleetStore::new());
+        store
+            .upsert_host(base_host(
+                LOCAL_HOST_ALIAS,
+                &FleetHostConfig::default(),
+                true,
+            ))
+            .await;
+        let agents = tend::Store::shared();
+        let (_changes, mailbox_changes) = watch::channel(0_u64);
+        let (commands, receiver) = mpsc::channel(4);
+        let (stop, shutdown) = broadcast::channel(1);
+        let dir = tempfile::tempdir().unwrap();
+        let task = LocalTask {
+            fleet: FleetConfig {
+                refresh_secs: 3600,
+                ..FleetConfig::default()
+            },
+            store: Arc::clone(&store),
+            transitions: agents.subscribe(),
+            agents,
+            backends: Vec::new(),
+            collaboration: tend::collaboration::CollaborationStore::in_memory(
+                tend::collaboration::CollaborationOptions::default(),
+            ),
+            client: tend::ipc::Client::new(dir.path().join("absent.sock")),
+            mailbox_changes,
+            commands: receiver,
+            revision: Arc::new(AtomicU64::new(0)),
+            identity_error: None,
+            shutdown,
+        };
+        let command = |operation| {
+            let (reply, answer) = oneshot::channel();
+            let command = HostCommand {
+                expected_node: None,
+                operation,
+                reply,
+            };
+            (command, answer)
+        };
+        let read = || FleetOperation::DecisionQueue {
+            limit: 10,
+            external: tend::collaboration::ExternalCards::Include,
+        };
+        let refreshed = || async {
+            let host = store.host_snapshot(LOCAL_HOST_ALIAS).await.unwrap();
+            host.received_at.is_some()
+        };
+        // All queued before the manager starts: the read takes the refresh
+        // from the queue itself.
+        let (first, first_answer) = command(read());
+        let (abandoned, answer) = command(FleetOperation::Refresh);
+        drop(answer);
+        let (last, last_answer) = command(read());
+        for queued in [first, abandoned, last] {
+            commands.try_send(queued).ok().unwrap();
+        }
+        let task = tokio::spawn(task.run());
+        for answer in [first_answer, last_answer] {
+            let _ = tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(!refreshed().await);
+
+        let (wanted, answer) = command(FleetOperation::Refresh);
+        commands.try_send(wanted).ok().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(refreshed().await);
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap();

@@ -318,7 +318,7 @@ mod tests {
         /// Disconnects; every request the connection ever sent after the
         /// initial snapshot.
         async fn disconnect(self) -> Vec<RelayRequest> {
-            drop(self.command(FleetOperation::Disconnect).await);
+            let _answer = self.command(FleetOperation::Disconnect).await;
             self.served.await.unwrap().unwrap();
             recorded(&self.requests).into_iter().skip(1).collect()
         }
