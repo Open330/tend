@@ -10,7 +10,7 @@
 
 use crate::init::marker::Outcome;
 use anyhow::{anyhow, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const LABEL: &str = "dev.open330.tendd";
@@ -144,28 +144,39 @@ pub fn launchctl_available() -> bool {
     // proves the binary works; treat that as "available".
 }
 
-/// Best-effort lookup of `tendd` for the plist's `ProgramArguments`.
-/// `which::which` covers the standard case; the static fallbacks
-/// behind it pick up the common cargo / Homebrew layouts in priority
-/// order so a brew-installed tendd on macOS doesn't silently land at
-/// the wrong path on first install.
-pub fn locate_tendd() -> String {
+/// The installed `tendd`: on `PATH`, else beside this `tend` (Tend.app ships
+/// both in `Contents/Helpers`, which is on nobody's `PATH`), else in the
+/// common cargo / Homebrew locations.
+pub fn find_tendd() -> Option<PathBuf> {
     if let Ok(path) = which::which("tendd") {
-        return path.to_string_lossy().into_owned();
+        return Some(path);
     }
-    let candidates: &[PathBuf] = &[
-        dirs::home_dir()
-            .map(|h| h.join(".cargo/bin/tendd"))
-            .unwrap_or_default(),
-        PathBuf::from("/opt/homebrew/bin/tendd"),
-        PathBuf::from("/usr/local/bin/tendd"),
-    ];
-    for cand in candidates {
-        if cand.is_file() {
-            return cand.to_string_lossy().into_owned();
-        }
-    }
-    "tendd".into()
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| tendd_beside(&exe));
+    beside.or_else(|| {
+        [
+            dirs::home_dir().map(|home| home.join(".cargo/bin/tendd")),
+            Some(PathBuf::from("/opt/homebrew/bin/tendd")),
+            Some(PathBuf::from("/usr/local/bin/tendd")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+    })
+}
+
+fn tendd_beside(exe: &Path) -> Option<PathBuf> {
+    let path = exe.with_file_name(format!("tendd{}", std::env::consts::EXE_SUFFIX));
+    path.is_file().then_some(path)
+}
+
+/// [`find_tendd`] for the plist's `ProgramArguments`.
+pub fn locate_tendd() -> String {
+    find_tendd().map_or_else(
+        || "tendd".into(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// Reload the plist with `bootout` → `bootstrap`, then `kickstart -k` so the
@@ -269,6 +280,18 @@ pub fn disable_service() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tendd_beside_this_tend_is_found_without_path() {
+        let helpers = tempfile::tempdir().unwrap();
+        let tend = helpers.path().join("tend");
+        assert_eq!(tendd_beside(&tend), None);
+        let tendd = helpers
+            .path()
+            .join(format!("tendd{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&tendd, "").unwrap();
+        assert_eq!(tendd_beside(&tend), Some(tendd));
+    }
 
     #[test]
     fn rendered_plist_has_required_keys() {

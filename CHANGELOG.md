@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request from another host reaches a session that stopped on an API error. `tend_call_peer` with `host` left it in the mailbox until someone typed there, and `user_authorized` is not accepted across hosts. The session now gets the one pointer to claim it, on the same proof as a user-authorized request; the body is never typed. The host that runs the session needs this version.
 - `tend_call_peer` sends a one-way notice to another host (`host` with `intent=notice`, and `notify=true` to wake the recipient), and accepts `exact=true` there, which every request to another host already is. Both were refused before anything was sent. Only the sending side needs this version.
 - A request from another host, or a message from the dashboard, that arrives while you are typing in that session no longer submits your unfinished text. It waits until the prompt is empty, with the same limits as for a reply above. A turn that starts while Tend reads that screen holds it back too, and a one-way notice whose delivery was cut short is shown whole when it resumes.
+- `tend init` run from Tend for Mac's own copy no longer stops with "`cargo` not found" on a Mac without Rust. It looked for an installed `tendd` only on `PATH`; it now also finds the one beside itself, and the login item it writes starts that one.
+- "Open System Settings" beside a denied notification permission opens Tend's own page instead of the list of every app.
 
 ## [0.10.87] - 2026-12-24
 
