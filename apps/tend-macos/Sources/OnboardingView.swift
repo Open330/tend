@@ -120,6 +120,9 @@ struct OnboardingView: View {
         })
         .task { await detectTools() }
         .task { await refreshAuthorization() }
+        .onReceive(NotificationCenter.default.publisher(for: TendUserNotifications.authorizationAnswered)) { _ in
+            Task { await refreshAuthorization() }
+        }
         .task(id: model.isConnected) { await refreshAgentStartSupport() }
         // Coming back from a shell where an install ran: check again without
         // making the operator look for the button.
@@ -164,7 +167,6 @@ struct OnboardingView: View {
                 OnboardingNotificationsPage(authorization: authorization) {
                     Task {
                         await TendUserNotifications.shared.requestAuthorization()
-                        await refreshAuthorization()
                     }
                 }
             }

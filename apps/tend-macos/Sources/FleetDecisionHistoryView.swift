@@ -305,7 +305,7 @@ struct FleetDecidedRowView: View {
                     }
                     Spacer(minLength: 4)
                     if let at = row.at {
-                        Text(at, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                        TendRelativeTime(at)
                             .font(TendType.meta)
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)

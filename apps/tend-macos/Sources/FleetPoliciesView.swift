@@ -200,7 +200,7 @@ private struct FleetAutomationPopover: View {
                     }
                     Spacer(minLength: 4)
                     if let at = entry.firedAt.flatMap(TendUsageTimestamp.parse) {
-                        Text(at, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                        TendRelativeTime(at)
                             .font(TendType.meta)
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()

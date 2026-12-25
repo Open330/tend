@@ -59,6 +59,10 @@ final class TendUserNotifications: NSObject, TendNotificationPosting {
         case notDetermined, allowed, denied
     }
 
+    /// Posted once macOS has its answer. It asks in a banner, which leaves
+    /// Tend the active app, so nothing else tells an open Settings window.
+    static let authorizationAnswered = Notification.Name("TendNotificationAuthorizationAnswered")
+
     weak var attention: TendAgentAttentionCenter? {
         didSet {
             guard let attention else { return }
@@ -156,11 +160,13 @@ final class TendUserNotifications: NSObject, TendNotificationPosting {
 
     @discardableResult
     func requestAuthorization() async -> Bool {
-        await withCheckedContinuation { continuation in
+        let granted = await withCheckedContinuation { continuation in
             center.requestAuthorization(options: [.alert, .sound, .badge]) { @Sendable granted, _ in
                 continuation.resume(returning: granted)
             }
         }
+        NotificationCenter.default.post(name: Self.authorizationAnswered, object: nil)
+        return granted
     }
 
     func post(_ notification: TendAgentNotification) {

@@ -1332,7 +1332,7 @@ struct FleetDecisionCard: View {
                 }
                 Spacer(minLength: 4)
                 if let since = decision.since {
-                    Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(since)
                         .monospacedDigit()
                         .fixedSize()
                 }
@@ -1423,7 +1423,7 @@ struct FleetDecisionCard: View {
             if busy {
                 sending
             } else if let since = decision.since {
-                Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                TendRelativeTime(since)
                     .monospacedDigit()
             }
             overflow

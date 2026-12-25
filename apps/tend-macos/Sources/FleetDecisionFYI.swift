@@ -124,7 +124,7 @@ struct FleetFYIRow: View {
                 Text(verbatim: decision.host.alias)
                     .lineLimit(1)
                 if let since = decision.since {
-                    Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(since)
                         .monospacedDigit()
                         .fixedSize()
                 }

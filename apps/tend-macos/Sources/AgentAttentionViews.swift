@@ -196,6 +196,9 @@ struct TendAppNotificationsSection: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { authorization = await TendUserNotifications.shared.authorization() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: TendUserNotifications.authorizationAnswered)) { _ in
+            Task { authorization = await TendUserNotifications.shared.authorization() }
+        }
     }
 
     @ViewBuilder
@@ -216,7 +219,6 @@ struct TendAppNotificationsSection: View {
                 Button("Allow Notifications…") {
                     Task {
                         await TendUserNotifications.shared.requestAuthorization()
-                        authorization = await TendUserNotifications.shared.authorization()
                     }
                 }
                 .buttonStyle(.tendSecondary)
