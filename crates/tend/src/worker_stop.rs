@@ -258,6 +258,134 @@ pub fn read_idle_prompt(raw: &str, kind: AgentKind) -> IdlePrompt {
     }
 }
 
+/// Whether text a person typed is on screen in the prompt of the raw capture
+/// `raw`. A placeholder or a suggested prompt is not: it is drawn dim, with at
+/// most the character under the cursor inverted.
+///
+/// Read on its own, not from [`read_idle_prompt`]: that one proves a prompt
+/// empty and gives up on anything it does not know, where text would be missed.
+/// A capture without any styling (herdr's) cannot tell a suggestion from typed
+/// text and shows no draft.
+#[must_use]
+pub fn draft_typed(raw: &str, kind: AgentKind) -> bool {
+    if !raw.contains("\u{1b}[") {
+        return false;
+    }
+    let screen = crate::screen::strip_ansi(raw);
+    let lines: Vec<&str> = screen.lines().collect();
+    let blank = |at: usize| lines[at].trim_matches(['›', '❯', ' ', '\u{a0}']).is_empty();
+    let rows = match kind {
+        AgentKind::ClaudeCode => {
+            // The box's own edges start at the left; a draft's lines are
+            // indented, so a rule in one is not an edge. The upper edge may
+            // carry a label.
+            let mut rules = (0..lines.len())
+                .rev()
+                .filter(|&at| lines[at].starts_with("─────"));
+            let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
+                return false;
+            };
+            // `!` is the prompt's shell mode.
+            let prompt = lines[top + 1..bottom]
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .is_some_and(|line| line.starts_with(['❯', '!']));
+            if !prompt {
+                return false;
+            }
+            top + 1..bottom
+        }
+        AgentKind::Codex => {
+            let Some(at) = lines.iter().rposition(|line| line.starts_with('›')) else {
+                return false;
+            };
+            // A blank first line may start a draft that goes on right below.
+            // The key hints can stand there too: a draft's lines have a gap
+            // and the hints below them.
+            let below = (at + 1..lines.len()).find(|&row| blank(row));
+            let end = below.filter(|&end| {
+                blank(at)
+                    && (end..lines.len()).any(|row| !blank(row))
+                    && !lines[at + 1..end]
+                        .iter()
+                        .any(|line| line.contains("? for shortcuts"))
+            });
+            at..end.unwrap_or(at + 1)
+        }
+        _ => return false,
+    };
+    typed_rows(raw)
+        .get(rows)
+        .is_some_and(|rows| rows.contains(&true))
+}
+
+/// For each line of `raw`, whether it shows typed text beside the prompt
+/// glyphs: a character that is not dim, or one under the inverted cursor with
+/// no dim text beside it. Attributes carry over from line to line, as tmux
+/// writes them.
+fn typed_rows(raw: &str) -> Vec<bool> {
+    let (mut dim, mut inverse) = (false, false);
+    raw.lines()
+        .map(|line| {
+            let (mut plain, mut under_cursor, mut faint) = (false, false, false);
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c != '\u{1b}' {
+                    if !(c.is_whitespace() || c == '❯' || c == '›') {
+                        match (dim, inverse) {
+                            (true, _) => faint = true,
+                            (false, true) => under_cursor = true,
+                            (false, false) => plain = true,
+                        }
+                    }
+                    continue;
+                }
+                match chars.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        let end = chars.by_ref().find(|&c| {
+                            params.push(c);
+                            ('@'..='~').contains(&c)
+                        });
+                        if end == Some('m') {
+                            params.pop();
+                            apply_emphasis(&params, &mut dim, &mut inverse);
+                        }
+                    }
+                    Some(']') => {
+                        chars.by_ref().find(|&c| c == '\u{7}');
+                    }
+                    _ => {}
+                }
+            }
+            plain || under_cursor && !faint
+        })
+        .collect()
+}
+
+/// Apply one SGR sequence to the dim and inverse attributes, skipping the
+/// components of extended colours: a 2 or 7 among them is not an attribute.
+fn apply_emphasis(params: &str, dim: &mut bool, inverse: &mut bool) {
+    let mut params = params.split(';');
+    while let Some(param) = params.next() {
+        match param {
+            "" | "0" => (*dim, *inverse) = (false, false),
+            "2" => *dim = true,
+            "22" => *dim = false,
+            "7" => *inverse = true,
+            "27" => *inverse = false,
+            "38" | "48" | "58" => {
+                let skip = if params.next() == Some("2") { 3 } else { 1 };
+                for _ in 0..skip {
+                    params.next();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Codex's composer is the live input surface only with nothing but its
 /// key-hint and status lines below it.
 fn codex_composer_at_bottom(screen: &str) -> bool {
@@ -373,6 +501,73 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    #[test]
+    fn only_typed_text_is_a_draft() {
+        let claude = |row: &str| {
+            let rule = "─".repeat(20);
+            format!("\u{1b}[39m⏺ Done.\n\n{rule}\n{row}\n{rule}\n  ⏵⏵ auto mode on\n")
+        };
+        let codex = |row: &str| format!("\u{1b}[39m• Done.\n\n{row}\n\n  ? for shortcuts\n");
+        for typed in [
+            "❯ half typed",
+            "❯\u{a0}half typed\u{1b}[7m \u{1b}[0m",
+            "\u{1b}[2m❯ \u{1b}[0mhalf typed",
+            "\u{1b}[38;2;2;2;2m❯ half typed\u{1b}[39m",
+            "❯ first line\n  second line",
+            "❯ \n  second line",
+            "❯ \u{1b}[7mx\u{1b}[0m",
+            "❯ why does esc to interrupt appear?",
+            "! ls",
+            "❯ please fix\n  ────────────────────\n  ❯",
+            "❯ please fix\n  ────────────────────\n  and this",
+        ] {
+            assert!(
+                draft_typed(&claude(typed), AgentKind::ClaudeCode),
+                "{typed:?}"
+            );
+        }
+        for not_typed in [
+            "❯ ",
+            "❯ \u{1b}[7m \u{1b}[0m",
+            "❯ \u{1b}[2mrun the tests\u{1b}[0m",
+            "❯ \u{1b}[7mr\u{1b}[27m\u{1b}[2mun the tests\u{1b}[22m",
+            "❯ \u{1b}[0;7mr\u{1b}[0;2mun the tests\u{1b}[0m",
+        ] {
+            assert!(
+                !draft_typed(&claude(not_typed), AgentKind::ClaudeCode),
+                "{not_typed:?}"
+            );
+        }
+        assert!(draft_typed(&codex("› half typed"), AgentKind::Codex));
+        assert!(!draft_typed(
+            &codex("› \u{1b}[2mSome new hint\u{1b}[0m"),
+            AgentKind::Codex
+        ));
+        for typed in ["› Write tests", "› \n  second line"] {
+            assert!(draft_typed(&codex(typed), AgentKind::Codex), "{typed:?}");
+        }
+        for not_typed in ["› ", "› \u{1b}[2mWrite tests\u{1b}[0m"] {
+            assert!(
+                !draft_typed(&codex(not_typed), AgentKind::Codex),
+                "{not_typed:?}"
+            );
+        }
+        // The key hints may follow without a gap.
+        for more in ["", "\n\n  3 warnings\n"] {
+            let screen = format!("\u{1b}[39m› \n  ? for shortcuts{more}");
+            assert!(!draft_typed(&screen, AgentKind::Codex), "{more:?}");
+        }
+        // Without styling, a suggestion looks like typed text.
+        let unstyled = crate::screen::strip_ansi(&claude("❯ run the tests"));
+        assert!(!draft_typed(&unstyled, AgentKind::ClaudeCode));
+        let labelled = claude("❯ half typed").replacen("─\n❯", " my-session ──\n❯", 1);
+        assert!(draft_typed(&labelled, AgentKind::ClaudeCode));
+        // A custom status line hides every known prompt mark.
+        let custom = claude("❯ half typed").replace("⏵⏵ auto mode on", "~/repo · 42%");
+        assert!(draft_typed(&custom, AgentKind::ClaudeCode));
+        assert!(!draft_typed("\u{1b}[39m$ ls\n", AgentKind::ClaudeCode));
+    }
 
     struct FakePane {
         screen: Option<String>,

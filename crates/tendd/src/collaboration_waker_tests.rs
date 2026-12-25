@@ -4038,36 +4038,34 @@ async fn an_errored_primary_that_changes_at_the_last_check_keeps_its_pointer() {
 /// The session on `%2` asked `%1` something, got its reply, and stopped on
 /// an API error `ago`.
 async fn errored_sender(ago: time::Duration) -> IdlePrimary {
-    let fixture = errored_primary(ago).await;
-    let request = fixture
-        .mailbox
-        .create(
-            fixture.recipient.clone(),
-            fixture.sender.clone(),
-            NewRequest {
-                body: "secret request body".into(),
-                expects_reply: true,
-                ..NewRequest::default()
-            },
-        )
+    owed_a_reply(errored_primary(ago).await).await
+}
+
+/// `%1` answered a request the session on `%2` sent.
+async fn owed_a_reply(fixture: IdlePrimary) -> IdlePrimary {
+    let request = Box::pin(fixture.mailbox.create(
+        fixture.recipient.clone(),
+        fixture.sender.clone(),
+        NewRequest {
+            body: "secret request body".into(),
+            expects_reply: true,
+            ..NewRequest::default()
+        },
+    ))
+    .await
+    .unwrap();
+    Box::pin(fixture.mailbox.claim_by_id(&fixture.sender, &request.id))
         .await
         .unwrap();
-    fixture
-        .mailbox
-        .claim_by_id(&fixture.sender, &request.id)
-        .await
-        .unwrap();
-    fixture
-        .mailbox
-        .reply(
-            &fixture.sender,
-            &request.id,
-            RequestStatus::Completed,
-            "secret reply body".into(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+    Box::pin(fixture.mailbox.reply(
+        &fixture.sender,
+        &request.id,
+        RequestStatus::Completed,
+        "secret reply body".into(),
+        Vec::new(),
+    ))
+    .await
+    .unwrap();
     fixture
 }
 
@@ -4140,6 +4138,98 @@ async fn an_errored_sender_that_changes_at_the_last_check_stays_owed() {
     *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
     fixture.scan().await;
     assert_eq!(fixture.typed().len(), 1, "woken once it waits empty again");
+}
+
+/// The person is typing in the idle session that waits for a reply: the wake
+/// would join their text and submit it. It waits until their prompt is empty.
+#[tokio::test]
+async fn a_reply_wake_waits_for_the_persons_draft() {
+    for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+        let fixture = owed_a_reply(idle_primary_of(kind, time::Duration::minutes(5)).await).await;
+        let empty = fixture.screen.lock().unwrap().clone();
+        *fixture.screen.lock().unwrap() = match kind {
+            AgentKind::Codex => "\u{1b}[39m• Done.\n\n› half typed\n\n  ? for shortcuts\n".into(),
+            _ => EMPTY_CLAUDE_PROMPT.replace('❯', "\u{1b}[39m❯ half typed"),
+        };
+        fixture.scan().await;
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        assert_eq!(fixture.mailbox.pending_reply_unnotified().await.len(), 1);
+
+        *fixture.screen.lock().unwrap() = empty;
+        fixture.scan().await;
+        fixture.scan().await;
+        assert_eq!(fixture.typed().len(), 1, "{:?}", fixture.typed());
+    }
+}
+
+/// An external participant's question reaches an errored sender the same way:
+/// one nudge without its text, and none over a draft.
+#[tokio::test]
+async fn an_errored_sender_is_told_of_an_external_question() {
+    use tend::collaboration::Participant;
+    let mut fixture = errored_primary(time::Duration::minutes(2)).await;
+    let endpoint = Participant::external("dots", "eng-1");
+    let contract = serde_json::json!({
+        "version": 1,
+        "task_id": "task-1",
+        "objective": "do it",
+        "acceptance_criteria": ["it is done"],
+    });
+    let mailbox = fixture.mailbox.clone();
+    let request = mailbox
+        .external_dispatch(
+            fixture.recipient.clone(),
+            endpoint.clone(),
+            NewRequest {
+                kind: RequestKind::Task,
+                body: "assignment".into(),
+                task_contract: Some(serde_json::from_value(contract).unwrap()),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    mailbox
+        .external_claim(&endpoint, &request.id, &attempt, None)
+        .await
+        .unwrap();
+    let question = "secret question".to_string();
+    mailbox
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            question,
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // The draft appears after the reservation, which is then given back.
+    let screen = fixture.screen.clone();
+    fixture.backend = Arc::new(ChangesAtLastCheck {
+        inner: fixture.backend.clone(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        act: Box::new(move || {
+            *screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed");
+        }),
+    });
+    fixture.scan().await;
+    assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+
+    *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
+    fixture.scan().await;
+    fixture.scan().await;
+    let typed = fixture.typed();
+    assert_eq!(typed.len(), 1, "one nudge: {typed:?}");
+    assert!(typed[0].1.contains(&request.id), "{}", typed[0].1);
+    assert!(!typed[0].1.contains("secret"), "{}", typed[0].1);
 }
 
 /// One pane id can exist on two servers, and two sessions can claim one pane:

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web dashboard's Explore names an agent stopped by a usage cap "Limited" instead of "Error" or "Idle", and an idle agent that asked you something "Asked you" instead of "Idle", as Home and Tend for Mac already do.
 - A user-authorized request (`tend_call_peer` with `user_authorized`) reaches a session that stopped on an API error, such as "Connection lost mid-response". It used to stay queued until someone typed there, because only an idle session got the pointer to claim it. The session gets that one pointer after 30 quiet seconds, only when Claude's own hook reported the failed turn and the screen shows the error above an empty prompt; a draft, a retry, a dialog and a usage limit still hold it.
 - A session that stopped on an API error is told that the reply it was waiting for has arrived. Only an idle sender got that wake, so a finished answer, or a question from an external participant, sat unannounced until someone typed there. The same proof as above applies, and until it holds the reply stays owed.
+- A reply that arrives while you are typing in the session that waits for it no longer submits your unfinished text. The announcement was typed behind the draft and Enter sent both. It now waits until the prompt is empty; a suggested prompt, drawn dim, does not hold it. This is best effort, for a human's session whose terminal reports text styling (tmux does, herdr does not); elsewhere the announcement is typed as before.
 
 ## [0.10.87] - 2026-12-24
 
