@@ -407,7 +407,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
         }
         let Some(recipient) =
             ready_collaboration_recipient(&participants, &agents, &panes, &request)
-                .or_else(|| errored_primary_recipient(&participants, &request))
+                .or_else(|| errored_recipient(&participants, &request))
         else {
             continue;
         };
@@ -450,6 +450,24 @@ async fn wake_idle_collaboration_peers_with_inflight(
         }
         let wake_key = collaboration_wake_key(recipient);
         if wake_inflight.contains(&wake_key) {
+            continue;
+        }
+        // Only the mailbox pointer goes to a session stopped on an error; the
+        // request stays unclaimed until its next turn asks for it.
+        if recipient.state == tend::AgentState::Error {
+            let prompt = mailbox_collaboration_request_prompt(&request);
+            if Box::pin(send_mailbox_wake(
+                collaboration,
+                recipient,
+                &request,
+                &prompt,
+                backends,
+                store,
+            ))
+            .await
+            {
+                wake_inflight.insert(wake_key);
+            }
             continue;
         }
         let bound = delivery_bound_recipient(&participants, &agents, &panes, &request, recipient);
@@ -783,18 +801,27 @@ async fn sender_ready(
 }
 
 /// `sender` still owns its pane and is idle, and no person has typed into its
-/// prompt: the wake would join their draft and submit it. Only a draft that is
-/// plainly on screen holds the wake, and only in a primary: a worker's
-/// leftover text is an earlier delivery's.
+/// prompt ([`person_drafting`]).
 async fn idle_sender_ready(
     store: &tend::Store,
     sender: &tend::collaboration::Participant,
     backends: &[tend::SharedBackend],
 ) -> bool {
-    let drafting = !sender.accepts_peer_work() && Box::pin(draft_on_screen(sender, backends)).await;
+    let drafting = Box::pin(person_drafting(sender, backends)).await;
     // Read last: a turn may start while the screen is read.
     let agents = store.by_pane(&sender.pane).await;
     !drafting && tend::collaboration::still_idle_owner(&agents, sender)
+}
+
+/// A person has typed into this session's prompt without sending it: a wake
+/// would join their draft and submit it. Only a draft that is plainly on
+/// screen counts, and only in a primary: a worker's leftover text is an
+/// earlier delivery's.
+async fn person_drafting(
+    session: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    !session.accepts_peer_work() && Box::pin(draft_on_screen(session, backends)).await
 }
 
 async fn draft_on_screen(
@@ -1111,6 +1138,12 @@ async fn deliver_full_collaboration_request_bound(
     {
         return false;
     }
+    // Once the prompt is written, the text on screen is this very request.
+    if pending.wake_delivery != Some(WakeDeliveryState::PromptWritten)
+        && Box::pin(person_drafting(recipient, backends)).await
+    {
+        return false;
+    }
     let reserved_at = if pending.status == tend::collaboration::RequestStatus::Queued {
         match collaboration.reserve_typed_wake(&pending.id).await {
             Ok(tend::collaboration::turn_offer::TypedWake::Allowed { reserved_at }) => reserved_at,
@@ -1423,25 +1456,38 @@ async fn send_mailbox_wake(
             return false;
         }
     }
+    let ready = mailbox_wake_ready(collaboration, store, recipient, request, backends, None);
+    let Some(ready) = Box::pin(ready).await else {
+        return false;
+    };
     // Final transport decision under the pane guard: the recipient's own
     // hook may have been offered this request since the scan.
     let reserved_at = match collaboration.reserve_typed_wake(&request.id).await {
         Ok(tend::collaboration::turn_offer::TypedWake::Allowed { reserved_at }) => reserved_at,
         Ok(tend::collaboration::turn_offer::TypedWake::Refused) | Err(_) => return false,
     };
+    // The person may have typed, or the session moved on, meanwhile.
+    let still = mailbox_wake_ready(
+        collaboration,
+        store,
+        recipient,
+        request,
+        backends,
+        Some(&ready),
+    );
+    let still = Box::pin(still).await.is_some();
+    // Typed on the very server whose screen was read.
+    let mut at = recipient.clone();
+    at.socket = ready.socket(recipient).map(str::to_owned);
     // The unsubmitted-wake check judges the recipient's row against this
     // instant, taken before anything is typed.
     let attempt_started_at = time::OffsetDateTime::now_utc();
-    let delivered = send_collaboration_wake_holding(
-        guard,
-        &agents,
-        collaboration,
-        recipient,
-        prompt,
-        backends,
-        store,
-    )
-    .await;
+    let delivered = if still {
+        send_collaboration_wake_holding(guard, &agents, collaboration, &at, prompt, backends, store)
+            .await
+    } else {
+        None
+    };
     if delivered.is_none() {
         // Nothing typed: release the reservation so the hook may take it.
         if let Some(reserved_at) = reserved_at {
@@ -1492,6 +1538,42 @@ async fn send_mailbox_wake(
         }
     }
     submitted
+}
+
+/// What allows typing a mailbox pointer to `recipient`: idle with no draft of
+/// a person's in its prompt ([`person_drafting`]), or stopped on an API error
+/// ([`stopped_on_error_ready`]). With `before`, only while that still holds:
+/// a session stopped anew is another one. A protected review is judged on its
+/// own terms ([`protected_review_ready`]).
+async fn mailbox_wake_ready(
+    collaboration: &CollaborationStore,
+    store: &tend::Store,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    before: Option<&PrimaryReady>,
+) -> Option<PrimaryReady> {
+    if request.protected_review.is_some() {
+        return Some(PrimaryReady::Idle);
+    }
+    if recipient.state != tend::AgentState::Error {
+        let drafting = Box::pin(person_drafting(recipient, backends)).await;
+        return (!drafting).then_some(PrimaryReady::Idle);
+    }
+    let ready = stopped_on_error_ready(collaboration, store, recipient, backends);
+    match Box::pin(ready).await {
+        Ok(ready) => before
+            .is_none_or(|before| *before == ready)
+            .then_some(ready),
+        Err(reason) => {
+            tracing::debug!(
+                request_id = request.id,
+                ?reason,
+                "errored recipient not woken"
+            );
+            None
+        }
+    }
 }
 
 /// Recheck the pinned reviewer and its pane under the input lock.
@@ -2213,14 +2295,19 @@ fn ready_collaboration_recipient(
         })
 }
 
-/// The human primary a user-authorized request names, stopped on an error: it
-/// may get the pointer ([`stopped_on_error_ready`] decides) and nothing else.
-/// Only a request that awaits a turn boundary qualifies, so no other delivery
-/// ever sees a recipient that is not idle.
-fn errored_primary_recipient(
+/// The session a request names, stopped on an error: it may get a pointer to
+/// the mailbox ([`stopped_on_error_ready`] decides) and nothing else.
+///
+/// Only a request the person stands behind qualifies: one the user authorized,
+/// or one from the operator console, which is also how a request from another
+/// Fleet host arrives.
+fn errored_recipient(
     participants: &[tend::collaboration::Participant],
     request: &CollaborationRequest,
 ) -> Option<tend::collaboration::Participant> {
+    if !request.bypasses_primary_protection() {
+        return None;
+    }
     participants
         .iter()
         .find(|participant| {
@@ -2229,7 +2316,6 @@ fn errored_primary_recipient(
                 && !participant
                     .agent_session_id
                     .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
-                && request.awaits_turn_boundary(participant)
         })
         .cloned()
 }

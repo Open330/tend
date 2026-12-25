@@ -1057,7 +1057,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                     "delegation_parent": {"type":"object", "required":["node_id","request_id"], "properties":{"node_id":{"type":"string"},"request_id":{"type":"string"}}},
                     "host": { "type": "string", "description": "Exact Fleet host alias. The remote host must be explicitly configured mode='control'." },
                     "pane": { "type": "string", "description": "Exact or unambiguous live pane id/path, for example %12 or session/window/%12." },
-                    "intent": { "type": "string", "enum": ["review", "question", "task"], "description": "Default review." },
+                    "intent": { "type": "string", "enum": ["review", "question", "task", "notice"], "description": "Default review. notice is one-way." },
                     "body": { "type": "string", "description": "Request-specific instruction. Optional when skill is supplied." },
                     "skill": { "type": "string", "description": "Registered local Tend message skill name, with or without leading /. Its prompt is expanded before sending." },
                     "context": { "type": "string", "description": "Appended after body." },
@@ -3971,12 +3971,13 @@ async fn fleet_call_peer(
         Ok(body) => body,
         Err(error) => return error_result(&error),
     };
-    let (kind, work_mode) = match peer_call_contract(args) {
+    let (kind, work_mode) = match fleet_call_contract(args) {
         Ok(contract) => contract,
         Err(error) => return error_result(error),
     };
+    let notice = kind == RequestKind::Notice;
     let paths = string_array(args, "paths");
-    let mut request = match new_request_from_args(args, kind, body, true, work_mode, paths) {
+    let mut request = match new_request_from_args(args, kind, body, !notice, work_mode, paths) {
         Ok(request) => request,
         Err(error) => return error_result(&error),
     };
@@ -4098,6 +4099,11 @@ async fn fleet_call_peer(
         "work_mode": work_mode,
     });
     add_fleet_observation(&mut common, Some(&sent));
+    if notice {
+        common["expects_reply"] = json!(false);
+        common["reason"] = json!("one_way_notice");
+        return json_result(&common);
+    }
     if !args.get("wait").and_then(Value::as_bool).unwrap_or(true) {
         let mut payload = common;
         payload["final_reply_received"] = json!(false);
@@ -4448,6 +4454,17 @@ async fn await_fleet_collaboration_reply(
         .await;
         poll_interval = (poll_interval * 2).min(Duration::from_secs(30));
     }
+}
+
+/// [`peer_call_contract`] for a Fleet pane, which also takes a one-way notice.
+fn fleet_call_contract(args: &Value) -> std::result::Result<(RequestKind, WorkMode), &'static str> {
+    if args.get("intent").and_then(Value::as_str) != Some("notice") {
+        return peer_call_contract(args);
+    }
+    if args.get("execute").and_then(Value::as_bool) == Some(true) {
+        return Err("call_peer execute=true requires intent=task");
+    }
+    Ok((RequestKind::Notice, WorkMode::ReadOnly))
 }
 
 fn peer_call_contract(args: &Value) -> std::result::Result<(RequestKind, WorkMode), &'static str> {
@@ -9844,6 +9861,14 @@ mod tests {
             (RequestKind::Review, WorkMode::ReadOnly)
         );
         assert!(peer_call_contract(&json!({ "execute": true })).is_err());
+        // One-way only across hosts: here a notice has its own route.
+        let notice = json!({ "intent": "notice" });
+        assert!(peer_call_contract(&notice).is_err());
+        assert_eq!(
+            fleet_call_contract(&notice).unwrap(),
+            (RequestKind::Notice, WorkMode::ReadOnly)
+        );
+        assert!(fleet_call_contract(&json!({ "intent": "notice", "execute": true })).is_err());
         assert_eq!(
             peer_call_contract(&json!({ "intent": "task", "execute": true })).unwrap(),
             (RequestKind::Task, WorkMode::Execute)

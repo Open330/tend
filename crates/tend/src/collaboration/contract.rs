@@ -437,7 +437,7 @@ impl super::NewRequest {
         // its audit record silently. Refuse it until both ends advertise it.
         if self.user_authorized {
             return Err(
-                "user-authorized delivery is not supported over Fleet yet; send it on the destination host".into(),
+                "user_authorized is not supported over Fleet, and not needed: a Fleet request already reaches the exact session on that pane, a protected primary included. Send it again without user_authorized; nothing was sent".into(),
             );
         }
         if self.task_contract.is_some()
