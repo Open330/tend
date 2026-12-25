@@ -854,13 +854,23 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       notes: notes[lane],
     };
     if (lane === "needsYou") {
+      // What would leave the Fleet waits only for the owner: first in the
+      // lane, whatever its project or age. Still one card each in the count.
+      const asks = new Set(externalGroup(server?.external).pending.map((item) => item.approval_request_id).filter(Boolean));
+      const leaving = (unit) => unit.type === "decision" && !unit.remote && asks.has(unit.id);
+      result[lane].approvals = visible.filter(leaving);
+      if (result[lane].approvals.length) {
+        folds.older = folds.older.filter((unit) => !leaving(unit));
+        result[lane].older = folds.older;
+        result[lane].groups = groupByProject(shown.filter((unit) => !leaving(unit)));
+      }
       result[lane].deferred = deferred.filter(keepTurn);
       result[lane].overdue = visible.filter((unit) => unit.overdue);
       result[lane].waiting = waiting.filter(keepTurn);
       result[lane].account = account.filter(keepTurn);
       // External participants (outside the Fleet): approvals of what would
       // go out, their questions, their submitted results.
-      result[lane].external = externalGroup(server?.external);
+      result[lane].external = externalGroup(server?.external, new Set(result[lane].approvals.map((unit) => unit.id)));
       // The host's total can include items outside Mine. Only the visible
       // rows establish a count for that scope.
       result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : sections, filter);
@@ -1070,9 +1080,10 @@ export function historyComplete(history, aliases) {
 /// waiting for the owner's approval, external participants' questions and
 /// messages, and their submitted results. Text in `questions` is the
 /// participant's own (untrusted); the page labels it.
-export function externalGroup(external) {
+/// `carded`: approvals already on the page as cards, not listed again.
+export function externalGroup(external, carded = new Set()) {
   const list = (key) => (Array.isArray(external?.[key]) ? external[key] : []);
-  const pending = list("pending");
+  const pending = list("pending").filter((item) => !carded.has(item.approval_request_id));
   const questions = list("questions");
   const results = list("results");
   return { count: pending.length + questions.length + results.length, pending, questions, results };

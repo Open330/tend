@@ -508,7 +508,7 @@ export function mountExplore(root, deps) {
     const item = view.open;
     if (!item && view.detail) return drawDetail();
     if (!item) {
-      const empty = el("div", "ex-placeholder");
+      const empty = el("div", "ex-placeholder unpicked");
       empty.append(icon("explore", "big"), el("p", null, S.selectPane));
       viewer.replaceChildren(empty);
       return;

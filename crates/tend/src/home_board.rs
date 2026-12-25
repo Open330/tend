@@ -1558,7 +1558,11 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         stages,
         headline,
         replaced: None,
-        since: focus.and_then(|i| participants[i].time()),
+        // A stage that stopped with nobody on it waits since it stopped.
+        since: focus.and_then(|i| participants[i].time()).or_else(|| {
+            let (_, state) = blocked.as_ref().filter(|_| focus.is_none())?;
+            parse_time(str_of(state, "updated_at"))
+        }),
         agents: group.participants.clone(),
         helpers: Vec::new(),
         focus: focus.map(|i| group.participants[i]),

@@ -665,6 +665,29 @@ fn a_failed_stage_keeps_a_work_unit_on_a_device_beside_an_external_ask() {
     assert_eq!(device["counts"]["your_turn"], 1);
 }
 
+/// A stage that failed and whose agent is gone still says since when: the
+/// moment the run recorded the failure.
+#[test]
+fn a_failed_stage_with_nobody_on_it_waits_since_it_failed() {
+    let input = BoardInput {
+        hosts: vec![host("mba", true, Vec::new(), Vec::new())],
+        runs: vec![run(
+            json!([{"alias": "impl", "program": "claude"}]),
+            json!({"impl": {"alias": "impl", "status": "failed", "error": "stopped", "updated_at": "2026-11-15T08:00:00Z"}}),
+        )],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let board = draft(&input).finish(None);
+    let card = &items(&board, "needs_you")[0];
+    assert!(card["focus"].is_null(), "{card}");
+    assert_eq!(
+        parse_time(card["since"].as_str()),
+        parse_time(Some("2026-11-15T08:00:00Z")),
+        "{card}"
+    );
+}
+
 /// The failed stage that heads a mixed Work unit on a device fails anew
 /// with another error: the unit's keyed revision changes on both boards,
 /// so a Later mark never hides the new failure.

@@ -648,10 +648,12 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   function renderOpenForm(rows, works) {
     const live = rows.filter((row) => row.state === "live");
     const select = openForm.elements.participant;
+    const first = !select.options.length;
     const picked = select.value;
     select.replaceChildren(...live.map((row) => new Option(row.device ? `${row.name} (${row.device})` : row.name, row.id)));
-    // A picked participant that is gone leaves nothing picked, not another one.
-    if (picked) select.value = picked;
+    // A picked participant that is gone leaves nothing picked, not another
+    // one, and stays so when the list is read again.
+    if (!first) select.value = picked;
     dialog.querySelector("#access-open-works").replaceChildren(...openableWorks(works || []).map((work) => new Option(work.title, work.value)));
     openForm.hidden = !live.length;
   }
