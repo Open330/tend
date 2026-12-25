@@ -54,6 +54,7 @@ impl RelayChild {
 
     /// Only while `ssh` is unreaped, so its id cannot name another group. An
     /// `ssh` that exited by itself ended its proxy on the way out.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))] // no groups there
     fn kill_group(&self) {
         #[cfg(unix)]
         if let Some(leader) = self.0.id().and_then(|id| i32::try_from(id).ok()) {
