@@ -2021,7 +2021,7 @@ async fn cancel_request(
                 &recipient,
                 &ctx.backends,
                 ctx.started_at,
-                crate::hook_spool::default_spool_file(),
+                ctx.hook_spool.clone(),
             ))
             .await
         }

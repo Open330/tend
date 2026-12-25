@@ -357,8 +357,8 @@ impl CollaborationStore {
     /// Reserve `request_id` for a typed wake now, unless its own hook was
     /// offered it within the backoff (`hook_transport = "primary"`). Offers
     /// and typed wakes are chosen under the same transaction lock, so one
-    /// request is never both offered and typed. Always true (and writes
-    /// nothing) with the transport off.
+    /// request is never both offered and typed. With the transport off it
+    /// refuses only a cancelled one, and writes nothing.
     pub async fn reserve_typed_wake(
         &self,
         request_id: &str,

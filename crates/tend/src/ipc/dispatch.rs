@@ -27,6 +27,8 @@ mod workers;
 pub(super) struct ServerCtx {
     /// When this daemon came up: hook events before it may be missing.
     pub(super) started_at: time::OffsetDateTime,
+    /// Where hooks leave events this daemon did not take.
+    pub(super) hook_spool: Option<PathBuf>,
     pub(super) store: SharedStore,
     pub(super) backend: SharedBackend,
     pub(super) backends: Vec<SharedBackend>,

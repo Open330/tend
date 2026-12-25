@@ -87,6 +87,7 @@ async fn cancel_with(backend: Screen, daemon_up_before_the_claim: bool) -> bool 
     let mut server = Server::new(socket.clone(), store)
         .with_backends(vec![Arc::new(backend)])
         .with_collaboration(mailbox.clone());
+    server.hook_spool = None;
     if daemon_up_before_the_claim {
         server.started_at -= time::Duration::hours(2);
     }
