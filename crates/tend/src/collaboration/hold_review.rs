@@ -1360,14 +1360,11 @@ mod tests {
         // As it is now it holds nothing back, so what follows is refused for
         // the reason named and no other.
         let agents = rested.hold().await.agents();
-        assert_eq!(
-            rested_holds(
-                &store.requests.read().await,
-                &agents,
-                OffsetDateTime::now_utc()
-            ),
-            std::collections::HashSet::from([held.id.clone()])
-        );
+        let passed = {
+            let rows = store.requests.read().await;
+            rested_holds(&rows, &agents, OffsetDateTime::now_utc())
+        };
+        assert_eq!(passed, [held.id.clone()].into());
         // Not positively at rest: gone, or idle only for a moment.
         refused(follow_up(&store, &gone(), &writer, 2, true).await);
         let just_now = idle_since(time::Duration::ZERO).await;
