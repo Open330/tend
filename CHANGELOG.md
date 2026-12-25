@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A follow-up that a busy host did not confirm is no longer lost. Tend gave up on the host's own daemon after 3 seconds and then never sent the follow-up again. It now waits 15 seconds, and when the host says it never got the follow-up, offers it again under the same id, which that host stores at most once.
 - A connected assistant that reads several agents at once gets all of them, one after another, instead of `429` for all but the first.
 - An external participant with no open engagement is told that, instead of an authentication error that suggests connecting again.
+- `tend init` run from Tend for Mac's own copy no longer stops with "`cargo` not found" on a Mac without Rust. It looked for an installed `tendd` only on `PATH`; it now also finds the one beside itself, and the login item it writes starts that one.
+- "Open System Settings" beside a denied notification permission opens Tend's own page instead of the list of every app.
 
 ## [0.10.87] - 2026-12-24
 
