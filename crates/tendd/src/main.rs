@@ -34,6 +34,7 @@ use tend::history::{HistoryOptions, PaneSessionCache, PromptHistory};
 use tend::ipc::{harden_permissions, Client, RestartController, Server};
 use tend::notify::Notifier;
 use tend::pipeline_run::PipelineRunStore;
+use tend::recipient_prompt::text_backend;
 use tend::reconcile::Reconciler;
 use tend::sinks::{webhook as webhook_sink, OhMyPromptSink, WebhookSink};
 use tend::snapshot::{self, Snapshotter, SnapshotterOptions};
@@ -1279,15 +1280,6 @@ async fn send_pane_text(
     })
     .await
     .unwrap_or(false)
-}
-
-/// The backend that owns `pane`'s id namespace, if it can take text.
-fn text_backend(backends: &[tend::SharedBackend], pane: &str) -> Option<tend::SharedBackend> {
-    let kind = tend::backend::pane_id_host_kind(pane)?;
-    backends
-        .iter()
-        .find(|backend| backend.kind() == kind && backend.caps().send_text)
-        .cloned()
 }
 
 /// Spawn the GC task: evicts long-stopped agents on a periodic timer.

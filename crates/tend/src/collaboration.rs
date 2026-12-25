@@ -2837,6 +2837,9 @@ pub enum CollaborationError {
     Changed { request: String, generation: u64 },
     #[error("request {0} has already been claimed and can no longer be cancelled")]
     AlreadyClaimed(String),
+    /// The sender's own cancellation was refused ([`sender_cancel`]).
+    #[error("request {request} cannot be cancelled: {why}")]
+    NotCancellable { request: String, why: String },
     #[error(
         "request {0} is a human decision or peer-recovery request; its reply wake cannot be withdrawn"
     )]
@@ -14858,6 +14861,7 @@ mod recovery_page;
 pub mod redact;
 pub mod refusal;
 mod retirement;
+pub mod sender_cancel;
 pub mod sender_follow;
 pub mod start_failed;
 pub mod subject_check;

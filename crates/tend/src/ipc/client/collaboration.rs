@@ -1472,6 +1472,39 @@ impl Client {
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// The sender's own cancellation ([`collaboration::sender_cancel`]):
+    /// from another host, or of a duplicate.
+    pub async fn collaboration_cancel_by_sender(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        sender: &collaboration::sender_cancel::SenderCancel,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY)
+        {
+            return Err(RuntimeError::Daemon(
+                "daemon lacks collaboration_sender_cancel_v1; upgrade and restart tendd. Nothing was cancelled"
+                    .into(),
+            ));
+        }
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "view": collaboration::CollaborationReadView::Metadata,
+                "kind": "collaboration_cancel",
+                "origin": origin,
+                "request_id": request_id,
+                "sender": sender,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
     /// Withdraw the caller's interest in replies to its own requests. The
     /// caller must first confirm the daemon advertises
     /// [`crate::collaboration::REPLY_WAKE_WITHDRAW_CAPABILITY`].

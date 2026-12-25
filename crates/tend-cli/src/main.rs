@@ -840,9 +840,16 @@ enum MsgCmd {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Cancel a request that the recipient has not claimed yet.
+    /// Cancel a request that the recipient has not claimed yet. With
+    /// `--duplicate-of`, also one Tend typed to it that it never started.
     Cancel {
         request_id: String,
+        /// The Fleet host the request was sent to.
+        #[arg(long)]
+        host: Option<String>,
+        /// Your other request to the same recipient that this one repeats.
+        #[arg(long, value_name = "REQUEST_ID")]
+        duplicate_of: Option<String>,
         /// Print a compact acknowledgement without repeating request/reply bodies.
         #[arg(long)]
         json: bool,
@@ -1459,6 +1466,7 @@ use registry_handlers::{cmd_forget_agent, cmd_prune, parse_duration_secs};
 mod mailbox_handlers;
 use mailbox_handlers::{cmd_identity, cmd_msg, cmd_peers};
 
+mod sender_cancel;
 mod session_handlers;
 use session_handlers::{cmd_attach, cmd_detach, cmd_register, cmd_run, cmd_zellij_plugin_snapshot};
 

@@ -515,10 +515,22 @@ fn route_update(mut args: Value) -> Result<Routed, String> {
                 replaced_by: None,
             })
         }
-        action @ ("cancel" | "withdraw_wake") if remote_or_remembered(&args) => Err(format!(
-            "{action} on a Fleet request is not supported yet; nothing was changed (host=local acts on this daemon)"
-        )),
-        "cancel" => Ok(routed("tend_cancel_message", copy(&args, &["request_id"]))),
+        "withdraw_wake" if remote_or_remembered(&args) => Err(
+            "withdraw_wake on a Fleet request is not supported yet; nothing was changed (host=local acts on this daemon)"
+                .into(),
+        ),
+        "cancel" => {
+            let mut out = copy(&args, &["request_id", "duplicate_of"]);
+            let id = args.get("request_id").and_then(Value::as_str);
+            if let Some(host) = remote_host(&args) {
+                out.insert("host".into(), json!(host));
+            } else if args.get("host").is_none() {
+                if let Some((host, _)) = id.and_then(fleet_handle) {
+                    out.insert("host".into(), json!(host));
+                }
+            }
+            Ok(routed("tend_cancel_message", out))
+        }
         "withdraw_wake" => {
             let mut out = copy(&args, &["request_ids"]);
             if !out.contains_key("request_ids") {
@@ -612,7 +624,8 @@ fn schema_extension(name: &str) -> Option<(Value, &'static str)> {
         ),
         "tend_update_request" => (
             json!({
-                "action": {"type": "string", "enum": ["update", "cancel", "withdraw_wake"], "description": "update (default); cancel yours while queued; withdraw_wake for request_ids."},
+                "action": {"type": "string", "enum": ["update", "cancel", "withdraw_wake"], "description": "update (default); cancel yours while unread; withdraw_wake for request_ids."},
+                "duplicate_of": {"type": "string", "description": "cancel: your other request this repeats; also cancels one never started."},
                 "request_ids": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
                 "host": {"type": "string", "description": "Fleet request; with pane_key."},
                 "pane_key": {"type": "object"}
@@ -1058,24 +1071,33 @@ mod tests {
         );
         assert_eq!(remote.name, "tend_fleet_update_request");
         assert_eq!(remote.args["pane_key"], json!({"pane": "%7"}));
-        // No remote cancel/withdraw yet: refused, never retargeted locally.
-        for action in ["cancel", "withdraw_wake"] {
-            assert!(route(
-                "tend_update_request",
-                json!({"request_id": "req_remote", "action": action})
-            )
-            .is_err());
-            assert!(route(
-                "tend_update_request",
-                json!({"request_id": "req_x", "action": action, "host": "mini"})
-            )
-            .is_err());
+        // No remote withdraw yet: refused, never retargeted locally. A
+        // cancel goes to the host that holds the request.
+        for args in [
+            json!({"request_id": "req_remote"}),
+            json!({"request_id": "req_x", "host": "mini"}),
+        ] {
+            let with = |action: &str| {
+                let mut args = args.clone();
+                args["action"] = json!(action);
+                args
+            };
+            assert!(route("tend_update_request", with("withdraw_wake")).is_err());
+            let mut cancel = with("cancel");
+            cancel["duplicate_of"] = json!("req_kept");
+            let cancel = route_ok("tend_update_request", cancel);
+            assert_eq!(cancel.name, "tend_cancel_message");
+            assert_eq!(
+                cancel.args,
+                json!({"request_id": args["request_id"], "host": "mini", "duplicate_of": "req_kept"})
+            );
         }
         let local = route_ok(
             "tend_update_request",
             json!({"request_id": "req_remote", "action": "cancel", "host": "local"}),
         );
         assert_eq!(local.name, "tend_cancel_message");
+        assert!(local.args.get("host").is_none());
     }
 
     /// Receipts' `next_step` routes name `tend_wait` with `request_id`;

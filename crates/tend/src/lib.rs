@@ -100,6 +100,7 @@ pub(crate) mod test_paths;
 pub mod test_support;
 pub use prompt_headline::prompt_headline;
 pub mod prompt_delivery;
+pub mod recipient_prompt;
 pub mod reconcile;
 pub mod request;
 pub mod retention;

@@ -90,8 +90,8 @@ body.
 One-way notices do not wake anyone unless `notify=true`; use it only for a
 blocker, decision, edit-scope conflict or handoff. Replies already wake the
 sender. When you give up on your own request, `tend_update_request(action=
-withdraw_wake, request_id=ID)`; cancel a still-queued one with
-`action=cancel`. Never update a finished request; send a new one with
+withdraw_wake, request_id=ID)`; cancel a still-unread one with
+`action=cancel` (add `duplicate_of` when it repeats another of yours). Never update a finished request; send a new one with
 `parent_request_id`. Report outcomes and decisions to the user, not every
 message.
 

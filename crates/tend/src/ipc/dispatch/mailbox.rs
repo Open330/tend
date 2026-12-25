@@ -1962,6 +1962,7 @@ async fn collaboration_cancel(
         origin,
         request_id,
         view,
+        sender,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_cancel")
@@ -1982,7 +1983,16 @@ async fn collaboration_cancel(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration.cancel_for(&current, &request_id).await {
+            Ok(current) => match cancel_request(
+                store,
+                backends,
+                collaboration,
+                &current,
+                &request_id,
+                sender.as_ref(),
+            )
+            .await
+            {
                 Ok(request) => Response::with_collaboration_request(request),
                 Err(error) => Response::err(error.to_string()),
             },
@@ -1996,6 +2006,33 @@ async fn collaboration_cancel(
         response
     };
     Ok(Flow::Respond(response))
+}
+
+/// The plain cancel, or the sender's own ([`collaboration::sender_cancel`]).
+/// The pane is read first, outside the mailbox's lock, and only for a request
+/// whose text was typed there.
+async fn cancel_request(
+    store: &crate::SharedStore,
+    backends: &[crate::SharedBackend],
+    collaboration: &CollaborationStore,
+    caller: &collaboration::Participant,
+    request_id: &str,
+    sender: Option<&collaboration::sender_cancel::SenderCancel>,
+) -> Result<CollaborationRequest, collaboration::CollaborationError> {
+    let Some(sender) = sender else {
+        return collaboration.cancel_for(caller, request_id).await;
+    };
+    let prompt_empty = match collaboration.typed_recipient(request_id).await {
+        Some(recipient) if sender.duplicate_of.is_some() => {
+            Box::pin(crate::recipient_prompt::prompt_empty(&recipient, backends))
+                .await
+                .is_ok()
+        }
+        _ => false,
+    };
+    collaboration
+        .cancel_by_sender(caller, request_id, sender, prompt_empty, store)
+        .await
 }
 
 async fn collaboration_withdraw_reply_wakes(

@@ -394,7 +394,7 @@ fn sharing_recovery(
 /// the open choice tend asked and no other open original points at it: a
 /// shared item stays for the others (tend's own sweep refreshes what it
 /// covers), and the last of them closes it.
-fn linked_recovery<'a>(
+pub(super) fn linked_recovery<'a>(
     original: &CollaborationRequest,
     requests: &'a HashMap<String, CollaborationRequest>,
 ) -> Option<&'a CollaborationRequest> {
@@ -411,7 +411,7 @@ fn linked_recovery<'a>(
 
 /// Every request below `request` by `parent_request_id`, through terminal
 /// ones too, except tend's own recovery items, sorted by id.
-fn descendants<'a>(
+pub(super) fn descendants<'a>(
     request: &CollaborationRequest,
     requests: &'a HashMap<String, CollaborationRequest>,
 ) -> Vec<&'a CollaborationRequest> {
