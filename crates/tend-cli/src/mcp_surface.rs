@@ -339,7 +339,7 @@ fn route_status(mut args: Value) -> Result<Routed, String> {
 
 /// `tend_call_peer` is every durable request to an agent:
 /// - `host` (not local): one exact pane there (`pane`, or `target` as the
-///   pane) through the Fleet route;
+///   pane) through the Fleet route, one-way with `intent=notice`;
 /// - `exact=true` or `intent=notice`: exact mailbox delivery to `target`,
 ///   queued on a protected primary rather than rerouted to a worker;
 /// - otherwise the colleague route that selects or creates a worker.
@@ -366,11 +366,15 @@ fn route_call_peer(mut args: Value) -> Result<Routed, String> {
         return Err("execute=true needs intent=task; nothing was sent".into());
     }
     if remote_host(&args).is_some() {
-        if exact {
-            return Err("exact delivery and notices go to a local target; a Fleet host takes one exact pane with review, question or task".into());
+        // A Fleet request always goes to the one pane it names, so `exact`
+        // asks for nothing more. Only a notice is one-way there.
+        if let Some(expects_reply) = flag("expects_reply") {
+            if expects_reply == notice {
+                return Err("on a Fleet host a notice expects no reply and every other intent expects one; omit expects_reply".into());
+            }
         }
-        if flag("expects_reply") == Some(false) {
-            return Err("expects_reply=false needs exact=true or intent=notice (local)".into());
+        if notice && flag("wait") == Some(true) {
+            return Err("a notice has no reply to wait for; omit wait".into());
         }
         if args.get("pane").is_none() {
             if let Some(target) = args.get("target").cloned() {
@@ -380,6 +384,7 @@ fn route_call_peer(mut args: Value) -> Result<Routed, String> {
         let object = args.as_object_mut().expect("checked above");
         object.remove("target");
         object.remove("exact");
+        object.remove("expects_reply");
         object.entry("wait").or_insert(json!(false));
         return Ok(Routed {
             name: "tend_fleet_call_peer".into(),
@@ -968,7 +973,10 @@ mod tests {
             json!({"target": "%2", "intent": "notice", "execute": true, "body": "x"}),
             json!({"target": "%2", "exact": true, "wait": true, "body": "x"}),
             json!({"body": "x", "expects_reply": false}),
-            json!({"host": "mini", "pane": "%4", "intent": "notice", "body": "x"}),
+            json!({"host": "mini", "pane": "%4", "intent": "notice", "wait": true, "body": "x"}),
+            json!({"host": "mini", "pane": "%4", "intent": "notice", "expects_reply": true, "body": "x"}),
+            json!({"host": "mini", "pane": "%4", "expects_reply": false, "body": "x"}),
+            json!({"host": "mini", "pane": "%4", "intent": "notice", "execute": true, "body": "x"}),
             json!({"body": "x", "exact": "yes"}),
         ] {
             assert!(
@@ -984,6 +992,16 @@ mod tests {
         assert_eq!(fleet.name, "tend_fleet_call_peer");
         assert_eq!(fleet.args["pane"], "%4");
         assert!(fleet.args.get("target").is_none());
+        // One-way, to exactly that pane.
+        let notice = route_ok(
+            "tend_call_peer",
+            json!({"host": "mini", "pane": "%4", "intent": "notice", "exact": true, "notify": true, "expects_reply": false, "body": "x"}),
+        );
+        assert_eq!(notice.name, "tend_fleet_call_peer");
+        assert_eq!(
+            notice.args,
+            json!({"host": "mini", "pane": "%4", "intent": "notice", "notify": true, "wait": false, "body": "x"})
+        );
     }
 
     #[test]

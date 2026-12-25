@@ -3562,12 +3562,36 @@ impl IdlePrimary {
             .unwrap()
     }
 
+    /// A request as one from another Fleet host arrives: from the console.
+    async fn send_from_console(&self, kind: RequestKind) -> String {
+        let console = tend::collaboration::Participant::console(self.recipient.room.clone());
+        self.mailbox
+            .create(
+                console,
+                self.recipient.clone(),
+                NewRequest {
+                    kind,
+                    body: "secret body from another host".into(),
+                    expects_reply: kind != RequestKind::Notice,
+                    notify: Some(true),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
     async fn scan(&self) {
+        self.scan_with(CollaborationWakePayload::Full).await;
+    }
+
+    async fn scan_with(&self, payload: CollaborationWakePayload) {
         wake_idle_collaboration_peers_with_inflight(
             &self.mailbox,
             &self.store,
             std::slice::from_ref(&self.backend),
-            CollaborationWakePayload::Full,
+            payload,
             &mut HashSet::new(),
         )
         .await;
@@ -3947,6 +3971,92 @@ async fn a_primary_stopped_on_an_error_is_left_alone_unless_it_waits_empty() {
     );
 }
 
+/// The reported miss across hosts (2026-12-25): a request from another host
+/// waited in the mailbox of a session stopped on an API error. That session
+/// gets one pointer, whatever the payload setting, and claims the body itself.
+#[tokio::test]
+async fn a_request_from_another_host_reaches_a_session_stopped_on_an_error() {
+    for kind in [RequestKind::Notice, RequestKind::Question] {
+        for payload in [
+            CollaborationWakePayload::Full,
+            CollaborationWakePayload::Notice,
+        ] {
+            let stopped = errored_primary(time::Duration::minutes(2)).await;
+            let id = stopped.send_from_console(kind).await;
+            stopped.scan_with(payload).await;
+            stopped.scan_with(payload).await;
+            let typed = stopped.typed();
+            assert_eq!(typed.len(), 1, "one pointer: {typed:?}");
+            assert!(typed[0].1.contains(&id) && !typed[0].1.contains("secret"));
+            let request = stopped.mailbox.peek_for(&stopped.recipient, &id).await;
+            assert_eq!(request.unwrap().status, RequestStatus::Queued);
+        }
+    }
+}
+
+/// The error alone is not enough for it either.
+#[tokio::test]
+async fn a_request_from_another_host_leaves_a_stopped_session_alone_unless_it_waits_empty() {
+    let fixture = errored_primary(time::Duration::minutes(2)).await;
+    let id = fixture.send_from_console(RequestKind::Question).await;
+    for screen in [
+        CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed"),
+        CLAUDE_STOPPED_ON_ERROR.replace("∷ API Error", "✻ Retrying in 25s · API Error"),
+        CLAUDE_STOPPED_ON_ERROR.replace("  ⏵⏵ auto mode on", "  ❯ 1. Yes\n    2. No"),
+        EMPTY_CLAUDE_PROMPT.to_owned(),
+    ] {
+        fixture.screen.lock().unwrap().clone_from(&screen);
+        fixture.scan().await;
+        assert!(
+            fixture.typed().is_empty(),
+            "{screen}: {:?}",
+            fixture.typed()
+        );
+    }
+    let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+    assert!(request.unwrap().notified_at.is_none(), "still owed");
+
+    *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
+    fixture.scan().await;
+    assert_eq!(fixture.typed().len(), 1, "{:?}", fixture.typed());
+
+    let fresh = errored_primary(time::Duration::seconds(1)).await;
+    fresh.send_from_console(RequestKind::Question).await;
+    fresh.scan().await;
+    assert!(fresh.typed().is_empty(), "{:?}", fresh.typed());
+}
+
+/// A person is typing in an idle session when a request from another host (or
+/// their own dashboard) arrives: it would join their text and submit both.
+#[tokio::test]
+async fn a_request_from_another_host_waits_for_the_persons_draft() {
+    for payload in [
+        CollaborationWakePayload::Full,
+        CollaborationWakePayload::Notice,
+    ] {
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+            let fixture = idle_primary_of(kind, time::Duration::minutes(5)).await;
+            let id = fixture.send_from_console(RequestKind::Question).await;
+            let empty = fixture.screen.lock().unwrap().clone();
+            *fixture.screen.lock().unwrap() = match kind {
+                AgentKind::Codex => {
+                    "\u{1b}[39m• Done.\n\n› half typed\n\n  ? for shortcuts\n".into()
+                }
+                _ => EMPTY_CLAUDE_PROMPT.replace('❯', "\u{1b}[39m❯ half typed"),
+            };
+            fixture.scan_with(payload).await;
+            assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+            let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+            assert_eq!(request.unwrap().status, RequestStatus::Queued);
+
+            *fixture.screen.lock().unwrap() = empty;
+            fixture.scan_with(payload).await;
+            fixture.scan_with(payload).await;
+            assert_eq!(fixture.typed().len(), 1, "{:?}", fixture.typed());
+        }
+    }
+}
+
 /// Runs `act` once, right before the screen is read for the third time: the
 /// first check reads it twice, so this lands after the reservation, inside
 /// the last check before typing.
@@ -4032,6 +4142,102 @@ async fn an_errored_primary_that_changes_at_the_last_check_keeps_its_pointer() {
             .unwrap();
         assert!(request.notified_at.is_none(), "new error: {new_error}");
         assert!(request.turn_offer.unwrap().typed_wake_at.is_none());
+    }
+}
+
+/// The body was about to be typed when the session failed. A pointer then would
+/// close a notice as delivered with its body never shown, so the delivery
+/// waits and resumes once the session is idle again.
+#[tokio::test]
+async fn a_delivery_cut_short_by_an_error_resumes_when_the_session_is_idle() {
+    for kind in [RequestKind::Notice, RequestKind::Question] {
+        let fixture = idle_primary(time::Duration::minutes(5)).await;
+        let id = fixture.send_from_console(kind).await;
+        let prepared = fixture
+            .mailbox
+            .prepare_direct_wake(&fixture.recipient, &id)
+            .await
+            .unwrap();
+        assert!(prepared.is_some());
+        fixture
+            .store
+            .apply(&turn_failed(time::Duration::minutes(2)))
+            .await;
+        *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
+        fixture.scan().await;
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+        let request = request.unwrap();
+        assert!(request.wake_delivery.is_some() && request.notified_at.is_none());
+
+        let at = OffsetDateTime::now_utc();
+        fixture
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: human_id(),
+                prompt: "go on".into(),
+                at,
+            })
+            .await;
+        fixture
+            .store
+            .apply(&AgentEvent::TurnStopped {
+                id: human_id(),
+                response: None,
+                recap: None,
+                ai_title: None,
+                last_input: None,
+                background: None,
+                idle_confirmed: true,
+                at: at + time::Duration::milliseconds(1),
+            })
+            .await;
+        *fixture.screen.lock().unwrap() = EMPTY_CLAUDE_PROMPT.into();
+        fixture.scan().await;
+        let typed = fixture.typed();
+        assert_eq!(typed.len(), 1, "{kind:?}: {typed:?}");
+        assert!(typed[0].1.contains(&id));
+        // A question is still there to claim; a notice is shown whole.
+        assert_eq!(
+            typed[0].1.contains("secret body"),
+            kind == RequestKind::Notice,
+            "{typed:?}"
+        );
+    }
+}
+
+/// A turn starts while the idle session's screen is read, which shows nothing
+/// of it yet: neither the body nor the pointer is typed into that turn.
+#[tokio::test]
+async fn a_request_from_another_host_is_not_typed_into_a_turn_that_just_started() {
+    // The body is typed after one look at the screen, the pointer after two.
+    for (payload, reads) in [
+        (CollaborationWakePayload::Full, 2),
+        (CollaborationWakePayload::Notice, 1),
+    ] {
+        let mut fixture = idle_primary(time::Duration::minutes(5)).await;
+        let store = fixture.store.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let changing = Arc::new(ChangesAtLastCheck {
+            inner: fixture.backend.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(reads),
+            act: Box::new(move || {
+                runtime.block_on(store.apply(&AgentEvent::PromptSubmitted {
+                    id: human_id(),
+                    prompt: "the person's own".into(),
+                    at: OffsetDateTime::now_utc(),
+                }));
+            }),
+        });
+        fixture.backend = changing.clone();
+        let id = fixture.send_from_console(RequestKind::Question).await;
+        fixture.scan_with(payload).await;
+        assert!(changing.reads.load(std::sync::atomic::Ordering::SeqCst) > 2);
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+        let request = request.unwrap();
+        assert_eq!(request.status, RequestStatus::Queued);
+        assert!(request.notified_at.is_none(), "still owed");
     }
 }
 
