@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.89] - 2026-12-26
+
 ### Added
 - Take back a message you sent to an agent on another host, while it is unread: `tend msg cancel ID --host HOST`, or `tend_update_request` with `action=cancel`. Only the session that sent it can, and one its recipient was already shown is refused. A message typed into `tend fleet watch` does not record its host and cannot be taken back this way. Both hosts need this version; with an older one nothing is sent and you are told which to upgrade.
 - Cancel a request that repeats another of yours and that its recipient never started: `--duplicate-of ID` (`duplicate_of`). A request Tend had typed into a session could be ended only by that session's reply, so a duplicate stayed open and kept its folder reserved. It is cancelled only when the recipient's session has reported no activity since, its prompt is empty and tendd has not restarted meanwhile; when that cannot be shown, it is refused as before. Claude Code and Codex recipients, from the command line and MCP; the apps have no button for it yet.
