@@ -101,7 +101,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       const open = state === "revoked" ? [] : engagements === null ? null : engagements
         .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
         .sort((a, b) => a.expires_at - b.expires_at)
-        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], expiresAt: e.expires_at }));
+        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at }));
       return {
         id: participant.id,
         name: participant.name,
@@ -124,8 +124,64 @@ export function engagementLines(participant, words, when) {
   if (!participant.engagements.length) return [words.externalNoEngagements];
   return participant.engagements.map((engagement) => {
     const actions = engagement.actions.map((a) => words.externalActions[a] || a).join(", ") || words.externalNoActions;
-    return words.externalEngagement(engagement.work, actions, when(engagement.expiresAt));
+    return words.externalEngagement(`${engagement.workspace}/${engagement.work}`, actions, when(engagement.expiresAt));
   });
+}
+
+/// Where a new engagement points when no Work is picked: an advisor to ask
+/// about anything, tied to no task on this host.
+export const GENERAL_WORK = "advisor/general";
+
+/// The Works an engagement can be opened on, from `GET /api/works`: every
+/// one that is not done, as `WORKSPACE/WORK` with its title.
+export function openableWorks(works = []) {
+  return works
+    .filter((work) => work.stage !== "done")
+    .map((work) => ({ value: `${work.identity.workspace_id}/${work.identity.work_id}`, title: work.title || work.identity.work_id }))
+    .sort((a, b) => a.value.localeCompare(b.value));
+}
+
+/// `WORKSPACE/WORK` as its two ids, or `null` when either is missing. Only
+/// the first slash separates, as in `tend external engage`.
+export function parseWork(text) {
+  const at = text.indexOf("/");
+  const workspace = text.slice(0, at).trim(), work = text.slice(at + 1).trim();
+  return at > 0 && workspace && work ? { workspace, work } : null;
+}
+
+/// The inputs of an assignment: a repository address, and files of the Work
+/// (one per line, `path` or `path:10-40`). Only the path is sent; the
+/// server reads the text from the Work's checkout.
+export function assignmentInputs(repo = "", files = "") {
+  const inputs = repo.trim() ? [{ kind: "repo", url: repo.trim() }] : [];
+  for (const line of files.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const range = /^(.+):(\d+(?:-\d+)?)$/.exec(line);
+    inputs.push(range
+      ? { kind: "excerpt", path: range[1], lines: range[2], text: "" }
+      : { kind: "excerpt", path: line, text: "" });
+  }
+  return inputs;
+}
+
+/// Where a request stands, for a row of `GET /api/external/outbound` or the
+/// answer to a new one. "Sent" needs the mailbox request it became, and
+/// "waiting for you" the card you can answer; without them the relay still
+/// has work to do and nothing went out.
+export function sendStatus({ state, request_id: sent, approval_request_id: card } = {}) {
+  if (state === "sent") return sent ? "sent" : "queued";
+  if (state === "awaiting_approval") return card ? "awaiting_approval" : "queued";
+  return ["declined", "expired", "refused"].includes(state) ? state : "queued";
+}
+
+/// One engagement's assignments from `GET /api/external/outbound`, newest
+/// first and at most `limit`, as lines of plain text. `null` rows (a failed
+/// read) give no lines.
+export function assignmentLines(rows, engagementId, words, limit = 3) {
+  return (rows || [])
+    .filter((row) => row.engagement_id === engagementId && row.payload?.type === "assignment")
+    .sort((a, b) => b.created_at - a.created_at)
+    .slice(0, limit)
+    .map((row) => words.externalAssignment(row.payload.objective, words.externalSendStates[sendStatus(row)]));
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -230,6 +286,25 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <h3>${words.externalTitle}</h3>
     <p>${words.externalHelp}</p>
     <div class="access-external"></div>
+    <form class="access-open-engagement" hidden>
+      <h4>${words.externalOpenTitle}</h4>
+      <p>${words.externalOpenHelp}</p>
+      <label>${words.externalLinkName}<select name="participant" required></select></label>
+      <label>${words.externalOpenWork}<input name="work" list="access-open-works" autocomplete="off" maxlength="300" value="${GENERAL_WORK}" required></label>
+      <datalist id="access-open-works"></datalist>
+      <label>${words.externalOpenFor}<select name="days"><option value="1">${words.externalDays(1)}</option><option value="7" selected>${words.externalDays(7)}</option><option value="30">${words.externalDays(30)}</option></select></label>
+      <label>${words.externalOpenInput}<select name="level"><option value="repo">${words.externalLevelRepo}</option><option value="excerpts">${words.externalLevelExcerpts}</option></select></label>
+      <button type="submit" class="primary">${words.externalOpenSubmit}</button>
+    </form>
+    <form class="access-assign-external" hidden>
+      <h4 class="access-assign-to"></h4>
+      <p>${words.externalAskHelp}</p>
+      <label>${words.externalAskObjective}<textarea name="objective" rows="3" maxlength="4000" required></textarea></label>
+      <label>${words.externalAskCriterion}<input name="criterion" autocomplete="off" maxlength="500" required></label>
+      <label>${words.externalAskRepo}<input name="repo" type="url" autocomplete="off" maxlength="500" placeholder="https://github.com/example/repo"></label>
+      <label class="access-assign-files">${words.externalAskFiles}<textarea name="files" rows="2" placeholder="src/parser.rs:120-180"></textarea></label>
+      <div class="access-approve-buttons"><button type="submit" class="primary">${words.externalAskSubmit}</button> <button type="button" class="access-assign-cancel">${words.pairCancel}</button></div>
+    </form>
     <form class="access-link-external" hidden>
       <p>${words.externalLinkTitle}</p>
       <label>${words.externalLinkDevice}<select name="device" required></select></label>
@@ -306,6 +381,10 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const externalSection = dialog.querySelector(".access-external-section");
   const externalList = dialog.querySelector(".access-external");
   const linkForm = dialog.querySelector(".access-link-external");
+  const openForm = dialog.querySelector(".access-open-engagement");
+  const askForm = dialog.querySelector(".access-assign-external");
+  // The engagement the open question form is for.
+  let asking = null;
   externalSection.hidden = !externals;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
@@ -524,11 +603,66 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     ? words.externalRevoked(when(row.revokedAt))
     : row.state === "device_removed" ? words.externalDeviceRemoved : words.externalLive);
 
-  function renderExternal(participants, engagements, devices) {
+  function closeAsk() {
+    asking = null;
+    askForm.hidden = true;
+    askForm.reset();
+  }
+
+  // Ask and Close beside one open engagement.
+  function engagementButtons(participant, engagement, line) {
+    const ask = document.createElement("button");
+    ask.type = "button";
+    ask.textContent = words.externalAsk;
+    ask.addEventListener("click", () => {
+      if (asking?.id !== engagement.id) askForm.reset();
+      asking = engagement;
+      askForm.querySelector(".access-assign-to").textContent = words.externalAskTitle(participant.name, `${engagement.workspace}/${engagement.work}`);
+      askForm.querySelector(".access-assign-files").hidden = engagement.inputLevel === "repo";
+      line.append(askForm);
+      askForm.hidden = false;
+      askForm.elements.objective.focus();
+    });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = words.externalClose;
+    close.addEventListener("click", async () => {
+      if (!window.confirm(words.externalCloseConfirm(participant.name, `${engagement.workspace}/${engagement.work}`))) return;
+      close.disabled = true;
+      try {
+        await request(`/api/external/engagements/${encodeURIComponent(engagement.id)}/revoke`, { method: "POST" });
+        await refresh();
+        message.textContent = words.externalClosed;
+      } catch (error) {
+        message.textContent = error.message;
+        close.disabled = false;
+      }
+    });
+    const buttons = document.createElement("span");
+    buttons.className = "line-buttons";
+    buttons.append(ask, close);
+    return buttons;
+  }
+
+  // Keeps what the person already picked when the lists are read again.
+  function renderOpenForm(rows, works) {
+    const live = rows.filter((row) => row.state === "live");
+    const select = openForm.elements.participant;
+    const picked = select.value;
+    select.replaceChildren(...live.map((row) => new Option(row.device ? `${row.name} (${row.device})` : row.name, row.id)));
+    // A picked participant that is gone leaves nothing picked, not another one.
+    if (picked) select.value = picked;
+    dialog.querySelector("#access-open-works").replaceChildren(...openableWorks(works || []).map((work) => new Option(work.title, work.value)));
+    openForm.hidden = !live.length;
+  }
+
+  function renderExternal(participants, engagements, devices, outbound, works) {
     externalList.replaceChildren();
     if (!participants) {
       externalList.append(note(words.externalUnavailable));
       linkForm.hidden = true;
+      openForm.hidden = true;
+      closeAsk();
       return;
     }
     const rows = externalParticipantRows(participants, engagements, devices);
@@ -568,11 +702,18 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
         const line = document.createElement("li");
         line.textContent = text;
         const engagement = participant.engagements?.[index];
-        if (engagement) line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
+        if (engagement) {
+          line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
+          if (participant.state === "live") line.append(engagementButtons(participant, engagement, line));
+          for (const sent of assignmentLines(outbound, engagement.id, words)) line.append(note(sent));
+          if (asking?.id === engagement.id) line.append(askForm);
+        }
         list.append(line);
       });
       externalList.append(list);
     }
+    if (asking && !rows.some((row) => row.state === "live" && row.engagements?.some((e) => e.id === asking.id))) closeAsk();
+    renderOpenForm(rows, works);
     const free = linkableDevices(devices, participants);
     const select = linkForm.elements.device;
     select.replaceChildren();
@@ -598,19 +739,79 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     const external = (path, key) => (externals
       ? request(path, { method: "GET" }).then((data) => data?.[key] ?? null, () => null)
       : null);
-    const [operatorData, viewerData, deviceData, participants, engagements] = await Promise.all([
+    const [operatorData, viewerData, deviceData, participants, engagements, outbound, works] = await Promise.all([
       login ? request("/api/operators", { method: "GET" }) : null,
       login ? request("/api/viewers", { method: "GET" }) : null,
       pairing ? request("/api/devices", { method: "GET" }) : null,
       external("/api/external/participants", "participants"),
       external("/api/external/engagements", "engagements"),
+      external("/api/external/outbound", "outbound"),
+      external("/api/works", "works"),
     ]);
     if (operatorData) renderOperators(operatorData);
     else current.textContent = words.pairTokenOperator;
     if (viewerData) renderViewers(viewerData);
     if (deviceData) renderDevices(deviceData);
-    if (externals) renderExternal(participants, engagements, deviceData?.devices || []);
+    if (externals) renderExternal(participants, engagements, deviceData?.devices || [], outbound, works);
   }
+
+  openForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = openForm.querySelector("button");
+    const { participant, work, days, level } = openForm.elements;
+    const target = parseWork(work.value);
+    if (!target) {
+      message.textContent = words.externalOpenWorkInvalid;
+      return;
+    }
+    button.disabled = true;
+    try {
+      await request("/api/external/engagements", {
+        method: "POST",
+        body: JSON.stringify({
+          participant: participant.value,
+          workspace: target.workspace,
+          work: target.work,
+          expires_at: Math.floor(Date.now() / 1000) + Number(days.value) * 86400,
+          actions: ["converse", "text_result"],
+          input_level: level.value,
+        }),
+      });
+      await refresh();
+      message.textContent = words.externalOpened;
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  askForm.querySelector(".access-assign-cancel").addEventListener("click", closeAsk);
+  askForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!asking) return;
+    const button = askForm.querySelector("button");
+    const { objective, criterion, repo, files } = askForm.elements;
+    button.disabled = true;
+    try {
+      const receipt = await request("/api/external/assignments", {
+        method: "POST",
+        body: JSON.stringify({
+          engagement: asking.id,
+          objective: objective.value.trim(),
+          acceptance_criteria: [criterion.value.trim()],
+          inputs: assignmentInputs(repo.value, asking.inputLevel === "repo" ? "" : files.value),
+        }),
+      });
+      closeAsk();
+      await refresh();
+      message.textContent = words.externalAskResults[sendStatus(receipt)];
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   linkForm.addEventListener("submit", async (event) => {
     event.preventDefault();

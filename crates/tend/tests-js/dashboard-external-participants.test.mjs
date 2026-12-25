@@ -2,7 +2,7 @@
 // open engagements only, and which devices can still be linked.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { engagementLines, externalParticipantRows, linkableDevices } from "../src/dashboard/web/operators-admin.mjs";
+import { GENERAL_WORK, assignmentInputs, assignmentLines, engagementLines, externalParticipantRows, linkableDevices, openableWorks, parseWork, sendStatus } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const now = 1_000_000;
@@ -75,7 +75,48 @@ test("a failed engagements read says so, never \"no open engagements\"", () => {
   const read = externalParticipantRows(participants, engagements, devices, now);
   assert.deepEqual(engagementLines(read.find((r) => r.id === "external_dots"), words, when), ["No open engagements."]);
   assert.deepEqual(engagementLines(read.find((r) => r.id === "external_muse"), words, when), [
-    `Engagement on w1 · conversation, patch · until t${now + 60}`,
+    `Engagement on ws/w1 · conversation, patch · until t${now + 60}`,
   ]);
   assert.equal(stringsFor("ko").externalEngagementsUnavailable, "참여를 불러오지 못했습니다.");
+});
+
+test("an engagement can be opened on any Work that is not done", () => {
+  const work = (workspace_id, work_id, stage, title) => ({ identity: { workspace_id, work_id }, stage, title });
+  assert.deepEqual(openableWorks([work("b", "W2", "queued", ""), work("a", "OLD", "done", "Old"), work("a", "W1", "in_progress", "Parser")]), [
+    { value: "a/W1", title: "Parser" },
+    { value: "b/W2", title: "W2" },
+  ]);
+  assert.deepEqual(parseWork(GENERAL_WORK), { workspace: "advisor", work: "general" });
+  assert.deepEqual(parseWork(" ws / a/b "), { workspace: "ws", work: "a/b" });
+  for (const bad of ["", "ws", "/w", "ws/", " / "]) assert.equal(parseWork(bad), null, bad);
+});
+
+test("an assignment names files by path only, never their text", () => {
+  assert.deepEqual(assignmentInputs("", ""), []);
+  assert.deepEqual(assignmentInputs(" https://github.com/example/repo ", "src/a.rs:10-40\n\n docs/b.md \nsrc/c.rs:7"), [
+    { kind: "repo", url: "https://github.com/example/repo" },
+    { kind: "excerpt", path: "src/a.rs", lines: "10-40", text: "" },
+    { kind: "excerpt", path: "docs/b.md", text: "" },
+    { kind: "excerpt", path: "src/c.rs", lines: "7", text: "" },
+  ]);
+});
+
+test("an engagement lists its newest assignments with where each stands", () => {
+  const words = stringsFor("en");
+  const sent = (engagement_id, created_at, state, type = "assignment") => ({ engagement_id, created_at, state, request_id: "r", approval_request_id: "a", payload: { type, objective: `job ${created_at}` } });
+  const rows = [sent("e1", 1, "sent"), sent("e1", 3, "awaiting_approval"), sent("e2", 4, "sent"), sent("e1", 2, "message", "message"), sent("e1", 5, "later_state")];
+  assert.deepEqual(assignmentLines(rows, "e1", words, 2), ["job 5 — queued, not sent yet", "job 3 — waiting for your approval in Home"]);
+  assert.deepEqual(assignmentLines(null, "e1", words), []);
+  for (const state of ["awaiting_approval", "queued", "sent", "declined", "expired", "refused"]) {
+    for (const said of [words, stringsFor("ko")]) assert.ok(said.externalSendStates[state] && said.externalAskResults[state], state);
+  }
+});
+
+test("a request is called sent, or waiting for you, only when it is", () => {
+  assert.equal(sendStatus({ state: "sent", request_id: "r" }), "sent");
+  assert.equal(sendStatus({ state: "awaiting_approval", approval_request_id: "a" }), "awaiting_approval");
+  for (const row of [{ state: "sent" }, { state: "sending", approval_request_id: "a" }, { state: "awaiting_approval" }, { state: "new" }, {}, undefined]) {
+    assert.equal(sendStatus(row), "queued", JSON.stringify(row));
+  }
+  for (const state of ["declined", "expired", "refused"]) assert.equal(sendStatus({ state, request_id: "r" }), state);
 });
