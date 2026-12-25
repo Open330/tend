@@ -676,7 +676,7 @@ async fn wake_senders_of_ready_replies(
 ) {
     let mut senders = Vec::new();
     for request in &replies {
-        let Some(sender) = idle_collaboration_participant(participants, &request.from) else {
+        let Some(sender) = wakeable_sender(participants, &request.from) else {
             continue;
         };
         if !tend::collaboration::peer_input_ready(sender, panes) {
@@ -697,6 +697,10 @@ async fn wake_senders_of_ready_replies(
         else {
             continue;
         };
+        let Some(ready) = Box::pin(sender_ready(collaboration, store, sender, backends)).await
+        else {
+            continue;
+        };
         let batch = match collaboration.reserve_reply_wakes(sender).await {
             Ok(Some(batch)) => batch,
             Ok(None) => continue,
@@ -705,18 +709,9 @@ async fn wake_senders_of_ready_replies(
                 continue;
             }
         };
-        // `participants` came from a scan taken before the reservation. Type
-        // nothing into a pane whose agent has since started work or been
-        // replaced; its replies stay owed for its next idle turn.
-        if !tend::collaboration::still_idle_owner(&store.by_pane(&sender.pane).await, sender) {
-            if let Err(error) = collaboration.complete_reply_wakes(&batch, false).await {
-                tracing::warn!(pane = sender.pane, %error, "failed to release reply wake");
-            }
-            continue;
-        }
         let prompt = reply_wake_prompt(&batch, time::OffsetDateTime::now_utc());
-        let (sent, submitted) =
-            send_collaboration_wake(collaboration, sender, &prompt, backends, store).await;
+        let wake = send_sender_wake(collaboration, sender, ready, &prompt, backends, store);
+        let (sent, submitted) = Box::pin(wake).await;
         if submitted {
             wake_inflight.insert(wake_key);
         }
@@ -732,6 +727,103 @@ async fn wake_senders_of_ready_replies(
             );
         }
     }
+}
+
+/// The session a sender-side wake may go to: idle, or stopped on an error, for
+/// which [`sender_ready`] decides.
+fn wakeable_sender<'a>(
+    participants: &'a [tend::collaboration::Participant],
+    from: &tend::collaboration::Participant,
+) -> Option<&'a tend::collaboration::Participant> {
+    idle_collaboration_participant(participants, from).or_else(|| {
+        participants.iter().find(|participant| {
+            participant.state == tend::AgentState::Error
+                && participant.same_session(from)
+                && !participant
+                    .agent_session_id
+                    .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+        })
+    })
+}
+
+/// What allows typing a wake to a sender.
+enum SenderReady {
+    /// Idle in the scan; [`send_sender_wake`] looks at its row again.
+    Idle,
+    /// Stopped on an API error above an empty prompt, with the pane's input
+    /// guard held since that was read.
+    StoppedOnError {
+        guard: tend::prompt_delivery::PaneInputGuard,
+        ready: PrimaryReady,
+    },
+}
+
+/// Whether `sender` can be woken now. One whose turn ended on an API error
+/// never goes idle by itself, so its replies would wait for someone to type;
+/// it qualifies on the same proof as a primary's pointer
+/// ([`stopped_on_error_ready`]).
+async fn sender_ready(
+    collaboration: &CollaborationStore,
+    store: &tend::Store,
+    sender: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> Option<SenderReady> {
+    if sender.state != tend::AgentState::Error {
+        return Some(SenderReady::Idle);
+    }
+    let guard = tend::prompt_delivery::lock_pane(collaboration, &sender.pane).await;
+    let ready = stopped_on_error_ready(collaboration, store, sender, backends);
+    match Box::pin(ready).await {
+        Ok(ready) => Some(SenderReady::StoppedOnError { guard, ready }),
+        Err(reason) => {
+            tracing::debug!(pane = sender.pane, ?reason, "errored sender not woken");
+            None
+        }
+    }
+}
+
+/// Type a reserved wake to its sender, as `(sent, submitted)`.
+///
+/// `sender` came from a scan taken before the reservation. Nothing is typed
+/// into a pane whose agent has since started work, failed anew or been
+/// replaced; what it is owed stays owed.
+async fn send_sender_wake(
+    collaboration: &CollaborationStore,
+    sender: &tend::collaboration::Participant,
+    ready: SenderReady,
+    prompt: &str,
+    backends: &[tend::SharedBackend],
+    store: &tend::Store,
+) -> (bool, bool) {
+    let (guard, ready) = match ready {
+        SenderReady::Idle => {
+            let agents = store.by_pane(&sender.pane).await;
+            if !tend::collaboration::still_idle_owner(&agents, sender) {
+                return (false, false);
+            }
+            return send_collaboration_wake(collaboration, sender, prompt, backends, store).await;
+        }
+        SenderReady::StoppedOnError { guard, ready } => (guard, ready),
+    };
+    let still = primary_still_ready(collaboration, store, sender, backends, &ready);
+    if Box::pin(still).await.is_err() {
+        return (false, false);
+    }
+    // Typed on the very server whose screen was read.
+    let mut at = sender.clone();
+    at.socket = ready.socket(sender).map(str::to_owned);
+    let agents = store.by_pane(&sender.pane).await;
+    let delivered = send_collaboration_wake_holding(
+        guard,
+        &agents,
+        collaboration,
+        &at,
+        prompt,
+        backends,
+        store,
+    )
+    .await;
+    wake_outcome(delivered, &sender.pane)
 }
 
 /// Nudge each pane sender that an external participant posted a *question* on
@@ -753,7 +845,7 @@ async fn wake_senders_of_external_questions(
 ) {
     let mut senders = Vec::new();
     for request in &questions {
-        let Some(sender) = idle_collaboration_participant(participants, &request.from) else {
+        let Some(sender) = wakeable_sender(participants, &request.from) else {
             continue;
         };
         if !tend::collaboration::peer_input_ready(sender, panes) {
@@ -774,6 +866,10 @@ async fn wake_senders_of_external_questions(
         else {
             continue;
         };
+        let Some(ready) = Box::pin(sender_ready(collaboration, store, sender, backends)).await
+        else {
+            continue;
+        };
         let batch = match collaboration.reserve_external_question_wakes(sender).await {
             Ok(Some(batch)) => batch,
             Ok(None) => continue,
@@ -782,18 +878,9 @@ async fn wake_senders_of_external_questions(
                 continue;
             }
         };
-        if !tend::collaboration::still_idle_owner(&store.by_pane(&sender.pane).await, sender) {
-            if let Err(error) = collaboration
-                .complete_external_question_wakes(&batch, false)
-                .await
-            {
-                tracing::warn!(pane = sender.pane, %error, "failed to release external question wake");
-            }
-            continue;
-        }
         let prompt = external_question_wake_prompt(&batch);
-        let (sent, submitted) =
-            send_collaboration_wake(collaboration, sender, &prompt, backends, store).await;
+        let wake = send_sender_wake(collaboration, sender, ready, &prompt, backends, store);
+        let (sent, submitted) = Box::pin(wake).await;
         if submitted {
             wake_inflight.insert(wake_key);
         }
@@ -1493,7 +1580,6 @@ async fn send_idle_primary_pointer(
         collaboration,
         store,
         recipient,
-        request,
         backends,
         &ready,
     ))
@@ -1581,7 +1667,7 @@ const IDLE_PRIMARY_QUIET: time::Duration = time::Duration::seconds(30);
 /// sender's diagnostics.
 ///
 /// A Claude whose turn ended on an API error reaches no further turn boundary
-/// either, and its row stays `Error`: [`errored_primary_ready`] decides that
+/// either, and its row stays `Error`: [`stopped_on_error_ready`] decides that
 /// one.
 async fn idle_primary_ready(
     collaboration: &CollaborationStore,
@@ -1597,14 +1683,11 @@ async fn idle_primary_ready(
     if tend::prompt_delivery::idle_gate(&recipient.pane, agents, recipient.socket.as_deref(), None)
         .is_err()
     {
-        return Box::pin(errored_primary_ready(
-            collaboration,
-            store,
-            recipient,
-            request,
-            backends,
-        ))
-        .await;
+        if recipient.agent_kind != request.to.agent_kind {
+            return Err(PointerHoldReason::OccupantChanged);
+        }
+        let ready = stopped_on_error_ready(collaboration, store, recipient, backends);
+        return Box::pin(ready).await;
     }
     let now = time::OffsetDateTime::now_utc();
     // Only rows on the exact delivery endpoint: one pane id can exist on
@@ -1680,21 +1763,14 @@ async fn primary_still_ready(
     collaboration: &CollaborationStore,
     store: &tend::Store,
     recipient: &tend::collaboration::Participant,
-    request: &CollaborationRequest,
     backends: &[tend::SharedBackend],
     ready: &PrimaryReady,
 ) -> Result<(), PointerHoldReason> {
     if *ready == PrimaryReady::Idle {
         return Box::pin(idle_primary_prompt_empty(recipient, backends)).await;
     }
-    let again = Box::pin(errored_primary_ready(
-        collaboration,
-        store,
-        recipient,
-        request,
-        backends,
-    ))
-    .await?;
+    let again = stopped_on_error_ready(collaboration, store, recipient, backends);
+    let again = Box::pin(again).await?;
     if again == *ready {
         Ok(())
     } else {
@@ -1735,20 +1811,16 @@ enum PrimaryReady {
 
 /// [`idle_primary_ready`] for a session whose last turn ended on an API error
 /// (a dropped connection). Nobody but the person can start its next turn, so
-/// a user-authorized request would wait for them to type. Only the registered
-/// session the request names qualifies, alone on its endpoint, quiet as long
+/// a user-authorized request, or a reply to its own, would wait for them to
+/// type. Only that registered session qualifies, alone on its endpoint, quiet as long
 /// as an idle one has to be, waiting on no person, and passing the check a
 /// gated prompt passes ([`tend::prompt_delivery::prompt_gate`]).
-async fn errored_primary_ready(
+async fn stopped_on_error_ready(
     collaboration: &CollaborationStore,
     store: &tend::Store,
     recipient: &tend::collaboration::Participant,
-    request: &CollaborationRequest,
     backends: &[tend::SharedBackend],
 ) -> Result<PrimaryReady, PointerHoldReason> {
-    if recipient.agent_kind != request.to.agent_kind {
-        return Err(PointerHoldReason::OccupantChanged);
-    }
     let agents = store.by_pane(&recipient.pane).await;
     let since = errored_since(&agents, recipient)?;
     if collaboration
@@ -2114,7 +2186,7 @@ fn ready_collaboration_recipient(
 }
 
 /// The human primary a user-authorized request names, stopped on an error: it
-/// may get the pointer ([`errored_primary_ready`] decides) and nothing else.
+/// may get the pointer ([`stopped_on_error_ready`] decides) and nothing else.
 /// Only a request that awaits a turn boundary qualifies, so no other delivery
 /// ever sees a recipient that is not idle.
 fn errored_primary_recipient(
@@ -2351,12 +2423,18 @@ pub(super) async fn send_collaboration_wake(
         store,
     )
     .await;
+    wake_outcome(delivered, &participant.pane)
+}
+
+/// `(sent, submitted)` of a wake; a submitted one is confirmed in the
+/// background.
+fn wake_outcome(delivered: Option<tend::prompt_delivery::Delivered>, pane: &str) -> (bool, bool) {
     let Some(delivered) = delivered else {
         return (false, false);
     };
     let submitted = delivered.submitted;
     if submitted {
-        let pane = participant.pane.clone();
+        let pane = pane.to_owned();
         tokio::spawn(async move {
             let confirmed = delivered.confirm().await;
             tracing::debug!(pane, submission_confirmed = ?confirmed,
