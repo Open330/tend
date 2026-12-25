@@ -11,35 +11,71 @@ use std::time::{Duration, Instant};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
-    drain_bounded, load_or_create_node_id, read_bounded_line_resumable, sanitize_capture_text,
+    load_or_create_node_id, read_bounded_line_resumable, sanitize_capture_text,
     sanitize_raw_capture_base64, sanitize_terminal_text, validate_label_value,
     FleetCapturedWindowPane, FleetCommandEnvelope, FleetCommandReceiver, FleetCommandResult,
     FleetHostSnapshot, FleetHostState, FleetOperation, FleetRuntime, FleetStore,
     FleetWindowCapture, HostAccessMode, NodeId, RelayFrame, RelayHello, RelayRequest,
     RemoteSnapshot, SnapshotBases, FLEET_BOUNDED_CLAIM_CAPABILITY, FLEET_CAPABILITIES,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY, FLEET_DECISION_HISTORY_CAPABILITY,
-    FLEET_DECISION_QUEUE_CAPABILITY, FLEET_DECISION_UNANSWERABLE_CAPABILITY,
-    FLEET_MAX_DIAGNOSTIC_BYTES, FLEET_MAX_FRAME_BYTES, FLEET_PROTOCOL_VERSION,
-    FLEET_REVIEW_DISPOSE_CAPABILITY, FLEET_SEND_KEYS_CAPABILITY, FLEET_SERVER_INVENTORY_CAPABILITY,
-    FLEET_WORKTREE_CHANGE_CAPABILITY, FLEET_WORKTREE_INVENTORY_CAPABILITY,
-    FLEET_WORK_COMMAND_CAPABILITY, LOCAL_HOST_ALIAS,
+    FLEET_DECISION_QUEUE_CAPABILITY, FLEET_DECISION_UNANSWERABLE_CAPABILITY, FLEET_MAX_FRAME_BYTES,
+    FLEET_PROTOCOL_VERSION, FLEET_REVIEW_DISPOSE_CAPABILITY, FLEET_SEND_KEYS_CAPABILITY,
+    FLEET_SERVER_INVENTORY_CAPABILITY, FLEET_WORKTREE_CHANGE_CAPABILITY,
+    FLEET_WORKTREE_INVENTORY_CAPABILITY, FLEET_WORK_COMMAND_CAPABILITY, LOCAL_HOST_ALIAS,
 };
 use tend::tmux::SessionInfo;
 use tend::work_control::{self, SshWorkTarget, WorkCommandLimits, WorkCommandSurface};
 use tend::{HostKind, PaneKey, SharedBackend, SharedStore, WindowKey};
 use time::OffsetDateTime;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use uuid::Uuid;
 
 mod decision_batch;
+mod relay_child;
+
+use relay_child::{RelayChild, StderrTail};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_PENDING_REQUESTS: usize = 64;
 /// Longest one relay request may take to write. The connection loop does
 /// nothing else meanwhile, its liveness check included.
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const HANDSHAKE_TIMED_OUT: &str = "timed out waiting for the remote relay handshake";
+
+/// How the relay's `ssh` reaches a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshRoute {
+    /// As the user's OpenSSH configuration says: over a shared connection
+    /// (`ControlPath`) when one is open.
+    Configured,
+    /// Over a connection of its own. A shared one whose network went away
+    /// still accepts sessions and never answers, for as long as it is kept.
+    Own,
+}
+
+impl SshRoute {
+    /// The route after a failed attempt. A shared connection may also be the
+    /// only one that can authenticate, so any failure of the other returns
+    /// to it.
+    fn after(self, error: &str) -> Self {
+        match self {
+            Self::Configured if error == HANDSHAKE_TIMED_OUT => Self::Own,
+            _ => Self::Configured,
+        }
+    }
+
+    /// Never a master for others: it would outlive the relay and hold its
+    /// output open.
+    fn ssh_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Configured => &["-o", "ControlMaster=no"],
+            Self::Own => &["-o", "ControlMaster=no", "-o", "ControlPath=none"],
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)] // One call site; each is a distinct daemon handle.
 pub(crate) async fn start(
@@ -438,7 +474,7 @@ impl LocalTask {
                         }
                     }
                 }
-                command = self.commands.recv() => {
+                command = next_command(&mut self.commands) => {
                     let Some(command) = command else { break; };
                     if is_local_decision_read(&command) {
                         // Reads already waiting behind it share its reads;
@@ -1756,6 +1792,17 @@ impl From<FleetCommandEnvelope> for HostCommand {
     }
 }
 
+/// The next command someone still waits for. A caller that gave up was told
+/// the command timed out: a host that comes back later must not run it then.
+async fn next_command(commands: &mut mpsc::Receiver<HostCommand>) -> Option<HostCommand> {
+    loop {
+        let command = commands.recv().await?;
+        if !command.reply.is_closed() {
+            return Some(command);
+        }
+    }
+}
+
 struct HostTask {
     alias: String,
     config: FleetHostConfig,
@@ -2244,6 +2291,7 @@ impl HostTask {
     async fn run(mut self) {
         let mut desired = self.config.connect == FleetConnectPolicy::Auto;
         let mut backoff = Duration::from_secs(1);
+        let mut route = SshRoute::Configured;
         loop {
             if !desired {
                 self.store
@@ -2254,7 +2302,7 @@ impl HostTask {
                     .await;
                 tokio::select! {
                     _ = self.shutdown.recv() => break,
-                    command = self.commands.recv() => {
+                    command = next_command(&mut self.commands) => {
                         let Some(command) = command else { break; };
                         // No relay is up; a `work` argv still reaches the host
                         // over a one-shot OpenSSH command.
@@ -2294,7 +2342,7 @@ impl HostTask {
                     Err(_) => break,
                 },
             };
-            let connection = self.connect().await;
+            let connection = self.connect(route).await;
             drop(permit);
 
             match connection {
@@ -2305,7 +2353,10 @@ impl HostTask {
                         self.record_disconnect(&error).await;
                     }
                 }
-                Err(error) => self.record_disconnect(&error).await,
+                Err(error) => {
+                    route = route.after(&error);
+                    self.record_disconnect(&error).await;
+                }
             }
 
             if !desired {
@@ -2315,7 +2366,7 @@ impl HostTask {
             tokio::select! {
                 _ = self.shutdown.recv() => break,
                 () = tokio::time::sleep(delay) => {},
-                command = self.commands.recv() => {
+                command = next_command(&mut self.commands) => {
                     let Some(command) = command else { break; };
                     let Some(command) = self.intercept_work_command(command, None) else { continue; };
                     match command.operation {
@@ -2340,14 +2391,14 @@ impl HostTask {
         }
     }
 
-    async fn connect(&self) -> Result<Connected, String> {
+    async fn connect(&self, route: SshRoute) -> Result<Connected, String> {
         let started = Instant::now();
         let mut command = Command::new("ssh");
         command
-            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .args(route.ssh_args())
             .args([
                 "-T",
                 "-o",
@@ -2365,19 +2416,12 @@ impl HostTask {
         }
         command.args(["relay", "--stdio"]);
 
-        let mut child = command
-            .spawn()
+        let mut child = RelayChild::spawn(&mut command)
             .map_err(|error| format!("could not start OpenSSH: {error}"))?;
-        let stdin = child.stdin.take().ok_or("OpenSSH stdin is unavailable")?;
-        let stdout = child.stdout.take().ok_or("OpenSSH stdout is unavailable")?;
-        let stderr = child.stderr.take().ok_or("OpenSSH stderr is unavailable")?;
-        let stderr_task = tokio::spawn(async move {
-            let mut stderr = stderr;
-            let bytes = drain_bounded(&mut stderr, FLEET_MAX_DIAGNOSTIC_BYTES)
-                .await
-                .unwrap_or_default();
-            sanitize_remote_error(&String::from_utf8_lossy(&bytes))
-        });
+        let (stdin, stdout, stderr) = child
+            .take_pipes()
+            .ok_or("OpenSSH's pipes are unavailable")?;
+        let stderr = StderrTail::read(stderr);
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let read = tokio::time::timeout(
@@ -2385,11 +2429,11 @@ impl HostTask {
             read_relay_line(&mut reader, &mut Vec::new(), &mut line),
         )
         .await
-        .map_err(|_| "timed out waiting for the remote relay handshake".to_string())?
+        .map_err(|_| HANDSHAKE_TIMED_OUT.to_string())?
         .map_err(|error| error.to_string())?;
         if read == 0 {
-            let _ = child.wait().await;
-            let stderr = stderr_task.await.unwrap_or_default();
+            child.exited().await;
+            let stderr = sanitize_remote_error(&stderr.finish().await);
             return Err(if stderr.is_empty() {
                 "remote relay exited before its handshake".into()
             } else {
@@ -2427,7 +2471,7 @@ impl HostTask {
             child,
             stdin,
             reader,
-            stderr_task,
+            stderr,
             hello,
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
@@ -2561,9 +2605,8 @@ impl HostTask {
                 registry.remove(&connected.hello.node_id);
             }
             drop(registry);
-            let _ = connected.child.kill().await;
-            let _ = connected.child.wait().await;
-            let stderr = connected.stderr_task.await.unwrap_or_default();
+            connected.child.end().await;
+            let stderr = sanitize_remote_error(&connected.stderr.finish().await);
             return Err(if stderr.is_empty() {
                 error
             } else {
@@ -2597,7 +2640,7 @@ impl HostTask {
                         break Err(error);
                     }
                 }
-                command = self.commands.recv() => {
+                command = next_command(&mut self.commands) => {
                     let Some(command) = command else {
                         *desired = false;
                         break Ok(());
@@ -3191,9 +3234,8 @@ impl HostTask {
             registry.remove(&connected.hello.node_id);
         }
         drop(registry);
-        let _ = connected.child.kill().await;
-        let _ = connected.child.wait().await;
-        let stderr = connected.stderr_task.await.unwrap_or_default();
+        connected.child.end().await;
+        let stderr = sanitize_remote_error(&connected.stderr.finish().await);
         if !*desired {
             self.store
                 .mutate_host(&self.alias, |host| {
@@ -3418,10 +3460,10 @@ impl HostTask {
 }
 
 struct Connected {
-    child: Child,
+    child: RelayChild,
     stdin: ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
-    stderr_task: tokio::task::JoinHandle<String>,
+    stderr: StderrTail,
     hello: RelayHello,
     last_frame: Instant,
     /// The decision queue pages read over this connection (`if_unchanged`).
@@ -3731,7 +3773,10 @@ mod relay_io_tests {
     async fn spawn_split_frame_relay(
         head: &str,
         tail: &str,
-    ) -> (Child, BufReader<tokio::process::ChildStdout>) {
+    ) -> (
+        tokio::process::Child,
+        BufReader<tokio::process::ChildStdout>,
+    ) {
         // One test thread: the harness then prints nothing while the child runs.
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3762,6 +3807,40 @@ mod relay_io_tests {
         .await
         .expect("the relay child sends the head");
         (child, reader)
+    }
+
+    #[test]
+    fn an_unanswered_shared_connection_is_passed_by_once() {
+        let own = SshRoute::Configured.after(HANDSHAKE_TIMED_OUT);
+        assert_eq!(own, SshRoute::Own);
+        assert!(own.ssh_args().contains(&"ControlPath=none"));
+        assert_eq!(own.after(HANDSHAKE_TIMED_OUT), SshRoute::Configured);
+        assert_eq!(own.after("Permission denied"), SshRoute::Configured);
+        assert_eq!(
+            SshRoute::Configured.after("Permission denied"),
+            SshRoute::Configured
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_caller_gave_up_is_not_run_later() {
+        let (commands, mut receiver) = mpsc::channel(4);
+        let command = |operation| {
+            let (reply, answer) = oneshot::channel();
+            let command = HostCommand {
+                expected_node: None,
+                operation,
+                reply,
+            };
+            (command, answer)
+        };
+        let (abandoned, answer) = command(FleetOperation::Refresh);
+        drop(answer);
+        let (waiting, _answer) = command(FleetOperation::Connect);
+        commands.try_send(abandoned).ok().unwrap();
+        commands.try_send(waiting).ok().unwrap();
+        let next = next_command(&mut receiver).await.unwrap();
+        assert!(matches!(next.operation, FleetOperation::Connect));
     }
 
     #[tokio::test]
@@ -3810,8 +3889,8 @@ mod relay_io_tests {
         let connected = Connected {
             stdin: child.stdin.take().unwrap(),
             reader,
-            child,
-            stderr_task: tokio::spawn(async { String::new() }),
+            child: child.into(),
+            stderr: StderrTail::read(tokio::io::empty()),
             hello: RelayHello {
                 fleet_protocol: FLEET_PROTOCOL_VERSION,
                 min_fleet_protocol: FLEET_PROTOCOL_VERSION,
@@ -5807,8 +5886,8 @@ mod tests {
         Connected {
             stdin: child.stdin.take().unwrap(),
             reader: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            stderr_task: tokio::spawn(async { String::new() }),
+            child: child.into(),
+            stderr: StderrTail::read(tokio::io::empty()),
             hello: decision_hello(FLEET_CAPABILITIES),
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),

@@ -1030,6 +1030,8 @@ fn remote_tmux_command(
         "BatchMode=yes",
         "-o",
         "ClearAllForwardings=yes",
+        "-o",
+        "ControlMaster=no",
         "--",
         &host.ssh,
         &remote,
@@ -1096,6 +1098,8 @@ async fn doctor_remote(cfg: &Config, alias: &str, timeout: Duration) -> Result<(
             "BatchMode=yes",
             "-o",
             "ClearAllForwardings=yes",
+            "-o",
+            "ControlMaster=no",
             "--",
             &host.ssh,
             &host.tend_path,
@@ -1159,7 +1163,7 @@ async fn doctor_remote(cfg: &Config, alias: &str, timeout: Duration) -> Result<(
     );
     let _ = child.kill().await;
     let _ = child.wait().await;
-    let _ = stderr_task.await;
+    stderr_task.abort();
     Ok(())
 }
 

@@ -85,6 +85,8 @@ async fn remote(h: &FleetHostConfig, args: &[&str], input: Option<Vec<u8>>) -> R
         "-o",
         "ClearAllForwardings=yes",
         "-o",
+        "ControlMaster=no",
+        "-o",
         "ConnectTimeout=8",
         "--",
         &h.ssh,

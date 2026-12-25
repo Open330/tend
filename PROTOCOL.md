@@ -441,8 +441,8 @@ Remote execution has two transports, chosen by tendd per host:
    up`, which is how a remote `work_up` operation travels.
 2. **OpenSSH fallback** — when the relay predates the capability, or no relay
    is connected (on-demand or offline host), tendd runs
-   `ssh -T -o BatchMode=yes -o ClearAllForwardings=yes -o ConnectTimeout=<fleet.connect_timeout_secs>
-   -- <host.ssh> <host.tend_path> [--socket <host.remote_socket>] 'work' 'options' '--json'`
+   `ssh -T -o BatchMode=yes -o ClearAllForwardings=yes -o ControlMaster=no
+   -o ConnectTimeout=<fleet.connect_timeout_secs> -- <host.ssh> <host.tend_path> [--socket <host.remote_socket>] 'work' 'options' '--json'`
    with every `work …` argument single-quoted for the remote login shell and
    `stdin` forwarded. OpenSSH's own failure (exit 255) is reported as an
    `error`; any other exit code is the remote `tend` speaking. The remote host

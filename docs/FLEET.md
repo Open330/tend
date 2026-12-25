@@ -460,6 +460,9 @@ into keystrokes.
 - Prefer OpenSSH `Host` aliases and review `known_hosts`; Fleet uses
   `BatchMode=yes` and never disables host-key checking.
 - Fleet forces `ClearAllForwardings=yes` and does not request agent forwarding.
+- Fleet uses a shared OpenSSH connection (`ControlPath`) that is already open,
+  but never starts one. When the shared connection does not answer within
+  `connect_timeout_secs`, the next attempt opens a connection of its own.
 - Start new hosts in observe mode, then promote only the hosts that need
   control with `tend fleet host add ... --mode control --overwrite`.
 - Treat access to the controller's tendd socket, config file, and SSH keys as

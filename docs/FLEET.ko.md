@@ -329,6 +329,8 @@ request를 keystroke로 조용히 낮추지 않고 upgrade 안내를 표시합�
 - OpenSSH `Host` alias와 `known_hosts`를 검토합니다. Fleet은 `BatchMode=yes`를 쓰며
   host-key 검사를 끄지 않습니다.
 - Fleet은 `ClearAllForwardings=yes`를 강제하고 agent forwarding을 요청하지 않습니다.
+- 이미 열려 있는 공용 OpenSSH 연결(`ControlPath`)은 쓰지만 새로 만들지는 않습니다.
+  공용 연결이 `connect_timeout_secs` 안에 응답하지 않으면 다음 시도는 별도 연결로 합니다.
 - 새 host는 observe로 시작하고 필요한 node만 control로 승격합니다.
 - controller의 tendd socket, config, SSH key 접근은 shell-equivalent 권한으로
   취급합니다.
