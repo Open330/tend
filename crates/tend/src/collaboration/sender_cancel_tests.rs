@@ -97,7 +97,7 @@ struct Typed {
     sender: Participant,
     recipient: Participant,
     /// Typed five minutes ago and never taken up.
-    typed: String,
+    id: String,
     /// The later request it repeats.
     kept: String,
 }
@@ -107,7 +107,7 @@ impl Typed {
         self.store
             .cancel_by_sender(
                 &self.sender,
-                &self.typed,
+                &self.id,
                 &duplicate_of(&self.kept),
                 prompt_empty,
                 &self.registry,
@@ -116,7 +116,7 @@ impl Typed {
     }
 
     async fn edit(&self, change: impl FnOnce(&mut CollaborationRequest)) {
-        let mut row = self.store.row_for_test(&self.typed).await.unwrap();
+        let mut row = self.store.row_for_test(&self.id).await.unwrap();
         change(&mut row);
         self.store.put_rows_for_test(&[row]).await;
     }
@@ -152,7 +152,7 @@ async fn typed() -> Typed {
         registry: idle_registry().await,
         sender,
         recipient,
-        typed,
+        id: typed,
         kept,
     };
     case.edit(|row| {
@@ -169,10 +169,10 @@ async fn a_duplicate_that_was_typed_but_never_started_is_cancelled_once() {
     let case = typed().await;
     // A plain cancel refuses it, as before.
     assert!(matches!(
-        case.store.cancel_for(&case.sender, &case.typed).await,
+        case.store.cancel_for(&case.sender, &case.id).await,
         Err(CollaborationError::AlreadyClaimed(_))
     ));
-    assert!(case.store.typed_recipient(&case.typed).await.is_some());
+    assert!(case.store.typed_recipient(&case.id).await.is_some());
     let done = case.cancel(true).await.unwrap();
     assert_eq!(done.status, RequestStatus::Cancelled);
     assert!(done.retirement.unwrap().evidence.contains(&case.kept));
@@ -184,7 +184,7 @@ async fn a_duplicate_that_was_typed_but_never_started_is_cancelled_once() {
         case.store
             .cancel_by_sender(
                 &case.sender,
-                &case.typed,
+                &case.id,
                 &SenderCancel::default(),
                 true,
                 &case.registry
@@ -209,7 +209,7 @@ async fn a_typed_request_that_may_have_started_is_kept() {
         .store
         .cancel_by_sender(
             &case.sender,
-            &case.typed,
+            &case.id,
             &SenderCancel::default(),
             true,
             &case.registry
@@ -259,13 +259,13 @@ async fn a_typed_request_that_may_have_started_is_kept() {
         let case = typed().await;
         case.edit(change).await;
         assert!(case.cancel(true).await.is_err(), "{why}");
-        let row = case.store.row_for_test(&case.typed).await.unwrap();
+        let row = case.store.row_for_test(&case.id).await.unwrap();
         assert_eq!(row.status, RequestStatus::Claimed, "{why}");
     }
     // Progress was posted.
     let case = typed().await;
     case.store
-        .update_request(&case.recipient, &case.typed, "on it".into())
+        .update_request(&case.recipient, &case.id, "on it".into())
         .await
         .unwrap();
     assert!(case.cancel(true).await.is_err());
@@ -302,15 +302,15 @@ async fn a_duplicate_must_name_the_senders_other_open_request_to_that_recipient(
         .await
         .unwrap()
         .id;
-    for other in [case.typed.clone(), "req_none".into(), foreign, elsewhere] {
+    for other in [case.id.clone(), "req_none".into(), foreign, elsewhere] {
         assert!(
-            cancel(case.typed.clone(), other.clone()).await.is_err(),
+            cancel(case.id.clone(), other.clone()).await.is_err(),
             "{other}"
         );
     }
     // Two requests cannot each be cancelled as the other's duplicate.
-    cancel(case.typed.clone(), case.kept.clone()).await.unwrap();
-    assert!(cancel(case.kept.clone(), case.typed.clone()).await.is_err());
+    cancel(case.id.clone(), case.kept.clone()).await.unwrap();
+    assert!(cancel(case.kept.clone(), case.id.clone()).await.is_err());
     assert_eq!(
         case.store.row_for_test(&case.kept).await.unwrap().status,
         RequestStatus::Queued
