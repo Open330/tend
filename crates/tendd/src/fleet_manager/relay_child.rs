@@ -72,6 +72,13 @@ impl Drop for RelayChild {
 }
 
 #[cfg(test)]
+impl RelayChild {
+    pub(super) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.wait().await
+    }
+}
+
+#[cfg(test)]
 impl From<Child> for RelayChild {
     fn from(child: Child) -> Self {
         Self(child)
