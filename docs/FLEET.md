@@ -542,7 +542,9 @@ The sender can take a request back with `tend_update_request(action=cancel)` or
 `tend msg cancel ID --host HOST`. The host that holds it decides, under the same
 lock as a claim: it must still be unread, and come from the same node and the
 same agent session. `duplicate_of` also ends a request that was typed into an
-idle session which has not moved since, with an empty prompt. Reading an inbox
+idle session which has not moved since, with an empty prompt; a tendd restart
+in between refuses it. A message sent from `tend fleet watch` records no source
+node and cannot be cancelled across hosts. Reading an inbox
 listing without claiming leaves no trace, so it does not count as read. The host's relay must
 advertise `fleet_sender_cancel_v1`; otherwise nothing is sent. Repeating a cancel
 whose answer was lost is safe.

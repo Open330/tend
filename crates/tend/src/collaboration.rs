@@ -5177,7 +5177,9 @@ impl CollaborationStore {
                     } else if request.wake_delivery.take().is_some() {
                         // A direct wake was prepared but the recipient pulled
                         // its inbox first. Manual retrieval wins and suppresses
-                        // any recovery injection from the daemon.
+                        // any recovery injection from the daemon. Claimed now,
+                        // by the recipient: not a claim Tend typed for it.
+                        request.claimed_at = Some(now);
                         request.notified_at.get_or_insert(now);
                         if !request.expects_reply {
                             request.status = RequestStatus::Completed;

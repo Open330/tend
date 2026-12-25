@@ -20,6 +20,8 @@
 //!
 //! "Read" is what the mailbox records: a claim, a delivered wake or an offer.
 //! A recipient that listed its inbox without claiming leaves no trace.
+//! "Not started" also needs every hook event since the claim, so a daemon
+//! restart in between, or an event waiting in the hook spool, refuses it.
 use super::{
     hold_review, recovery::exact_agent, wake_retry, CollaborationError, CollaborationRequest,
     CollaborationStore, Participant, RequestRetirement, RequestStatus,
@@ -49,6 +51,49 @@ pub struct SenderCancel {
     /// The request this one repeats, on the recipient's host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<String>,
+}
+
+/// What the daemon can vouch for about the recipient's session just before
+/// the cancellation; it matters only for a request that was typed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecipientEvidence {
+    /// Its pane was just seen at an empty prompt
+    /// ([`crate::recipient_prompt::prompt_empty`]).
+    pub prompt_empty: bool,
+    /// Every turn it took since then was reported to the registry. `None`
+    /// when one is known to be missing.
+    pub turns_seen_since: Option<OffsetDateTime>,
+}
+
+impl RecipientEvidence {
+    /// Read the session's pane and whether this daemon, up since
+    /// `daemon_started`, has all its hook events: one that ran while no
+    /// daemon answered is in `spool` until the next start, or was dropped.
+    pub async fn read(
+        recipient: &Participant,
+        backends: &[crate::SharedBackend],
+        daemon_started: OffsetDateTime,
+        spool: Option<std::path::PathBuf>,
+    ) -> Self {
+        let prompt_empty = Box::pin(crate::recipient_prompt::prompt_empty(recipient, backends))
+            .await
+            .is_ok();
+        let session = recipient.agent_session_id.clone();
+        let missed = tokio::task::spawn_blocking(move || {
+            let Some(spool) = spool else { return false };
+            let (entries, unreadable) = crate::hook_spool::read_all(&spool);
+            unreadable > 0
+                || entries
+                    .iter()
+                    .any(|entry| entry.event.id().session_id == session)
+        })
+        .await
+        .unwrap_or(true);
+        Self {
+            prompt_empty,
+            turns_seen_since: (!missed).then_some(daemon_started),
+        }
+    }
 }
 
 impl SenderCancel {
@@ -102,15 +147,14 @@ fn queued_but_shown(request: &CollaborationRequest) -> Option<&'static str> {
     if request.wake_delivery.is_some() {
         return Some("it is being delivered to its recipient now");
     }
-    // A request that expects a reply is worked on only once it is claimed,
-    // whatever pointed at it. A notice is read by being shown.
-    if !request.expects_reply
-        && (request.notified_at.is_some()
-            || request
-                .turn_offer
-                .as_ref()
-                .is_some_and(|offer| offer.latest_offer_at().is_some()))
-    {
+    // A turn-boundary offer shows the body. A wake that only points at a
+    // request that expects a reply does not, and that one is worked on once
+    // it is claimed; a notice counts as shown.
+    let offered = request
+        .turn_offer
+        .as_ref()
+        .is_some_and(|offer| offer.latest_offer_at().is_some());
+    if offered || (!request.expects_reply && request.notified_at.is_some()) {
         return Some("its recipient was already shown it");
     }
     None
@@ -126,26 +170,51 @@ fn typed_only(request: &CollaborationRequest) -> bool {
         && request.wake_delivery.is_none()
         && request.wake_prompt_observed_at.is_none()
         && request.updates.is_empty()
-        // Tend claims before it types; an agent claims after its wake.
+        // The recipient ended a turn while it owed the reply.
+        && request
+            .turn_offer
+            .as_ref()
+            .is_none_or(|offer| offer.unanswered_stop_at.is_none())
+        // Tend claims before it types. An agent claims after its wake, and
+        // pulling a request Tend was about to type sets both at once.
         && request
             .claimed_at
             .zip(request.notified_at)
-            .is_some_and(|(claimed, notified)| claimed <= notified)
+            .is_some_and(|(claimed, notified)| claimed < notified)
 }
 
 /// The recipient's exact session took no turn since `request` was typed.
-fn never_started(request: &CollaborationRequest, agents: &[Agent], now: OffsetDateTime) -> bool {
-    let (Some(typed_at), Some(agent)) = (request.claimed_at, exact_agent(&request.to, agents))
-    else {
+///
+/// Tend may type long after it claims (a restart, a failed send), so the time
+/// to start runs from the delivery and stillness is asked since the claim.
+fn never_started(
+    request: &CollaborationRequest,
+    agents: &[Agent],
+    turns_seen_since: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> bool {
+    let (Some(claimed_at), Some(typed_at), Some(agent)) = (
+        request.claimed_at,
+        request.notified_at,
+        exact_agent(&request.to, agents),
+    ) else {
         return false;
     };
     now - typed_at >= wake_retry::WAKE_SUBMIT_GRACE
+        && turns_seen_since.is_some_and(|since| since <= claimed_at)
+        // The pane whose prompt was read is still this session's.
+        && agent.pane.as_deref() == Some(request.to.pane.as_str())
+        && crate::recipient_prompt::endpoint_matches(
+            &request.to.pane,
+            agent.tmux_socket.as_deref(),
+            request.to.socket.as_deref(),
+        )
         // Only these report every turn by hook and draw a prompt Tend can
         // read as empty, and this session's hooks have reported one: a row
         // that never moves would otherwise prove nothing.
         && matches!(agent.kind, AgentKind::ClaudeCode | AgentKind::Codex)
         && (agent.last_prompt_at.is_some() || agent.last_response_at.is_some())
-        && wake_retry::untouched_since(agent, typed_at)
+        && wake_retry::untouched_since(agent, claimed_at)
 }
 
 /// The request `cancel` names as the one `request` repeats can stand in for
@@ -190,10 +259,8 @@ impl CollaborationStore {
 
     /// Cancel `request_id` for its sender (see the module docs).
     ///
-    /// `prompt_empty` is whether the recipient's pane was just seen at an
-    /// empty prompt ([`crate::recipient_prompt::prompt_empty`]); it matters
-    /// only for a request that was typed ([`Self::typed_recipient`]). The
-    /// registry is held still through the commit, so a turn that starts
+    /// `seen` is read just before, for a request that was typed
+    /// ([`Self::typed_recipient`]). The registry is held still through the commit, so a turn that starts
     /// meanwhile is seen here or finds the request cancelled. The same
     /// cancellation again returns the cancelled row.
     pub async fn cancel_by_sender(
@@ -201,7 +268,7 @@ impl CollaborationStore {
         caller: &Participant,
         request_id: &str,
         cancel: &SenderCancel,
-        prompt_empty: bool,
+        seen: RecipientEvidence,
         registry: &crate::state::Store,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
@@ -210,6 +277,15 @@ impl CollaborationStore {
         let original = requests
             .get(request_id)
             .ok_or_else(|| CollaborationError::NotFound(request_id.into()))?;
+        if cancel.source_node_id.is_some()
+            && original.from.console
+            && original.source_node_id.is_none()
+        {
+            return Err(refused(
+                request_id,
+                "it does not say which host sent it, so its sender cannot be checked",
+            ));
+        }
         if !is_sender(original, caller, cancel) || super::involves_external(original) {
             return Err(CollaborationError::NotParticipant(request_id.into()));
         }
@@ -239,13 +315,13 @@ impl CollaborationStore {
         } else if cancel.duplicate_of.is_none() || !typed_only(original) {
             return Err(CollaborationError::AlreadyClaimed(request_id.into()));
         } else if !hold_review::descendants(original, &requests).is_empty()
-            || !never_started(original, &hold.agents(), now)
+            || !never_started(original, &hold.agents(), seen.turns_seen_since, now)
         {
             return Err(refused(
                 request_id,
                 "its recipient may have started it: its session is not shown idle and untouched since the request was typed",
             ));
-        } else if !prompt_empty {
+        } else if !seen.prompt_empty {
             return Err(refused(
                 request_id,
                 "its text may still be in the recipient's prompt, which could not be read as empty",

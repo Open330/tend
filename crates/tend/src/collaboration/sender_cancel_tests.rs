@@ -75,7 +75,7 @@ fn execute(path: &str) -> NewRequest {
         body: "build".into(),
         expects_reply: true,
         work_mode: WorkMode::Execute,
-        paths: vec![path.into()],
+        paths: vec![crate::test_paths::abs(path)],
         ..NewRequest::default()
     }
 }
@@ -88,6 +88,14 @@ fn duplicate_of(id: &str) -> SenderCancel {
     SenderCancel {
         duplicate_of: Some(id.into()),
         ..SenderCancel::default()
+    }
+}
+
+/// The prompt as given, with every hook event since long ago.
+fn seen(prompt_empty: bool) -> RecipientEvidence {
+    RecipientEvidence {
+        prompt_empty,
+        turns_seen_since: Some(OffsetDateTime::now_utc() - Duration::hours(2)),
     }
 }
 
@@ -104,12 +112,19 @@ struct Typed {
 
 impl Typed {
     async fn cancel(&self, prompt_empty: bool) -> Result<CollaborationRequest, CollaborationError> {
+        self.cancel_seeing(seen(prompt_empty)).await
+    }
+
+    async fn cancel_seeing(
+        &self,
+        seen: RecipientEvidence,
+    ) -> Result<CollaborationRequest, CollaborationError> {
         self.store
             .cancel_by_sender(
                 &self.sender,
                 &self.id,
                 &duplicate_of(&self.kept),
-                prompt_empty,
+                seen,
                 &self.registry,
             )
             .await
@@ -186,7 +201,7 @@ async fn a_duplicate_that_was_typed_but_never_started_is_cancelled_once() {
                 &case.sender,
                 &case.id,
                 &SenderCancel::default(),
-                true,
+                seen(true),
                 &case.registry
             )
             .await,
@@ -204,6 +219,14 @@ async fn a_typed_request_that_may_have_started_is_kept() {
     // The prompt is not shown empty.
     let case = typed().await;
     assert!(case.cancel(false).await.is_err());
+    // This daemon started after the claim, or a hook event is missing.
+    for turns_seen_since in [Some(OffsetDateTime::now_utc()), None] {
+        let seen = RecipientEvidence {
+            prompt_empty: true,
+            turns_seen_since,
+        };
+        assert!(case.cancel_seeing(seen).await.is_err());
+    }
     // Not declared a duplicate.
     assert!(case
         .store
@@ -211,7 +234,7 @@ async fn a_typed_request_that_may_have_started_is_kept() {
             &case.sender,
             &case.id,
             &SenderCancel::default(),
-            true,
+            seen(true),
             &case.registry
         )
         .await
@@ -239,7 +262,13 @@ async fn a_typed_request_that_may_have_started_is_kept() {
         .await;
     assert!(case.cancel(true).await.is_err());
 
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 7] = [
+        ("claimed long ago but typed moments ago", |row| {
+            row.notified_at = Some(OffsetDateTime::now_utc());
+        }),
+        ("a turn ended while the reply was owed", |row| {
+            row.turn_offer.get_or_insert_default().unanswered_stop_at = row.notified_at;
+        }),
         ("typed moments ago", |row| {
             row.claimed_at = Some(OffsetDateTime::now_utc());
             row.notified_at = row.claimed_at;
@@ -278,7 +307,7 @@ async fn a_duplicate_must_name_the_senders_other_open_request_to_that_recipient(
         let (store, sender, registry) = (&case.store, &case.sender, &case.registry);
         async move {
             store
-                .cancel_by_sender(sender, &id, &duplicate_of(&other), true, registry)
+                .cancel_by_sender(sender, &id, &duplicate_of(&other), seen(true), registry)
                 .await
         }
     };
@@ -315,6 +344,22 @@ async fn a_duplicate_must_name_the_senders_other_open_request_to_that_recipient(
         case.store.row_for_test(&case.kept).await.unwrap().status,
         RequestStatus::Queued
     );
+}
+
+/// The recipient pulled the request while Tend was about to type it: that is
+/// its own claim, however still its session looks.
+#[tokio::test]
+async fn a_request_pulled_before_it_was_typed_was_read() {
+    let store = mailbox();
+    let (sender, recipient) = (participant("%1", "sender"), participant("%2", "peer"));
+    let id = store
+        .create(sender, recipient.clone(), execute("/repo/a"))
+        .await
+        .unwrap()
+        .id;
+    store.prepare_direct_wake(&recipient, &id).await.unwrap();
+    store.claim_for(&recipient).await.unwrap();
+    assert!(store.typed_recipient(&id).await.is_none());
 }
 
 struct Relayed {
@@ -365,7 +410,7 @@ impl Relayed {
                 &Participant::operator_console(),
                 &self.id,
                 sender,
-                false,
+                RecipientEvidence::default(),
                 &self.registry,
             )
             .await
@@ -397,6 +442,11 @@ async fn an_unread_notice_is_cancelled_only_by_the_node_and_agent_that_sent_it()
     }
     let done = case.cancel(&case.sender).await.unwrap();
     assert_eq!(done.status, RequestStatus::Cancelled);
+    // The waker, with a list from before, types nothing for it either.
+    assert!(matches!(
+        case.store.reserve_typed_wake(&case.id).await.unwrap(),
+        crate::collaboration::turn_offer::TypedWake::Refused
+    ));
     // The recipient never receives it, and the retry reads the same row.
     assert!(case
         .store
@@ -415,6 +465,7 @@ async fn a_notice_that_was_shown_is_not_cancelled() {
     assert!(case.cancel(&case.sender).await.is_err());
     // Offered at a turn boundary, which shows the body.
     let case = Relayed::new().await;
+    case.store.set_hook_transport(true);
     let offers = case
         .store
         .offer_turn_boundary(&case.recipient, TurnBoundaryEvent::PromptSubmit, None, None)
@@ -422,6 +473,32 @@ async fn a_notice_that_was_shown_is_not_cancelled() {
         .unwrap();
     assert!(!offers.is_empty());
     assert!(case.cancel(&case.sender).await.is_err());
+    // Offered, a request that expects a reply shows its body too.
+    let store = mailbox();
+    store.set_hook_transport(true);
+    let (sender, recipient) = (participant("%1", "sender"), participant("%2", "peer"));
+    let id = store
+        .create(sender.clone(), recipient.clone(), execute("/repo/a"))
+        .await
+        .unwrap()
+        .id;
+    let offers = store
+        .offer_turn_boundary(&recipient, TurnBoundaryEvent::PromptSubmit, None, None)
+        .await
+        .unwrap();
+    assert!(!offers.is_empty());
+    assert!(matches!(
+        store
+            .cancel_by_sender(
+                &sender,
+                &id,
+                &SenderCancel::default(),
+                seen(true),
+                &Store::shared()
+            )
+            .await,
+        Err(CollaborationError::NotCancellable { .. })
+    ));
     // Pointed at by a wake.
     let case = Relayed::new().await;
     case.store
@@ -496,12 +573,40 @@ async fn a_cancel_racing_the_typed_wake_leaves_exactly_one_winner() {
             tokio::spawn(async move {
                 start.wait().await;
                 store
-                    .cancel_by_sender(&sender, &id, &other, true, &registry)
+                    .cancel_by_sender(&sender, &id, &other, seen(true), &registry)
                     .await
                     .is_ok()
             })
         };
         let (typed, cancelled) = (waker.await.unwrap(), sending.await.unwrap());
         assert_ne!(typed, cancelled, "round {round}");
+    }
+}
+
+/// A hook event of the recipient still in the spool was never applied, so
+/// its session's stillness proves nothing. Another session's does not matter.
+#[tokio::test]
+async fn an_event_waiting_in_the_hook_spool_is_a_missing_turn() {
+    use crate::hook_spool::{append, SpoolEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("hook-spool.ndjson");
+    let started = OffsetDateTime::now_utc();
+    let read = || {
+        let spool = Some(spool.clone());
+        async move {
+            RecipientEvidence::read(&participant("%2", "peer"), &[], started, spool)
+                .await
+                .turns_seen_since
+        }
+    };
+    assert_eq!(read().await, Some(started));
+    for (session, expected) in [("other", Some(started)), ("peer", None)] {
+        let event = AgentEvent::Started {
+            id: agent_id("%2", session),
+            at: started,
+        };
+        let error = crate::ipc::RuntimeError::Daemon("down".into());
+        append(&spool, &SpoolEntry::new(&event, None, &error)).unwrap();
+        assert_eq!(read().await, expected, "{session}");
     }
 }

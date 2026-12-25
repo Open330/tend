@@ -1983,19 +1983,12 @@ async fn collaboration_cancel(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match cancel_request(
-                store,
-                backends,
-                collaboration,
-                &current,
-                &request_id,
-                sender.as_ref(),
-            )
-            .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            },
+            Ok(current) => {
+                match cancel_request(ctx, &current, &request_id, sender.as_ref()).await {
+                    Ok(request) => Response::with_collaboration_request(request),
+                    Err(error) => Response::err(error.to_string()),
+                }
+            }
             Err(error) => Response::err(error.to_string()),
         };
         *pending_audit = Some(collaboration_audit_entry(
@@ -2009,29 +2002,33 @@ async fn collaboration_cancel(
 }
 
 /// The plain cancel, or the sender's own ([`collaboration::sender_cancel`]).
-/// The pane is read first, outside the mailbox's lock, and only for a request
-/// whose text was typed there.
+/// The recipient's session is read first, outside the mailbox's lock, and
+/// only for a request whose text was typed there.
 async fn cancel_request(
-    store: &crate::SharedStore,
-    backends: &[crate::SharedBackend],
-    collaboration: &CollaborationStore,
+    ctx: &ServerCtx,
     caller: &collaboration::Participant,
     request_id: &str,
     sender: Option<&collaboration::sender_cancel::SenderCancel>,
 ) -> Result<CollaborationRequest, collaboration::CollaborationError> {
+    use collaboration::sender_cancel::RecipientEvidence;
+    let mailbox = &ctx.collaboration;
     let Some(sender) = sender else {
-        return collaboration.cancel_for(caller, request_id).await;
+        return mailbox.cancel_for(caller, request_id).await;
     };
-    let prompt_empty = match collaboration.typed_recipient(request_id).await {
+    let seen = match mailbox.typed_recipient(request_id).await {
         Some(recipient) if sender.duplicate_of.is_some() => {
-            Box::pin(crate::recipient_prompt::prompt_empty(&recipient, backends))
-                .await
-                .is_ok()
+            Box::pin(RecipientEvidence::read(
+                &recipient,
+                &ctx.backends,
+                ctx.started_at,
+                crate::hook_spool::default_spool_file(),
+            ))
+            .await
         }
-        _ => false,
+        _ => RecipientEvidence::default(),
     };
-    collaboration
-        .cancel_by_sender(caller, request_id, sender, prompt_empty, store)
+    mailbox
+        .cancel_by_sender(caller, request_id, sender, seen, &ctx.store)
         .await
 }
 

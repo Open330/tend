@@ -363,10 +363,20 @@ impl CollaborationStore {
         &self,
         request_id: &str,
     ) -> Result<TypedWake, CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        // Taken back by its sender since the waker listed it.
+        if self
+            .requests
+            .read()
+            .await
+            .get(request_id)
+            .is_some_and(|request| request.status == RequestStatus::Cancelled)
+        {
+            return Ok(TypedWake::Refused);
+        }
         if !self.hook_transport_enabled() {
             return Ok(TypedWake::Allowed { reserved_at: None });
         }
-        let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         let row = {
             let requests = self.requests.read().await;

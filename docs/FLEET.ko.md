@@ -309,7 +309,8 @@ Fleet 응답 대기는 controller에서 `(host, pane_key, request_id)`별로 공
 보낸 쪽은 `tend_update_request(action=cancel)`이나 `tend msg cancel ID --host HOST`로
 읽지 않은 요청을 취소할 수 있습니다. 판단은 요청을 가진 호스트가 claim과 같은 잠금
 안에서 하며, 보낸 노드와 에이전트 세션이 같아야 합니다. `duplicate_of`를 주면 유휴
-세션에 입력됐지만 그 뒤 움직임이 없고 입력란이 빈 중복 요청도 끝냅니다. claim 없이
+세션에 입력됐지만 그 뒤 움직임이 없고 입력란이 빈 중복 요청도 끝냅니다. 그 사이 tendd가 재시작했으면
+거절합니다. `tend fleet watch`에서 보낸 메시지는 보낸 노드 기록이 없어 취소할 수 없습니다. claim 없이
 목록만 본 것은 기록이 남지 않아 읽음으로 치지 않습니다. 상대 호스트가
 `fleet_sender_cancel_v1`을 알리지 않으면 아무것도 보내지 않습니다.
 

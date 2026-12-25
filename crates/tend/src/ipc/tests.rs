@@ -821,6 +821,7 @@ async fn serve<B: PaneBackend>(
 }
 mod agents_and_collaboration;
 mod protocol_and_pane_control;
+mod sender_cancel;
 mod server_lifecycle_and_services;
 
 mod decision_batch;

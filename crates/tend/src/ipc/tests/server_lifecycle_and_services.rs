@@ -413,6 +413,7 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
     let ctx = crate::ipc::dispatch::ServerCtx {
         #[cfg(feature = "dashboard")]
         home_state: None,
+        started_at: time::OffsetDateTime::now_utc(),
         store,
         backend: default_backend(),
         backends: vec![default_backend()],
