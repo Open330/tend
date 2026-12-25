@@ -4035,6 +4035,113 @@ async fn an_errored_primary_that_changes_at_the_last_check_keeps_its_pointer() {
     }
 }
 
+/// The session on `%2` asked `%1` something, got its reply, and stopped on
+/// an API error `ago`.
+async fn errored_sender(ago: time::Duration) -> IdlePrimary {
+    let fixture = errored_primary(ago).await;
+    let request = fixture
+        .mailbox
+        .create(
+            fixture.recipient.clone(),
+            fixture.sender.clone(),
+            NewRequest {
+                body: "secret request body".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .mailbox
+        .claim_by_id(&fixture.sender, &request.id)
+        .await
+        .unwrap();
+    fixture
+        .mailbox
+        .reply(
+            &fixture.sender,
+            &request.id,
+            RequestStatus::Completed,
+            "secret reply body".into(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    fixture
+}
+
+/// A sender stopped on an API error never goes idle by itself, so the reply it
+/// waited for announced itself to nobody. It gets the one reply wake.
+#[tokio::test]
+async fn a_sender_stopped_on_an_api_error_gets_its_reply_wake() {
+    let fixture = errored_sender(time::Duration::minutes(2)).await;
+    fixture.scan().await;
+    fixture.scan().await;
+    let typed = fixture.typed();
+    assert_eq!(typed.len(), 1, "one wake: {typed:?}");
+    assert_eq!(typed[0].0, "%2");
+    assert!(typed[0].1.contains("reply"), "{}", typed[0].1);
+    assert!(!typed[0].1.contains("secret"), "{}", typed[0].1);
+    assert!(fixture.mailbox.pending_reply_unnotified().await.is_empty());
+}
+
+/// Its draft, a retry, another screen or a turn that only just failed keep the
+/// terminal untouched, and the reply stays owed.
+#[tokio::test]
+async fn an_errored_sender_is_left_alone_unless_it_waits_empty() {
+    let ago = time::Duration::minutes(2);
+    for (ago, screen) in [
+        (ago, CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed")),
+        (
+            ago,
+            CLAUDE_STOPPED_ON_ERROR.replace("∷ API Error", "✻ Retrying in 25s · API Error"),
+        ),
+        (ago, EMPTY_CLAUDE_PROMPT.to_owned()),
+        (
+            time::Duration::seconds(1),
+            CLAUDE_STOPPED_ON_ERROR.to_owned(),
+        ),
+    ] {
+        let fixture = errored_sender(ago).await;
+        fixture.screen.lock().unwrap().clone_from(&screen);
+        fixture.scan().await;
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        assert_eq!(
+            fixture.mailbox.pending_reply_unnotified().await.len(),
+            1,
+            "{screen}"
+        );
+    }
+}
+
+/// The person starts typing between the reservation and the wake: nothing is
+/// typed, and the reply is owed again rather than stuck in its reservation.
+#[tokio::test]
+async fn an_errored_sender_that_changes_at_the_last_check_stays_owed() {
+    let mut fixture = errored_sender(time::Duration::minutes(2)).await;
+    let screen = fixture.screen.clone();
+    let changing = Arc::new(ChangesAtLastCheck {
+        inner: fixture.backend.clone(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        act: Box::new(move || {
+            *screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed");
+        }),
+    });
+    fixture.backend = changing.clone();
+    fixture.scan().await;
+    assert!(
+        changing.reads.load(std::sync::atomic::Ordering::SeqCst) > 2,
+        "the first check passed"
+    );
+    assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+    assert_eq!(fixture.mailbox.pending_reply_unnotified().await.len(), 1);
+
+    *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
+    fixture.scan().await;
+    assert_eq!(fixture.typed().len(), 1, "woken once it waits empty again");
+}
+
 /// One pane id can exist on two servers, and two sessions can claim one pane:
 /// the errored session has to be the only live row on the very endpoint.
 #[tokio::test]
