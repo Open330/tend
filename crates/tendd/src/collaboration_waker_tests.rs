@@ -4145,6 +4145,102 @@ async fn an_errored_primary_that_changes_at_the_last_check_keeps_its_pointer() {
     }
 }
 
+/// The body was about to be typed when the session failed. A pointer then would
+/// close a notice as delivered with its body never shown, so the delivery
+/// waits and resumes once the session is idle again.
+#[tokio::test]
+async fn a_delivery_cut_short_by_an_error_resumes_when_the_session_is_idle() {
+    for kind in [RequestKind::Notice, RequestKind::Question] {
+        let fixture = idle_primary(time::Duration::minutes(5)).await;
+        let id = fixture.send_from_console(kind).await;
+        let prepared = fixture
+            .mailbox
+            .prepare_direct_wake(&fixture.recipient, &id)
+            .await
+            .unwrap();
+        assert!(prepared.is_some());
+        fixture
+            .store
+            .apply(&turn_failed(time::Duration::minutes(2)))
+            .await;
+        *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.into();
+        fixture.scan().await;
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+        let request = request.unwrap();
+        assert!(request.wake_delivery.is_some() && request.notified_at.is_none());
+
+        let at = OffsetDateTime::now_utc();
+        fixture
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: human_id(),
+                prompt: "go on".into(),
+                at,
+            })
+            .await;
+        fixture
+            .store
+            .apply(&AgentEvent::TurnStopped {
+                id: human_id(),
+                response: None,
+                recap: None,
+                ai_title: None,
+                last_input: None,
+                background: None,
+                idle_confirmed: true,
+                at: at + time::Duration::milliseconds(1),
+            })
+            .await;
+        *fixture.screen.lock().unwrap() = EMPTY_CLAUDE_PROMPT.into();
+        fixture.scan().await;
+        let typed = fixture.typed();
+        assert_eq!(typed.len(), 1, "{kind:?}: {typed:?}");
+        assert!(typed[0].1.contains(&id));
+        // A question is still there to claim; a notice is shown whole.
+        assert_eq!(
+            typed[0].1.contains("secret body"),
+            kind == RequestKind::Notice,
+            "{typed:?}"
+        );
+    }
+}
+
+/// A turn starts while the idle session's screen is read, which shows nothing
+/// of it yet: neither the body nor the pointer is typed into that turn.
+#[tokio::test]
+async fn a_request_from_another_host_is_not_typed_into_a_turn_that_just_started() {
+    // The body is typed after one look at the screen, the pointer after two.
+    for (payload, reads) in [
+        (CollaborationWakePayload::Full, 2),
+        (CollaborationWakePayload::Notice, 1),
+    ] {
+        let mut fixture = idle_primary(time::Duration::minutes(5)).await;
+        let store = fixture.store.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let changing = Arc::new(ChangesAtLastCheck {
+            inner: fixture.backend.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(reads),
+            act: Box::new(move || {
+                runtime.block_on(store.apply(&AgentEvent::PromptSubmitted {
+                    id: human_id(),
+                    prompt: "the person's own".into(),
+                    at: OffsetDateTime::now_utc(),
+                }));
+            }),
+        });
+        fixture.backend = changing.clone();
+        let id = fixture.send_from_console(RequestKind::Question).await;
+        fixture.scan_with(payload).await;
+        assert!(changing.reads.load(std::sync::atomic::Ordering::SeqCst) > 2);
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        let request = fixture.mailbox.peek_for(&fixture.recipient, &id).await;
+        let request = request.unwrap();
+        assert_eq!(request.status, RequestStatus::Queued);
+        assert!(request.notified_at.is_none(), "still owed");
+    }
+}
+
 /// The session on `%2` asked `%1` something, got its reply, and stopped on
 /// an API error `ago`.
 async fn errored_sender(ago: time::Duration) -> IdlePrimary {

@@ -532,7 +532,7 @@ async fn deliver_collaboration_request(
         return deliver_full_collaboration_request_bound(
             collaboration,
             recipient,
-            bound.map(|bound| (bound, store)),
+            (bound, store),
             request,
             backends,
             quiet,
@@ -813,6 +813,24 @@ async fn idle_sender_ready(
     !drafting && tend::collaboration::still_idle_owner(&agents, sender)
 }
 
+/// A request may be typed to this idle recipient: a primary must still be the
+/// idle owner of its pane with no draft of a person's in its prompt. A worker
+/// is judged by the scan and the input lock alone, and so is the owner of a
+/// pane whose session is not known yet.
+async fn prompt_free(
+    store: &tend::Store,
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    if recipient.accepts_peer_work() {
+        return true;
+    }
+    if tend::collaboration::is_pending_session(&recipient.agent_session_id) {
+        return !Box::pin(person_drafting(recipient, backends)).await;
+    }
+    Box::pin(idle_sender_ready(store, recipient, backends)).await
+}
+
 /// A person has typed into this session's prompt without sending it: a wake
 /// would join their draft and submit it. Only a draft that is plainly on
 /// screen counts, and only in a primary: a worker's leftover text is an
@@ -1083,7 +1101,7 @@ pub(super) async fn deliver_full_collaboration_request(
     deliver_full_collaboration_request_bound(
         collaboration,
         recipient,
-        None,
+        (None, &tend::Store::new()),
         pending,
         backends,
         quiet,
@@ -1096,7 +1114,7 @@ pub(super) async fn deliver_full_collaboration_request(
 async fn deliver_full_collaboration_request_bound(
     collaboration: &CollaborationStore,
     recipient: &tend::collaboration::Participant,
-    bound: Option<(&tend::collaboration::Participant, &tend::Store)>,
+    (bound, store): (Option<&tend::collaboration::Participant>, &tend::Store),
     pending: &CollaborationRequest,
     backends: &[tend::SharedBackend],
     quiet: usize,
@@ -1115,7 +1133,7 @@ async fn deliver_full_collaboration_request_bound(
     // `None` (no binding attempted) keeps the placeholder, the prior behaviour.
     let recipient = match bound {
         None => recipient,
-        Some((bound, store)) => {
+        Some(bound) => {
             if bound.pane != recipient.pane
                 || bound.socket != recipient.socket
                 || !bound_row_is_current(bound, &store.by_pane(&bound.pane).await)
@@ -1140,7 +1158,7 @@ async fn deliver_full_collaboration_request_bound(
     }
     // Once the prompt is written, the text on screen is this very request.
     if pending.wake_delivery != Some(WakeDeliveryState::PromptWritten)
-        && Box::pin(person_drafting(recipient, backends)).await
+        && !Box::pin(prompt_free(store, recipient, backends)).await
     {
         return false;
     }
@@ -1191,6 +1209,12 @@ async fn deliver_full_collaboration_request_bound(
                     } else {
                         full_collaboration_request_prompt(&request)
                     }
+                } else if request.kind == tend::collaboration::RequestKind::Notice
+                    && request.superseded_by.is_none()
+                {
+                    // Typing it closes a notice, so nothing is left to claim:
+                    // show the body again rather than point at it.
+                    full_collaboration_request_prompt(&request)
                 } else {
                     interrupted_collaboration_request_prompt(&request)
                 },
@@ -1519,29 +1543,14 @@ async fn send_mailbox_wake(
             "collaboration wake delivered",
         );
         if submitted {
-            let collaboration = Arc::clone(collaboration);
-            let recipient = recipient.clone();
-            let request_id = request.id.clone();
-            tokio::spawn(async move {
-                if let Some(at) = delivered
-                    .peer_prompt_observed_at(&recipient.agent_session_id)
-                    .await
-                {
-                    if let Err(error) = collaboration
-                        .record_wake_prompt_observed(&request_id, &recipient, at)
-                        .await
-                    {
-                        tracing::warn!(request_id, %error, "failed to persist wake prompt evidence");
-                    }
-                }
-            });
+            record_prompt_evidence(collaboration, recipient, &request.id, delivered);
         }
     }
     submitted
 }
 
-/// What allows typing a mailbox pointer to `recipient`: idle with no draft of
-/// a person's in its prompt ([`person_drafting`]), or stopped on an API error
+/// What allows typing a mailbox pointer to `recipient`: idle with its prompt
+/// free ([`prompt_free`]), or stopped on an API error
 /// ([`stopped_on_error_ready`]). With `before`, only while that still holds:
 /// a session stopped anew is another one. A protected review is judged on its
 /// own terms ([`protected_review_ready`]).
@@ -1557,8 +1566,8 @@ async fn mailbox_wake_ready(
         return Some(PrimaryReady::Idle);
     }
     if recipient.state != tend::AgentState::Error {
-        let drafting = Box::pin(person_drafting(recipient, backends)).await;
-        return (!drafting).then_some(PrimaryReady::Idle);
+        let free = Box::pin(prompt_free(store, recipient, backends)).await;
+        return free.then_some(PrimaryReady::Idle);
     }
     let ready = stopped_on_error_ready(collaboration, store, recipient, backends);
     match Box::pin(ready).await {
@@ -1574,6 +1583,32 @@ async fn mailbox_wake_ready(
             None
         }
     }
+}
+
+/// Note, once the recipient's own hook reports the typed prompt, that this
+/// request's wake reached a turn.
+fn record_prompt_evidence(
+    collaboration: &Arc<CollaborationStore>,
+    recipient: &tend::collaboration::Participant,
+    request_id: &str,
+    delivered: tend::prompt_delivery::Delivered,
+) {
+    let collaboration = Arc::clone(collaboration);
+    let recipient = recipient.clone();
+    let request_id = request_id.to_owned();
+    tokio::spawn(async move {
+        if let Some(at) = delivered
+            .peer_prompt_observed_at(&recipient.agent_session_id)
+            .await
+        {
+            if let Err(error) = collaboration
+                .record_wake_prompt_observed(&request_id, &recipient, at)
+                .await
+            {
+                tracing::warn!(request_id, %error, "failed to persist wake prompt evidence");
+            }
+        }
+    });
 }
 
 /// Recheck the pinned reviewer and its pane under the input lock.
@@ -2300,12 +2335,17 @@ fn ready_collaboration_recipient(
 ///
 /// Only a request the person stands behind qualifies: one the user authorized,
 /// or one from the operator console, which is also how a request from another
-/// Fleet host arrives.
+/// Fleet host arrives. One whose body was already being typed when the session
+/// failed is left to that delivery, which resumes once the session is idle: a
+/// pointer would close it as delivered with the body never shown.
 fn errored_recipient(
     participants: &[tend::collaboration::Participant],
     request: &CollaborationRequest,
 ) -> Option<tend::collaboration::Participant> {
-    if !request.bypasses_primary_protection() {
+    if !request.bypasses_primary_protection()
+        || request.status != tend::collaboration::RequestStatus::Queued
+        || request.wake_delivery.is_some()
+    {
         return None;
     }
     participants
