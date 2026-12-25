@@ -638,6 +638,9 @@ fn required_capabilities(request: &RelayRequest) -> Vec<&'static str> {
     if device_write(request) {
         required.push(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY);
     }
+    if matches!(request, RelayRequest::CollaborationCancel { .. }) {
+        required.push(tend::collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY);
+    }
     if matches!(request, RelayRequest::CollaborationFollowupAttested { .. }) {
         required.push(tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
     }
@@ -1413,6 +1416,29 @@ async fn answer_request(
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
             })
         }
+        RelayRequest::CollaborationCancel {
+            request_id,
+            collaboration_request_id,
+            sender,
+        } => {
+            // A relayed request is the console's here; the daemon matches
+            // the node and agent it was sent from.
+            if sender.source_node_id.is_none() {
+                anyhow::bail!("a relayed cancel must name the node it comes from");
+            }
+            let request = client
+                .collaboration_cancel_by_sender(
+                    &tend::decision_queue::operator_origin(),
+                    &collaboration_request_id,
+                    &sender,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::CollaborationReply {
             request_id,
             pane,
@@ -1903,6 +1929,13 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         return daemon
             .iter()
             .any(|d| d == tend::owner_attestation::person::DAEMON_CAPABILITY);
+    }
+    // An older daemon would ignore who sent the request and cancel as the
+    // operator.
+    if capability == tend::fleet::FLEET_SENDER_CANCEL_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY);
     }
     if capability == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY {
         return daemon
@@ -3083,6 +3116,89 @@ mod tests {
             submission,
             &daemon(&[tend::decision::SUBMISSION_CAPABILITY])
         ));
+        // Nor a sender's cancel, which it would apply as the operator's.
+        let cancel = tend::fleet::FLEET_SENDER_CANCEL_CAPABILITY;
+        assert!(!super::relays_over_daemon(cancel, &older));
+        assert!(super::relays_over_daemon(
+            cancel,
+            &daemon(&[tend::collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY])
+        ));
+    }
+
+    /// A relayed cancel through the real daemon socket: only from the node
+    /// that sent the notice, and only while it is unread.
+    #[tokio::test]
+    async fn a_relayed_cancel_ends_only_the_sending_nodes_unread_notice() {
+        use tend::collaboration::sender_cancel::SenderCancel;
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, NewRequest, Participant, RequestKind,
+            RequestStatus,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("relay-cancel.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let recipient: Participant = serde_json::from_value(serde_json::json!({
+            "agent_kind": "codex", "agent_session_id": "peer", "pane": "%2",
+            "socket": "default", "launch_purpose": "worker", "state": "idle",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}
+        }))
+        .unwrap();
+        let node = tend::fleet::NodeId::generate();
+        let sent = mailbox
+            .create(
+                Participant::operator_console(),
+                recipient,
+                NewRequest {
+                    kind: RequestKind::Notice,
+                    body: "fyi".into(),
+                    expects_reply: false,
+                    source_node_id: Some(node.clone()),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(mailbox);
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..300 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let cancel = |source_node_id| {
+            handle_request(
+                RelayRequest::CollaborationCancel {
+                    request_id: "transport-1".into(),
+                    collaboration_request_id: sent.id.clone(),
+                    sender: SenderCancel {
+                        source_node_id,
+                        ..SenderCancel::default()
+                    },
+                },
+                client.clone(),
+                vec![],
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        assert!(cancel(None).await.is_err());
+        assert!(cancel(Some(tend::fleet::NodeId::generate())).await.is_err());
+        // The second is the retry of a lost answer.
+        for _ in 0..2 {
+            let RelayFrame::Result { result, .. } = cancel(Some(node.clone())).await.unwrap()
+            else {
+                panic!("a result");
+            };
+            assert_eq!(
+                result.collaboration_request.unwrap().status,
+                RequestStatus::Cancelled
+            );
+        }
+        let _ = shutdown.send(());
+        handle.await.unwrap();
     }
 
     /// A relay whose hello still offers Close all, over a host that turned

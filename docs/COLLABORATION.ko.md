@@ -362,6 +362,8 @@ tend msg list --scope all --since 7d --work ENG-7345 --kind review \
 
 # 아직 상대가 claim하지 않은 요청 취소
 tend msg cancel req_...
+tend msg cancel req_... --host mini # 다른 호스트로 보낸 것, 읽기 전까지
+tend msg cancel req_... --duplicate-of req_... # 입력됐지만 시작하지 않은 중복 요청도
 
 # 포기했거나 다시 보낸 요청: 늦게 온 답장이 더는 깨우지 않음(작업·답장은 그대로)
 tend msg send peer "쓰기 권한으로 다시 요청" --withdraw req_...

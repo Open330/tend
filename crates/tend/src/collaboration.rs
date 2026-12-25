@@ -2837,6 +2837,9 @@ pub enum CollaborationError {
     Changed { request: String, generation: u64 },
     #[error("request {0} has already been claimed and can no longer be cancelled")]
     AlreadyClaimed(String),
+    /// The sender's own cancellation was refused ([`sender_cancel`]).
+    #[error("request {request} cannot be cancelled: {why}")]
+    NotCancellable { request: String, why: String },
     #[error(
         "request {0} is a human decision or peer-recovery request; its reply wake cannot be withdrawn"
     )]
@@ -5174,7 +5177,9 @@ impl CollaborationStore {
                     } else if request.wake_delivery.take().is_some() {
                         // A direct wake was prepared but the recipient pulled
                         // its inbox first. Manual retrieval wins and suppresses
-                        // any recovery injection from the daemon.
+                        // any recovery injection from the daemon. Claimed now,
+                        // by the recipient: not a claim Tend typed for it.
+                        request.claimed_at = Some(now);
                         request.notified_at.get_or_insert(now);
                         if !request.expects_reply {
                             request.status = RequestStatus::Completed;
@@ -14858,6 +14863,7 @@ mod recovery_page;
 pub mod redact;
 pub mod refusal;
 mod retirement;
+pub mod sender_cancel;
 pub mod sender_follow;
 pub mod start_failed;
 pub mod subject_check;

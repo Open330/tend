@@ -893,6 +893,9 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_request)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::CollaborationCancel { .. } => {
+                Err("cancel a request on this host with `tend msg cancel`, not over Fleet".into())
+            }
             FleetOperation::CollaborationReply {
                 pane,
                 request_id,
@@ -1258,6 +1261,26 @@ fn review_dispose_refusal(
     }
     Some(format!(
         "host '{alias}' cannot decide review items over Fleet; upgrade tend on that host"
+    ))
+}
+
+/// A sender's cancel goes only to a relay whose daemon checks who sent the
+/// request: an older one has no such request and would never answer it.
+fn sender_cancel_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    if !matches!(operation, FleetOperation::CollaborationCancel { .. })
+        || hello
+            .capabilities
+            .iter()
+            .any(|c| c == tend::fleet::FLEET_SENDER_CANCEL_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "host '{alias}' cannot cancel a request for its sender on another host; upgrade tend and restart tendd there. Nothing was cancelled"
     ))
 }
 
@@ -2743,6 +2766,7 @@ impl HostTask {
                             | FleetOperation::CollaborationClaim { .. }
                             | FleetOperation::CollaborationReply { .. }
                             | FleetOperation::CollaborationUpdate { .. }
+                            | FleetOperation::CollaborationCancel { .. }
                     ) && !connected.hello.capabilities.iter().any(|capability| capability == "collaboration")
                     {
                         let _ = command.reply.send(Err(format!(
@@ -2804,6 +2828,13 @@ impl HostTask {
                             })
                             .or_else(|| {
                                 decision_submission_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
+                                sender_cancel_refusal(
                                     &self.alias,
                                     &connected.hello,
                                     &command.operation,
@@ -3135,6 +3166,11 @@ impl HostTask {
                             audit_operation(&self.alias, "collaboration_update", body.len());
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
                             RelayRequest::CollaborationUpdate { request_id: id, pane, collaboration_request_id: request_id, body }
+                        }
+                        FleetOperation::CollaborationCancel { request_id, sender } => {
+                            audit_operation(&self.alias, "collaboration_cancel", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::CollaborationCancel { request_id: id, collaboration_request_id: request_id, sender }
                         }
                         FleetOperation::CollaborationReply { pane, request_id, status, body, report, device } => {
                             audit_operation(&self.alias, "collaboration_reply", body.len());
@@ -4781,6 +4817,34 @@ mod tests {
             };
             assert!(unanswerable_refusal("alias", &legacy, &bound).is_some());
         }
+    }
+
+    /// Hosts on different versions: an older relay is never sent a cancel it
+    /// would not know, and the sender is told nothing happened.
+    #[test]
+    fn a_sender_cancel_reaches_only_a_relay_that_checks_the_sender() {
+        let cancel = FleetOperation::CollaborationCancel {
+            request_id: "req_1".into(),
+            sender: tend::collaboration::sender_cancel::SenderCancel::default(),
+        };
+        assert!(cancel.is_control());
+        let current = decision_hello(FLEET_CAPABILITIES);
+        assert!(sender_cancel_refusal("remote", &current, &cancel).is_none());
+        // Also a new relay over an older daemon: it withholds the capability.
+        let without: Vec<&str> = FLEET_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|c| *c != tend::fleet::FLEET_SENDER_CANCEL_CAPABILITY)
+            .collect();
+        let older = decision_hello(&without);
+        let refusal = sender_cancel_refusal("remote", &older, &cancel).unwrap();
+        assert!(refusal.contains("upgrade tend"), "{refusal}");
+        assert!(refusal.contains("Nothing was cancelled"), "{refusal}");
+        let queue = FleetOperation::DecisionQueue {
+            limit: 1,
+            external: tend::collaboration::ExternalCards::Include,
+        };
+        assert!(sender_cancel_refusal("remote", &older, &queue).is_none());
     }
 
     #[test]

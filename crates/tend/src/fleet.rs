@@ -196,7 +196,12 @@ pub const FLEET_SEND_PROMPT_GATE_CAPABILITY: &str = "fleet_send_prompt_gate_v1";
 /// the request is addressed to that exact agent session, so a pane whose
 /// session was replaced refuses it instead of handing it to the successor.
 pub const FLEET_COLLABORATION_SESSION_CAPABILITY: &str = "fleet_collaboration_session_v1";
+/// Relay capability: the relay applies [`RelayRequest::CollaborationCancel`]
+/// on its host, whose daemon checks it was sent from the named node
+/// ([`crate::collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY`]).
+pub const FLEET_SENDER_CANCEL_CAPABILITY: &str = "fleet_sender_cancel_v1";
 pub const FLEET_CAPABILITIES: &[&str] = &[
+    FLEET_SENDER_CANCEL_CAPABILITY,
     "snapshot_watch",
     "capture",
     "window_capture",
@@ -1152,6 +1157,13 @@ pub enum RelayRequest {
         collaboration_request_id: String,
         body: String,
     },
+    /// The sender on the controller's host takes back its own request
+    /// ([`FLEET_SENDER_CANCEL_CAPABILITY`]).
+    CollaborationCancel {
+        request_id: String,
+        collaboration_request_id: String,
+        sender: crate::collaboration::sender_cancel::SenderCancel,
+    },
     CollaborationReply {
         request_id: String,
         pane: PaneKey,
@@ -1240,6 +1252,7 @@ impl RelayRequest {
             | Self::CollaborationMailbox { request_id, .. }
             | Self::CollaborationGet { request_id, .. }
             | Self::CollaborationUpdate { request_id, .. }
+            | Self::CollaborationCancel { request_id, .. }
             | Self::CollaborationClaim { request_id, .. }
             | Self::CollaborationReply { request_id, .. }
             | Self::CollaborationSendContract { request_id, .. }
@@ -1548,6 +1561,13 @@ pub enum FleetOperation {
         request_id: String,
         body: String,
     },
+    /// `fleet_sender_cancel_v1`: take back a request this node sent to the
+    /// host, while it is unread, or a duplicate that never started
+    /// ([`crate::collaboration::sender_cancel`]). A control action.
+    CollaborationCancel {
+        request_id: String,
+        sender: crate::collaboration::sender_cancel::SenderCancel,
+    },
     CollaborationReply {
         pane: PaneKey,
         request_id: String,
@@ -1726,6 +1746,7 @@ impl FleetOperation {
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
                 | Self::CollaborationUpdate { .. }
+                | Self::CollaborationCancel { .. }
                 | Self::DecisionAnswer { .. }
         )
     }

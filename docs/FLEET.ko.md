@@ -306,6 +306,14 @@ Fleet 응답 대기는 controller에서 `(host, pane_key, request_id)`별로 공
 이후 `next_after_update`로 이어서 기다릴 수 있습니다. `initiator`는 원래 조율자의
 식별 정보이며 권한을 추가하지 않습니다. `console`을 수신 pane으로 사용하지 않습니다.
 
+보낸 쪽은 `tend_update_request(action=cancel)`이나 `tend msg cancel ID --host HOST`로
+읽지 않은 요청을 취소할 수 있습니다. 판단은 요청을 가진 호스트가 claim과 같은 잠금
+안에서 하며, 보낸 노드와 에이전트 세션이 같아야 합니다. `duplicate_of`를 주면 유휴
+세션에 입력됐지만 그 뒤 움직임이 없고 입력란이 빈 중복 요청도 끝냅니다. 그 사이 tendd가 재시작했으면
+거절합니다. `tend fleet watch`에서 보낸 메시지는 보낸 노드 기록이 없어 취소할 수 없습니다. claim 없이
+목록만 본 것은 기록이 남지 않아 읽음으로 치지 않습니다. 상대 호스트가
+`fleet_sender_cancel_v1`을 알리지 않으면 아무것도 보내지 않습니다.
+
 update는 작업 완료·새 작업 생성·터미널 입력을 하지 않습니다. 에이전트는 합의한
 검토 시점에 `tend_list_messages`로 변경사항을 읽고 마지막에 `tend_reply`를 한 번
 제출합니다. 지시를 검증한 뒤 묶어서 전달하고, 큰 근거는 파일 경로로 연결합니다.

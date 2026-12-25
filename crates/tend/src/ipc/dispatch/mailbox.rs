@@ -1962,6 +1962,7 @@ async fn collaboration_cancel(
         origin,
         request_id,
         view,
+        sender,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_cancel")
@@ -1982,10 +1983,12 @@ async fn collaboration_cancel(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration.cancel_for(&current, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            },
+            Ok(current) => {
+                match cancel_request(ctx, &current, &request_id, sender.as_ref()).await {
+                    Ok(request) => Response::with_collaboration_request(request),
+                    Err(error) => Response::err(error.to_string()),
+                }
+            }
             Err(error) => Response::err(error.to_string()),
         };
         *pending_audit = Some(collaboration_audit_entry(
@@ -1996,6 +1999,37 @@ async fn collaboration_cancel(
         response
     };
     Ok(Flow::Respond(response))
+}
+
+/// The plain cancel, or the sender's own ([`collaboration::sender_cancel`]).
+/// The recipient's session is read first, outside the mailbox's lock, and
+/// only for a request whose text was typed there.
+async fn cancel_request(
+    ctx: &ServerCtx,
+    caller: &collaboration::Participant,
+    request_id: &str,
+    sender: Option<&collaboration::sender_cancel::SenderCancel>,
+) -> Result<CollaborationRequest, collaboration::CollaborationError> {
+    use collaboration::sender_cancel::RecipientEvidence;
+    let mailbox = &ctx.collaboration;
+    let Some(sender) = sender else {
+        return mailbox.cancel_for(caller, request_id).await;
+    };
+    let seen = match mailbox.typed_recipient(request_id).await {
+        Some(recipient) if sender.duplicate_of.is_some() => {
+            Box::pin(RecipientEvidence::read(
+                &recipient,
+                &ctx.backends,
+                ctx.started_at,
+                ctx.hook_spool.clone(),
+            ))
+            .await
+        }
+        _ => RecipientEvidence::default(),
+    };
+    mailbox
+        .cancel_by_sender(caller, request_id, sender, seen, &ctx.store)
+        .await
 }
 
 async fn collaboration_withdraw_reply_wakes(

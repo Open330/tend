@@ -1338,6 +1338,11 @@ pub(super) enum RequestBody {
         request_id: String,
         #[serde(default)]
         view: collaboration::CollaborationReadView,
+        /// The sender's own cancellation, from another host or of a
+        /// duplicate ([`collaboration::sender_cancel`]); absent for the
+        /// plain cancel of a queued request.
+        #[serde(default)]
+        sender: Option<collaboration::sender_cancel::SenderCancel>,
     },
     /// Stop waking the caller for replies to its own listed requests.
     /// Releases notification interest only; see
@@ -1602,6 +1607,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::EXPIRE_SUMMARY_CAPABILITY,
     QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
+    collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY,
     collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
     collaboration::hold_review::HOLD_LIST_CAPABILITY,
     "collaboration_lifecycle",

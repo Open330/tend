@@ -696,20 +696,25 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         }
         MsgCmd::Cancel {
             request_id,
+            host,
+            duplicate_of,
             json,
             full,
         } => {
-            let request = client
-                .collaboration_cancel_view(
-                    &origin,
-                    &request_id,
-                    if full {
-                        tend::collaboration::CollaborationReadView::Full
-                    } else {
-                        tend::collaboration::CollaborationReadView::Metadata
-                    },
-                )
-                .await?;
+            let request = crate::sender_cancel::cancel(
+                client,
+                &origin,
+                host.as_deref().filter(|host| *host != "local"),
+                &request_id,
+                duplicate_of.as_deref(),
+                if full {
+                    tend::collaboration::CollaborationReadView::Full
+                } else {
+                    tend::collaboration::CollaborationReadView::Metadata
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
             print_collaboration_receipt(&request, json, full);
         }
         MsgCmd::Withdraw { request_ids, json } => {

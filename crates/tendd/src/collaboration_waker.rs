@@ -7,6 +7,9 @@
 use super::*;
 use tend::collaboration::protected_review::Route as ReviewRoute;
 use tend::collaboration::turn_offer::PointerHoldReason;
+use tend::recipient_prompt::{
+    addressed_pane, endpoint_matches, prompt_empty as idle_primary_prompt_empty,
+};
 
 #[allow(clippy::too_many_lines)] // one event loop coordinates wakes and startup observations
 pub(super) fn spawn_collaboration_waker_task(
@@ -2057,66 +2060,6 @@ async fn pending_occupant_current(
         })
 }
 
-/// `recipient`'s pane as listed now on its own server (one pane id can exist
-/// on several), or `None` when it is missing or ambiguous.
-async fn addressed_pane(
-    backend: tend::SharedBackend,
-    recipient: &tend::collaboration::Participant,
-) -> Option<tend::tmux::PaneInfo> {
-    let (pane_id, socket) = (recipient.pane.clone(), recipient.socket.clone());
-    let listed = tokio::task::spawn_blocking(move || {
-        backend
-            .list_panes()
-            .into_iter()
-            .filter(|pane| {
-                pane.pane_id == pane_id
-                    && endpoint_matches(&pane_id, pane.socket.as_deref(), socket.as_deref())
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-    let pane = listed.first().cloned()?;
-    // A grouped session lists one pane several times; anything else is
-    // ambiguity, not evidence.
-    (!listed
-        .iter()
-        .any(|other| other.window_id != pane.window_id || other.socket != pane.socket))
-    .then_some(pane)
-}
-
-/// The pane's foreground program is positively the agent itself (not a
-/// shell or another program left running under its old screen), and its raw
-/// screen positively shows an empty, idle prompt at the bottom. `Err` says
-/// which of these did not hold.
-async fn idle_primary_prompt_empty(
-    recipient: &tend::collaboration::Participant,
-    backends: &[tend::SharedBackend],
-) -> Result<(), PointerHoldReason> {
-    let Some(backend) = text_backend(backends, &recipient.pane) else {
-        return Err(PointerHoldReason::PromptUnreadable);
-    };
-    let Some(pane) = Box::pin(addressed_pane(backend.clone(), recipient)).await else {
-        return Err(PointerHoldReason::OccupantChanged);
-    };
-    let recipient = recipient.clone();
-    tokio::task::spawn_blocking(move || {
-        if !tend::discovery::foreground_is_agent(&pane, recipient.agent_kind) {
-            return Err(PointerHoldReason::ForegroundNotAgent);
-        }
-        let raw = backend
-            .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
-            .ok_or(PointerHoldReason::PromptUnreadable)?;
-        match tend::worker_stop::read_idle_prompt(&raw, recipient.agent_kind) {
-            tend::worker_stop::IdlePrompt::Empty => Ok(()),
-            tend::worker_stop::IdlePrompt::Draft => Err(PointerHoldReason::PromptHasDraft),
-            tend::worker_stop::IdlePrompt::Unreadable => Err(PointerHoldReason::PromptUnreadable),
-        }
-    })
-    .await
-    .unwrap_or(Err(PointerHoldReason::PromptUnreadable))
-}
-
 /// The one line typed into an idle human primary for a user-authorized
 /// request. Fixed wording around the daemon's own request id: nothing the
 /// sender wrote (body, labels, contract ids) reaches the terminal. `None`
@@ -2489,18 +2432,6 @@ fn sole_real_row<'a>(
         return None;
     }
     Some(row)
-}
-
-/// Exact endpoint agreement: both absent, or both present and naming the
-/// same control endpoint. A missing socket on one side is not evidence.
-fn endpoint_matches(pane: &str, actual: Option<&str>, expected: Option<&str>) -> bool {
-    match (actual, expected) {
-        (None, None) => true,
-        (Some(actual), Some(expected)) => {
-            tend::backend::pane_endpoints_match(Some(pane), actual, expected)
-        }
-        _ => false,
-    }
 }
 
 /// The idle agent that may adopt a request still addressed to a launching

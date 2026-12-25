@@ -80,7 +80,7 @@ fn still_unclaimed(request: &CollaborationRequest) -> bool {
 /// (`last_activity_at` covers a response-less `Stop`, tool and notification
 /// hooks, and daemon observations such as a timeout-inferred Idle; status
 /// line heartbeats do not move it).
-fn untouched_since(agent: &Agent, started: OffsetDateTime) -> bool {
+pub(super) fn untouched_since(agent: &Agent, started: OffsetDateTime) -> bool {
     let untouched = |at: Option<OffsetDateTime>| at.is_none_or(|at| at <= started);
     agent.state == AgentState::Idle
         && agent.state_entered_at <= started

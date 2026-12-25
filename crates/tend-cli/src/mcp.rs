@@ -2395,13 +2395,15 @@ async fn call_tool_inner(
                 Err(error) => return Ok(error_result(&error)),
             };
             Ok(
-                match client
-                    .collaboration_cancel_view(
-                        &origin,
-                        request_id,
-                        tend::collaboration::CollaborationReadView::Metadata,
-                    )
-                    .await
+                match crate::sender_cancel::cancel(
+                    client,
+                    &origin,
+                    args.get("host").and_then(Value::as_str),
+                    request_id,
+                    args.get("duplicate_of").and_then(Value::as_str),
+                    tend::collaboration::CollaborationReadView::Metadata,
+                )
+                .await
                 {
                     Ok(request) => {
                         json_result(&crate::collaboration_output::mutation_receipt(&request))
@@ -2713,7 +2715,7 @@ fn collaboration_guide(
                 "evidence": ["state", "rate_limit_scope", "rate_limit_source", "rate_limited_until", "last_notification"],
                 "trigger": "Known cap/error/stopped, repeated unavailability, or exhausted overall budget requires a recovery decision. Utilization alone is insufficient; reset time is only a recheck hint.",
                 "recovery": "Record one update with evidence/artifacts. Use authorized independent work, one bounded reset recheck, or a healthy peer. Verify current health and progress; do not repeatedly prompt the capped agent.",
-                "handoff": "Cancel queued local requests with tend_update_request(action=cancel) and verify success. Claimed requests need supported authorized stop/handoff or isolated replacement work; a cap/offline state does not prevent resumption. Preserve request/thread identities and never impersonate the peer.",
+                "handoff": "Cancel your queued requests with tend_update_request(action=cancel; duplicate_of for a repeat that was typed but never started) and verify success. Claimed requests need supported authorized stop/handoff or isolated replacement work; a cap/offline state does not prevent resumption. Preserve request/thread identities and never impersonate the peer.",
                 "human": "Only if a real choice/approval/information is needed, follow human_feedback with one linked request; reuse its ID and existing authorization. Preserve remote endpoint identity.",
                 "completion": "Do not fabricate the peer reply. If ending your own incoming attempt, reply blocked with dependency/handoff evidence; keep it open during an active human decision.",
                 "limitation": "Upgraded daemons return peer_interrupted without completing work. A running coordinator handles recovery first; if unavailable or unacknowledged for two minutes the daemon creates one durable human action. Read recovery.state: only open means that action is answerable, so point to interruption.action_request_id instead of asking again; unlinked, unverified (the default when this caller cannot read the action) and closed never mean open, so inspect the request and recipient's actual state. answered means interruption.decision is recorded; never interpret it or completion as consent to other work. Older hosts still need bounded health checks."

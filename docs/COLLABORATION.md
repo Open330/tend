@@ -702,6 +702,8 @@ tend msg list --scope all      # every room this daemon holds
 tend msg list --scope all --since 7d --work ENG-7345 --kind review \
   --status completed --limit 50 --offset 0
 tend msg cancel req_... # queued requests only
+tend msg cancel req_... --host mini # sent to a Fleet host, while unread
+tend msg cancel req_... --duplicate-of req_... # also one typed but never started
 tend msg send peer "retry with write access" --withdraw req_...  # replaces req_...
 tend msg withdraw req_...  # gave up on it: its late reply will not wake you
 ```

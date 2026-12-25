@@ -43,6 +43,10 @@ pub struct Server {
     /// Owner attestations ([`Self::with_owner_trust`]); `None` refuses them.
     pub(super) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
     pub(super) spent_attestations: Arc<crate::owner_attestation::person::SpentIds>,
+    /// When this daemon came up: hook events before it may be missing.
+    pub(super) started_at: time::OffsetDateTime,
+    /// Where hooks leave events this daemon did not take.
+    pub(super) hook_spool: Option<PathBuf>,
     pub(super) handler_limit: usize,
     pub(super) endpoint_check: Duration,
 }
@@ -51,6 +55,8 @@ impl Server {
     /// The shared state one connection handler gets.
     fn dispatch_ctx(&self) -> super::dispatch::ServerCtx {
         super::dispatch::ServerCtx {
+            started_at: self.started_at,
+            hook_spool: self.hook_spool.clone(),
             store: self.store.clone(),
             backend: self.backend.clone(),
             backends: self.backends.clone(),
@@ -124,6 +130,8 @@ impl Server {
             spent_attestations: Arc::new(crate::owner_attestation::person::SpentIds::new(
                 time::OffsetDateTime::now_utc(),
             )),
+            started_at: time::OffsetDateTime::now_utc(),
+            hook_spool: crate::hook_spool::default_spool_file(),
             handler_limit: MAX_INFLIGHT_HANDLERS,
             endpoint_check: ENDPOINT_CHECK_INTERVAL,
         }

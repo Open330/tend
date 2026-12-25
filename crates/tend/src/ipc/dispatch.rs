@@ -25,6 +25,10 @@ mod workers;
 /// The daemon state every request handler can reach. One per connection,
 /// cloned from the `Server` when the connection is accepted.
 pub(super) struct ServerCtx {
+    /// When this daemon came up: hook events before it may be missing.
+    pub(super) started_at: time::OffsetDateTime,
+    /// Where hooks leave events this daemon did not take.
+    pub(super) hook_spool: Option<PathBuf>,
     pub(super) store: SharedStore,
     pub(super) backend: SharedBackend,
     pub(super) backends: Vec<SharedBackend>,
