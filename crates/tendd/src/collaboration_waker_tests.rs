@@ -4173,15 +4173,23 @@ async fn a_reply_wake_waits_for_the_persons_draft() {
 #[tokio::test]
 async fn an_errored_sender_is_told_of_an_external_question() {
     use tend::collaboration::Participant;
-    let fixture = errored_primary(time::Duration::minutes(2)).await;
+    let mut fixture = errored_primary(time::Duration::minutes(2)).await;
     let endpoint = Participant::external("dots", "eng-1");
-    let mailbox = &fixture.mailbox;
+    let contract = serde_json::json!({
+        "version": 1,
+        "task_id": "task-1",
+        "objective": "do it",
+        "acceptance_criteria": ["it is done"],
+    });
+    let mailbox = fixture.mailbox.clone();
     let request = mailbox
         .external_dispatch(
             fixture.recipient.clone(),
             endpoint.clone(),
             NewRequest {
+                kind: RequestKind::Task,
                 body: "assignment".into(),
+                task_contract: Some(serde_json::from_value(contract).unwrap()),
                 expects_reply: true,
                 ..NewRequest::default()
             },
@@ -4209,7 +4217,15 @@ async fn an_errored_sender_is_told_of_an_external_question() {
         .await
         .unwrap();
 
-    *fixture.screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed");
+    // The draft appears after the reservation, which is then given back.
+    let screen = fixture.screen.clone();
+    fixture.backend = Arc::new(ChangesAtLastCheck {
+        inner: fixture.backend.clone(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        act: Box::new(move || {
+            *screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed");
+        }),
+    });
     fixture.scan().await;
     assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
 

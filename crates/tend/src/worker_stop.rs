@@ -258,48 +258,76 @@ pub fn read_idle_prompt(raw: &str, kind: AgentKind) -> IdlePrompt {
     }
 }
 
-/// Whether text a person typed is plainly in the prompt of the raw capture
+/// Whether text a person typed is on screen in the prompt of the raw capture
 /// `raw`. A placeholder or a suggested prompt is not: it is drawn dim, with at
 /// most the character under the cursor inverted.
+///
+/// Read on its own, not from [`read_idle_prompt`]: that one proves a prompt
+/// empty and gives up on anything it does not know, where text would be missed.
 #[must_use]
 pub fn draft_typed(raw: &str, kind: AgentKind) -> bool {
-    if read_idle_prompt(raw, kind) != IdlePrompt::Draft {
-        return false;
-    }
     let screen = crate::screen::strip_ansi(raw);
     let lines: Vec<&str> = screen.lines().collect();
-    let rows = if kind == AgentKind::Codex {
-        let Some(at) = lines.iter().rposition(|line| line.starts_with('›')) else {
-            return false;
-        };
-        at..at + 1
-    } else {
-        let is_rule = |line: &str| line.chars().count() >= 5 && line.chars().all(|c| c == '─');
-        let mut rules = (0..lines.len())
-            .rev()
-            .filter(|&at| is_rule(lines[at].trim()));
-        let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
-            return false;
-        };
-        top + 1..bottom
+    let blank = |at: usize| lines[at].trim_matches(['›', '❯', ' ', '\u{a0}']).is_empty();
+    let rows = match kind {
+        AgentKind::ClaudeCode => {
+            let is_rule = |line: &str| line.chars().count() >= 5 && line.chars().all(|c| c == '─');
+            let mut rules = (0..lines.len())
+                .rev()
+                .filter(|&at| is_rule(lines[at].trim()));
+            let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
+                return false;
+            };
+            // `!` is the prompt's shell mode.
+            let prompt = lines[top + 1..bottom]
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .is_some_and(|line| line.starts_with(['❯', '!']));
+            if !prompt {
+                return false;
+            }
+            top + 1..bottom
+        }
+        AgentKind::Codex => {
+            let Some(at) = lines.iter().rposition(|line| line.starts_with('›')) else {
+                return false;
+            };
+            // An empty composer shows its placeholder there. A blank first
+            // line may start a draft that goes on right below it.
+            let end = if blank(at) {
+                (at + 1..lines.len()).find(|&row| blank(row))
+            } else {
+                Some(at + 1)
+            };
+            at..end.unwrap_or(lines.len())
+        }
+        _ => return false,
     };
-    plain_text_rows(raw)
+    typed_rows(raw)
         .get(rows)
         .is_some_and(|rows| rows.contains(&true))
 }
 
-/// For each line of `raw`, whether it shows a character, beside the prompt
-/// glyphs, that is neither dim nor inverted. Attributes carry over from line
-/// to line, as tmux writes them.
-fn plain_text_rows(raw: &str) -> Vec<bool> {
+/// For each line of `raw`, whether it shows typed text beside the prompt
+/// glyphs: a character that is not dim, or one under the inverted cursor with
+/// no dim text beside it. Attributes carry over from line to line, as tmux
+/// writes them.
+fn typed_rows(raw: &str) -> Vec<bool> {
     let (mut dim, mut inverse) = (false, false);
     raw.lines()
         .map(|line| {
-            let mut plain = false;
+            let (mut plain, mut under_cursor, mut faint) = (false, false, false);
             let mut chars = line.chars();
             while let Some(c) = chars.next() {
                 if c != '\u{1b}' {
-                    plain |= !(dim || inverse || c.is_whitespace() || c == '❯' || c == '›');
+                    if !(c.is_whitespace() || c == '❯' || c == '›') {
+                        match (dim, inverse) {
+                            (true, _) => faint = true,
+                            (false, true) => under_cursor = true,
+                            (false, false) => plain = true,
+                        }
+                    }
                     continue;
                 }
                 match chars.next() {
@@ -320,7 +348,7 @@ fn plain_text_rows(raw: &str) -> Vec<bool> {
                     _ => {}
                 }
             }
-            plain
+            plain || under_cursor && !faint
         })
         .collect()
 }
@@ -476,6 +504,10 @@ mod tests {
             "\u{1b}[2m❯ \u{1b}[0mhalf typed",
             "\u{1b}[38;2;2;2;2m❯ half typed\u{1b}[39m",
             "❯ first line\n  second line",
+            "❯ \n  second line",
+            "❯ \u{1b}[7mx\u{1b}[0m",
+            "❯ why does esc to interrupt appear?",
+            "! ls",
         ] {
             assert!(
                 draft_typed(&claude(typed), AgentKind::ClaudeCode),
@@ -499,6 +531,18 @@ mod tests {
             &codex("› \u{1b}[2mSome new hint\u{1b}[0m"),
             AgentKind::Codex
         ));
+        for typed in ["› Write tests", "› \n  second line"] {
+            assert!(draft_typed(&codex(typed), AgentKind::Codex), "{typed:?}");
+        }
+        for not_typed in ["› ", "› \u{1b}[2mWrite tests\u{1b}[0m"] {
+            assert!(
+                !draft_typed(&codex(not_typed), AgentKind::Codex),
+                "{not_typed:?}"
+            );
+        }
+        // A custom status line hides every known prompt mark.
+        let custom = claude("❯ half typed").replace("⏵⏵ auto mode on", "~/repo · 42%");
+        assert!(draft_typed(&custom, AgentKind::ClaudeCode));
         assert!(!draft_typed("$ ls\n", AgentKind::ClaudeCode));
     }
 
