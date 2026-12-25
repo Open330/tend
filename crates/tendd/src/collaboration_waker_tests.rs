@@ -3947,6 +3947,118 @@ async fn a_primary_stopped_on_an_error_is_left_alone_unless_it_waits_empty() {
     );
 }
 
+/// Runs `act` once, right before the screen is read for the third time: the
+/// first check reads it twice, so this lands after the reservation, inside
+/// the last check before typing.
+struct ChangesAtLastCheck {
+    inner: tend::SharedBackend,
+    reads: std::sync::atomic::AtomicUsize,
+    act: Box<dyn Fn() + Send + Sync>,
+}
+
+impl tend::backend::PaneBackend for ChangesAtLastCheck {
+    fn kind(&self) -> tend::backend::HostKind {
+        self.inner.kind()
+    }
+    fn list_panes(&self) -> Vec<PaneInfo> {
+        self.inner.list_panes()
+    }
+    fn resolve_pane(&self, pane_id: &str) -> Option<PaneInfo> {
+        self.inner.resolve_pane(pane_id)
+    }
+    fn capture_pane(&self, pane_id: &str) -> Option<String> {
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+            (self.act)();
+        }
+        self.inner.capture_pane(pane_id)
+    }
+    fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
+        self.inner.pane_pid_map()
+    }
+    fn current_pane(&self) -> Option<String> {
+        None
+    }
+    fn focus_pane(&self, _pane_id: &str) -> bool {
+        false
+    }
+    fn send_text(&self, pane_id: &str, text: &str) -> bool {
+        self.inner.send_text(pane_id, text)
+    }
+    fn caps(&self) -> tend::backend::BackendCaps {
+        self.inner.caps()
+    }
+}
+
+/// Between the reservation and typing, the person starts a draft, or a turn
+/// runs and fails anew: nothing is typed and the one pointer is given back.
+#[tokio::test]
+async fn an_errored_primary_that_changes_at_the_last_check_keeps_its_pointer() {
+    for new_error in [false, true] {
+        let mut fixture = errored_primary(time::Duration::minutes(2)).await;
+        let (store, screen) = (fixture.store.clone(), fixture.screen.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let changing = Arc::new(ChangesAtLastCheck {
+            inner: fixture.backend.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            act: Box::new(move || {
+                if new_error {
+                    runtime.block_on(async {
+                        store
+                            .apply(&AgentEvent::PromptSubmitted {
+                                id: human_id(),
+                                prompt: "try again".into(),
+                                at: OffsetDateTime::now_utc(),
+                            })
+                            .await;
+                        store.apply(&turn_failed(time::Duration::ZERO)).await;
+                    });
+                } else {
+                    *screen.lock().unwrap() = CLAUDE_STOPPED_ON_ERROR.replace("❯ ", "❯ half typed");
+                }
+            }),
+        });
+        fixture.backend = changing.clone();
+        let request = fixture.send(true).await;
+        fixture.scan().await;
+        assert!(
+            changing.reads.load(std::sync::atomic::Ordering::SeqCst) > 2,
+            "the first check passed"
+        );
+        assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
+        let request = fixture
+            .mailbox
+            .peek_for(&fixture.recipient, &request.id)
+            .await
+            .unwrap();
+        assert!(request.notified_at.is_none(), "new error: {new_error}");
+        assert!(request.turn_offer.unwrap().typed_wake_at.is_none());
+    }
+}
+
+/// One pane id can exist on two servers, and two sessions can claim one pane:
+/// the errored session has to be the only live row on the very endpoint.
+#[tokio::test]
+async fn an_errored_primary_is_the_only_row_on_its_endpoint() {
+    use tend::collaboration::turn_offer::PointerHoldReason;
+    let fixture = errored_primary(time::Duration::minutes(2)).await;
+    let ours = fixture.store.by_pane("%2").await.remove(0);
+    let mut moved = ours.clone();
+    moved.tmux_socket = Some("elsewhere".into());
+    let mut other = ours.clone();
+    other.session_id = "other".into();
+
+    assert_eq!(
+        errored_since(std::slice::from_ref(&ours), &fixture.recipient),
+        Ok(ours.state_entered_at)
+    );
+    for rows in [vec![moved, other.clone()], vec![ours, other], vec![]] {
+        assert_eq!(
+            errored_since(&rows, &fixture.recipient),
+            Err(PointerHoldReason::OccupantChanged)
+        );
+    }
+}
+
 /// The pointer's reservation keeps the session's own hook from offering the
 /// same request right after it was typed.
 #[tokio::test]
