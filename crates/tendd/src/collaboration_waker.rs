@@ -1101,7 +1101,7 @@ pub(super) async fn deliver_full_collaboration_request(
     deliver_full_collaboration_request_bound(
         collaboration,
         recipient,
-        (None, &tend::Store::new()),
+        (None, &*tend::Store::shared()),
         pending,
         backends,
         quiet,
