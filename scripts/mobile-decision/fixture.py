@@ -142,13 +142,18 @@ def exercise(owner, port, token, review, command):
                         with lock:
                             passed += 1
                         checked.set()
-                self.send_response(response.status)
-                for k, v in response.getheaders():
-                    if k.lower() not in ("connection", "transfer-encoding", "content-length"):
-                        self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(response.status)
+                    for k, v in response.getheaders():
+                        if k.lower() not in ("connection", "transfer-encoding", "content-length"):
+                            self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The browser left (a reload drops what it was loading):
+                    # not the server's fault. What matters is checked below.
+                    self.close_connection = True
             finally:
                 conn.close()
 
