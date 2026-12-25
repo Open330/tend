@@ -650,8 +650,8 @@ async fn events(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
                 [one] => one.clone(),
                 [] => {
                     return Err(refuse(
-                        StatusCode::UNAUTHORIZED,
-                        "you have no open engagement",
+                        StatusCode::CONFLICT,
+                        "you are connected, but have no open engagement: the owner has not given you work yet. Nothing is wrong with your sign-in; the owner opens one in Tend, or an agent there asks for you by @name",
                     ))
                 }
                 many => {

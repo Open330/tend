@@ -28,8 +28,8 @@
 //!   it.
 use super::{
     subject_check::{self, GoneCause, Purpose, SubjectInputs, Verdict},
-    CollaborationError, CollaborationRequest, CollaborationStore, RequestKind, RequestRetirement,
-    RequestStatus, WorkMode,
+    CollaborationError, CollaborationProvenance, CollaborationRequest, CollaborationStore,
+    NewRequest, Participant, RequestKind, RequestRetirement, RequestStatus, WorkMode,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,12 @@ pub const HOLD_LIST_CAPABILITY: &str = "collaboration_hold_list_v1";
 
 /// Most reviews one list carries; the counts cover every stale hold.
 const MAX_LISTED: usize = 20;
+
+/// How long a session that took a follow-up must have been idle before the
+/// follow-up's reservation stops holding back the person's next one.
+const RESTED_AFTER: time::Duration = time::Duration::minutes(1);
+/// Most rested follow-ups one send passes.
+const MAX_RESTED: usize = 32;
 
 /// What to do when the recipient is not there and Tend still cannot tell:
 /// waiting alone may never settle it (`subject_check::present_state`).
@@ -265,6 +271,59 @@ pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
 /// Whether legacy age-based expiry must leave `request` alone.
 pub(super) fn is_execute_hold(request: &CollaborationRequest) -> bool {
     is_hold(request)
+}
+
+/// The person's own words to a session, naming no files: a follow-up from
+/// the operator console under a dispatch id. Its reservation is the whole
+/// checkout only because nobody said which files it is about.
+fn is_pathless_follow_up(
+    console: bool,
+    dispatch_id: Option<&String>,
+    kind: RequestKind,
+    work_mode: WorkMode,
+    paths: &[String],
+) -> bool {
+    console
+        && dispatch_id.is_some()
+        && kind == RequestKind::Task
+        && work_mode == WorkMode::Execute
+        && paths.iter().all(|path| path.trim().is_empty())
+}
+
+/// Whether `held` is such a follow-up that its session took and is no
+/// longer working on: positively idle for [`RESTED_AFTER`], with nothing
+/// left running or handed on. An agent often answers the person in its pane
+/// and never files a reply, so the row alone stays open for good. Anything
+/// else (working, waiting on a prompt, stopped on a cap or an error, gone,
+/// or not known) keeps holding.
+fn rested(
+    held: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+    agents: &[crate::Agent],
+    now: OffsetDateTime,
+) -> bool {
+    is_pathless_follow_up(
+        held.from.console,
+        held.dispatch_id.as_ref(),
+        held.kind,
+        held.work_mode,
+        &held.paths,
+    ) && held.status == RequestStatus::Claimed
+        && held.wake_delivery.is_none()
+        && super::recovery::exact_agent(&held.to, agents).is_some_and(|agent| {
+            agent.state == crate::AgentState::Idle
+                // The field, not the accessor: that hides it behind a question.
+                && agent.background.is_none_or(|work| work.is_empty())
+                && now - agent.state_entered_at >= RESTED_AFTER
+                && held
+                    .claimed_at
+                    .is_some_and(|at| now - at >= RESTED_AFTER)
+        })
+        && !super::turn_offer::progress_reported_recently(held, now)
+        && !super::turn_offer::waits_on_own_request(requests.values(), &held.to, held.claimed_at)
+        && descendants(held, requests)
+            .iter()
+            .all(|child| child.status.is_terminal() || child.to.console)
 }
 
 fn judge_holder(
@@ -525,6 +584,60 @@ impl CollaborationStore {
             bindings: &bindings,
         };
         review(request, requests, &inputs, &facts, now)
+    }
+
+    /// [`Self::create_from_pane`], where the person's follow-up is not held
+    /// back by an earlier follow-up of theirs whose session is at rest
+    /// ([`rested`]). Judged only after a refusal names that holder; every
+    /// other holder, and every other sender, is refused as before.
+    #[allow(clippy::too_many_arguments)] // `create_from_pane`'s, and the registry
+    pub(crate) async fn create_past_rested(
+        &self,
+        registry: &crate::state::Store,
+        from: Participant,
+        to: Participant,
+        mut input: NewRequest,
+        provenance: Option<CollaborationProvenance>,
+        sender_work: Option<(String, String)>,
+        source_wait_since: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let follow_up = is_pathless_follow_up(
+            from.console,
+            input.dispatch_id.as_ref(),
+            input.kind,
+            input.work_mode,
+            &input.paths,
+        );
+        loop {
+            let created = Box::pin(self.create_from_pane(
+                from.clone(),
+                to.clone(),
+                input.clone(),
+                provenance.clone(),
+                sender_work.clone(),
+                source_wait_since,
+            ))
+            .await;
+            let Err(CollaborationError::PathOverlap { request_id, .. }) = &created else {
+                return created;
+            };
+            if !follow_up
+                || input.rested_holds.len() >= MAX_RESTED
+                || input.rested_holds.contains(request_id)
+                || !self.is_rested(request_id, registry).await
+            {
+                return created;
+            }
+            input.rested_holds.push(request_id.clone());
+        }
+    }
+
+    async fn is_rested(&self, request_id: &str, registry: &crate::state::Store) -> bool {
+        let agents = registry.hold().await.agents();
+        let requests = self.requests.read().await;
+        requests
+            .get(request_id)
+            .is_some_and(|held| rested(held, &requests, &agents, OffsetDateTime::now_utc()))
     }
 
     /// Review one open execute reservation (read-only).
@@ -1194,6 +1307,133 @@ mod tests {
             .unwrap();
         assert_eq!(late.status, RequestStatus::Cancelled);
         assert_eq!(late.late_replies.len(), 1);
+    }
+
+    /// The person's follow-up to `to`, as a paired device's reaches the
+    /// host: from the console, under a dispatch id, naming no files.
+    async fn follow_up(
+        store: &CollaborationStore,
+        registry: &crate::state::Store,
+        to: &Participant,
+        id: &str,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let console = Participant::console(to.room.clone());
+        let input = NewRequest {
+            dispatch_id: Some(id.into()),
+            ..task()
+        };
+        store
+            .create_past_rested(registry, console, to.clone(), input, None, None, None)
+            .await
+    }
+
+    /// `holder`'s session on this host, idle since `ago`.
+    async fn idle_since(ago: time::Duration) -> crate::state::Store {
+        let registry = gone();
+        resume(&registry, "holder").await;
+        registry
+            .apply(&AgentEvent::TurnStopped {
+                id: AgentId {
+                    kind: AgentKind::Codex,
+                    session_id: "holder".into(),
+                    surface: None,
+                    pane: Some("%42".into()),
+                    tmux_socket: Some("default".into()),
+                    cwd: None,
+                },
+                response: None,
+                recap: None,
+                ai_title: None,
+                last_input: None,
+                background: None,
+                idle_confirmed: false,
+                at: OffsetDateTime::now_utc() - ago,
+            })
+            .await;
+        registry
+    }
+
+    /// A command from the phone waited out its six hours behind one a
+    /// session had finished days before, answered in its pane, and never
+    /// replied to.
+    #[tokio::test]
+    async fn a_rested_follow_up_does_not_hold_back_the_persons_next_one() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let rested = idle_since(time::Duration::minutes(5)).await;
+        let held = follow_up(&store, &rested, &holder, "first").await.unwrap();
+        let refused = |result: Result<CollaborationRequest, CollaborationError>| {
+            assert!(
+                matches!(&result, Err(CollaborationError::PathOverlap { request_id, .. })
+                    if *request_id == held.id),
+                "{result:?}"
+            );
+        };
+        // Not taken yet.
+        refused(follow_up(&store, &rested, &writer, "next").await);
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        // Taken just now.
+        refused(follow_up(&store, &rested, &writer, "next").await);
+        let mut row = get(&store, &held.id).await;
+        row.claimed_at = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
+        store.commit_request_rows(&[row.clone()]).await.unwrap();
+
+        // Not positively at rest: gone, or idle only for a moment.
+        refused(follow_up(&store, &gone(), &writer, "next").await);
+        let just_now = idle_since(time::Duration::ZERO).await;
+        refused(follow_up(&store, &just_now, &writer, "next").await);
+        // Files were named, or an agent sent it: a real reservation.
+        for change in [
+            (|row: &mut CollaborationRequest| row.paths = vec!["src".into()])
+                as fn(&mut CollaborationRequest),
+            |row| row.dispatch_id = None,
+            |row| row.from.console = false,
+            |row| row.wake_delivery = Some(WakeDeliveryState::Prepared),
+        ] {
+            let mut other = row.clone();
+            change(&mut other);
+            store.commit_request_rows(&[other]).await.unwrap();
+            refused(follow_up(&store, &rested, &writer, "next").await);
+        }
+        // Work it handed on is still open.
+        let mut child = row.clone();
+        child.id = "child".into();
+        child.from = holder.clone();
+        child.to = agent("%50", "child", &fx.home);
+        child.parent_request_id = Some(held.id.clone());
+        child.allow_path_overlap = true;
+        child.execute_scope = None;
+        child.dispatch_id = None;
+        child.status = RequestStatus::Queued;
+        store
+            .commit_request_rows(&[row.clone(), child.clone()])
+            .await
+            .unwrap();
+        refused(follow_up(&store, &rested, &writer, "next").await);
+        child.status = RequestStatus::Completed;
+        child.expects_reply = false;
+        store.commit_request_rows(&[child]).await.unwrap();
+
+        // Other senders wait on it as before; the person's next does not.
+        let lead = agent("%1", "lead", &fx.repo);
+        let from_agent = store
+            .create_past_rested(&rested, lead, writer.clone(), task(), None, None, None)
+            .await;
+        refused(from_agent);
+        let next = follow_up(&store, &rested, &writer, "next").await.unwrap();
+        assert_eq!(next.to.agent_session_id, "writer");
+        // Its own reservation is untouched, and the new one holds.
+        assert_eq!(get(&store, &held.id).await, row);
+        let third = agent("%44", "third", &fx.repo);
+        assert!(matches!(
+            follow_up(&store, &rested, &third, "third").await,
+            Err(CollaborationError::PathOverlap { request_id, .. }) if request_id == next.id
+        ));
+        // The same follow-up again is the same request.
+        let again = follow_up(&store, &rested, &writer, "next").await.unwrap();
+        assert_eq!(again.id, next.id);
     }
 
     #[tokio::test]

@@ -29,6 +29,12 @@
 //! completes when it is claimed, before any edit is made. An execute request
 //! whose recipient has no known working directory cannot be checked and is
 //! refused the same way.
+//!
+//! One exception, judged by the daemon before it reserves
+//! ([`super::CollaborationStore::create_past_rested`]): a pathless follow-up
+//! from the person does not wait on another such follow-up whose session is
+//! at rest. The stored reservation stays and holds again for everyone once
+//! that session works.
 
 use super::{CollaborationError, CollaborationRequest, NewRequest, Participant, WorkMode};
 use std::path::{Component, Path, PathBuf};
@@ -56,7 +62,14 @@ pub(super) fn reserve<'a>(
     }
     let home = home();
     let scope = scope_for(to, &input.paths, home.as_deref())?;
-    check(open, &to.agent_session_id, &scope, None, home.as_deref())?;
+    check(
+        open.into_iter()
+            .filter(|held| !input.rested_holds.contains(&held.id)),
+        &to.agent_session_id,
+        &scope,
+        None,
+        home.as_deref(),
+    )?;
     Ok(Some(scope))
 }
 

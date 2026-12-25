@@ -4655,6 +4655,7 @@ mod tests {
                             links: vec!["https://private.invalid/review".to_string()],
                             withdraw_reply_wakes: Vec::new(),
                             recipient_slot: None,
+                            rested_holds: Vec::new(),
                             external_expires_at: None,
                         },
                     )
@@ -4694,6 +4695,7 @@ mod tests {
                         links: Vec::new(),
                         withdraw_reply_wakes: Vec::new(),
                         recipient_slot: None,
+                        rested_holds: Vec::new(),
                         external_expires_at: None,
                     },
                 )

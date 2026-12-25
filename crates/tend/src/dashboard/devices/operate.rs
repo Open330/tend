@@ -496,6 +496,23 @@ pub(super) fn agent_pane<'a>(
 /// Releases a device's capture slot when the capture ends.
 struct Slot<'a>(&'a super::Devices, String);
 
+/// How long a read waits for the same device's earlier ones. An assistant
+/// asks about several agents at once; refusing all but one made it read
+/// nothing of the rest.
+const CAPTURE_TURN_WAIT: Duration = Duration::from_secs(15);
+
+/// This device's capture slot, once its earlier reads are done.
+async fn capture_slot<'a>(devices: &'a super::Devices, device: &str) -> Option<Slot<'a>> {
+    let until = tokio::time::Instant::now() + CAPTURE_TURN_WAIT;
+    while !devices.begin_capture(device) {
+        if tokio::time::Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Some(Slot(devices, device.to_owned()))
+}
+
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.end_capture(&self.1);
@@ -585,11 +602,7 @@ async fn capture_for(
     ))?;
     let kind = crate::backend::pane_id_host_kind(&pane.pane_id).ok_or_else(not_found)?;
     let key = crate::topology::PaneKey::from_pane(kind, pane);
-    let Some(_slot) = state
-        .devices
-        .begin_capture(&device.id)
-        .then(|| Slot(&state.devices, device.id.clone()))
-    else {
+    let Some(_slot) = capture_slot(&state.devices, &device.id).await else {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "this device is already reading output; try again in a moment".into(),

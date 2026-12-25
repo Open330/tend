@@ -2258,6 +2258,11 @@ pub struct NewRequest {
     /// from a client.
     #[serde(skip)]
     pub recipient_slot: Option<RecipientSlot>,
+    /// Open follow-ups from the person whose sessions are at rest, set by the
+    /// daemon ([`CollaborationStore::create_past_rested`]); their
+    /// reservations do not hold back this one. Never read from a client.
+    #[serde(skip)]
+    pub rested_holds: Vec<String>,
     /// The engagement expiry an external dispatch must not outlive, threaded by
     /// [`CollaborationStore::external_dispatch`] so the deadline is rechecked
     /// under the store transaction lock in `create` (a dispatch that waited on
@@ -2320,6 +2325,7 @@ impl Default for NewRequest {
             links: Vec::new(),
             withdraw_reply_wakes: Vec::new(),
             recipient_slot: None,
+            rested_holds: Vec::new(),
             external_expires_at: None,
             task_contract: None,
             supersedes_request_id: None,

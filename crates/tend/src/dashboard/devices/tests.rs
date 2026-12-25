@@ -1389,6 +1389,38 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     );
 }
 
+/// An assistant that asks about several agents at once reads them all, one
+/// after another; it used to get `429` for all but the first.
+#[tokio::test]
+async fn a_capture_waits_for_the_same_devices_earlier_one() {
+    let (runtime, asked) = fleet_with_an_agent().await;
+    let state = state(Some(TOKEN)).with_fleet(Some(runtime));
+    let app = router(state.clone());
+    let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    assert!(state.devices.begin_capture(&device), "one is in flight");
+    let waiting = tokio::spawn({
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/device/capture",
+                Some(&token),
+                Some(json!({"host": "mini", "session_id": "s-agent"})),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    assert!(asked.lock().unwrap().is_empty(), "still one at a time");
+    state.devices.end_capture(&device);
+    let (status, out) = waiting.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert!(state.devices.begin_capture(&device), "and gave it back");
+}
+
 #[test]
 fn capture_tails_are_bounded_in_lines_and_bytes() {
     let long = vec!["é".repeat(20_000); 10].join(

@@ -349,7 +349,9 @@ impl Client {
         Result<CollaborationRequest, (collaboration::refusal::SendRefusal, String)>,
         RuntimeError,
     > {
-        let resp = self.call(req).await?;
+        let resp = self
+            .call_with_timeout(req, crate::ipc::MAILBOX_SEND_TIMEOUT)
+            .await?;
         if !resp["ok"].as_bool().unwrap_or(false) {
             // A daemon that predates `error_code` is read by the exact start
             // of its own message.

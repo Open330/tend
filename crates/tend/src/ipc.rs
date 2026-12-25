@@ -132,6 +132,12 @@ const fn mux_snapshot_only_missing() -> bool {
 /// wedged or half-dead daemon.
 const CLIENT_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A mailbox send on behalf of another host. The daemon looks its panes up
+/// before it stores the request, which on a loaded host takes longer than an
+/// ordinary call; giving up first leaves the sender not knowing whether it
+/// landed. Kept under the 20 s the sending host waits.
+const MAILBOX_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Default observed-idle time past which a worker is flagged as long idle.
 pub const DEFAULT_WORKER_IDLE_SECS: u64 = 24 * 60 * 60;
 
