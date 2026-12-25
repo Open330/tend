@@ -290,11 +290,13 @@ final class QACommandHandler {
     private func pressMenuItem(path: [String], pid: pid_t) throws {
         let application = AXUIElementCreateApplication(pid)
         var menuBarValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
+        let read = AXUIElementCopyAttributeValue(
             application,
             kAXMenuBarAttribute as CFString,
             &menuBarValue
-        ) == .success, let menuBarValue else {
+        )
+        guard read == .success, let menuBarValue else {
+            if read == .apiDisabled { throw QAHelperError.tendNotAllowed }
             throw QAHelperError.menuItemNotFound(path.joined(separator: " > "))
         }
         // swiftlint:disable:next force_cast
@@ -409,13 +411,13 @@ final class QACommandHandler {
     ) throws {
         let application = AXUIElementCreateApplication(pid)
         var windowsValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
+        let read = AXUIElementCopyAttributeValue(
             application,
             kAXWindowsAttribute as CFString,
             &windowsValue
-        ) == .success,
-            let windows = windowsValue as? [AXUIElement]
-        else {
+        )
+        guard read == .success, let windows = windowsValue as? [AXUIElement] else {
+            if read == .apiDisabled { throw QAHelperError.tendNotAllowed }
             throw QAHelperError.tendWindowNotFound
         }
 
@@ -586,6 +588,10 @@ final class QACommandHandler {
 private enum QAHelperError: LocalizedError {
     case tendNotRunning
     case tendWindowNotFound
+    /// Accessibility is on for the helper, yet Tend itself refuses it: from
+    /// macOS 27.3 the person also picks which apps it may control, and
+    /// `AXIsProcessTrusted()` does not tell.
+    case tendNotAllowed
     case tendActivationFailed
     case pngEncodingFailed
     case captureTooLarge
@@ -598,6 +604,7 @@ private enum QAHelperError: LocalizedError {
         switch self {
         case .tendNotRunning: "Tend is not running"
         case .tendWindowNotFound: "No onscreen Tend window was found"
+        case .tendNotAllowed: "macOS does not let Tend QA Helper control Tend. In System Settings, Privacy & Security, Accessibility, allow it for the Tend app too"
         case .tendActivationFailed: "Tend could not be activated"
         case .menuItemNotFound(let path): "menu item not found: \(path)"
         case .pngEncodingFailed: "The captured image could not be encoded as PNG"
