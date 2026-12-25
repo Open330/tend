@@ -433,8 +433,8 @@ func humanReceiptsAreWrittenOnlyWhenTheyChange() throws {
 
 @Test("Open System Settings links to Tend's own notification page")
 func notificationSettingsLinkNamesTheApp() {
-    #expect(TendNotificationSettings.url(bundleID: "dev.tend.mac").absoluteString
+    #expect(TendSystemNotificationPage.url(bundleID: "dev.tend.mac").absoluteString
         == "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=dev.tend.mac")
-    #expect(TendNotificationSettings.url(bundleID: nil).absoluteString
+    #expect(TendSystemNotificationPage.url(bundleID: nil).absoluteString
         == "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
 }

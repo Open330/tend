@@ -228,7 +228,7 @@ struct TendAppNotificationsSection: View {
                     .foregroundStyle(.orange)
                 Spacer()
                 Button("Open System Settings") {
-                    NSWorkspace.shared.open(TendNotificationSettings.url())
+                    NSWorkspace.shared.open(TendSystemNotificationPage.url())
                 }
                 .buttonStyle(.tendSecondary)
             }
@@ -238,7 +238,7 @@ struct TendAppNotificationsSection: View {
 
 /// Tend's own page in System Settings › Notifications. Without the bundle id
 /// the link opens the list of every app.
-enum TendNotificationSettings {
+enum TendSystemNotificationPage {
     static func url(bundleID: String? = Bundle.main.bundleIdentifier) -> URL {
         var link = URLComponents()
         link.scheme = "x-apple.systempreferences"
