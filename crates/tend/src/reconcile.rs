@@ -1416,8 +1416,19 @@ mod tests {
             pane: Some(pane.into()),
             ..sample_candidate(&socket, pane, false)
         };
-        let settle = || std::thread::sleep(Duration::from_millis(300));
-        settle();
+        // A slow machine draws a shell's first prompt late, which would read
+        // as output of the quiet pane.
+        let shows = |pane: &str, wanted: &dyn Fn(&str) -> bool| {
+            for _ in 0..100 {
+                if wanted(&run(&["capture-pane", "-p", "-t", pane])) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("pane {pane} never showed what the test waits for");
+        };
+        shows(&quiet, &|screen| !screen.is_empty());
+        shows(&busy, &|screen| !screen.is_empty());
         let before = tmux_pane_output_fingerprint(&candidate(&quiet)).expect("quiet pane reads");
         let busy_before = tmux_pane_output_fingerprint(&candidate(&busy)).expect("busy pane reads");
         run(&[
@@ -1427,7 +1438,7 @@ mod tests {
             "echo sibling-output-$((40+2))",
             "Enter",
         ]);
-        settle();
+        shows(&busy, &|screen| screen.contains("sibling-output-42"));
         assert_eq!(
             tmux_pane_output_fingerprint(&candidate(&quiet)),
             Some(before),

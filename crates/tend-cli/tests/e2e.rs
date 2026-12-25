@@ -670,8 +670,11 @@ fn daemon_lifecycle_commands_round_trip() {
         .expect("run daemon restart");
     assert!(
         restart.status.success(),
-        "{}",
-        String::from_utf8_lossy(&restart.stderr)
+        "daemon restart: {}\nstdout: {}\nstderr: {}{}",
+        restart.status,
+        String::from_utf8_lossy(&restart.stdout),
+        String::from_utf8_lossy(&restart.stderr),
+        log_tail(Some(&daemon.config.with_file_name("tendd.stderr")))
     );
     assert!(String::from_utf8_lossy(&restart.stdout).contains("generation: 1"));
     let (second_boot, second_generation) = boot_id(&daemon);
