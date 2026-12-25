@@ -664,6 +664,28 @@ dialog.share-dialog form, dialog.share-dialog section { display: grid; gap: 8px;
 dialog.share-dialog input, dialog.share-dialog select { height: 26px; border: 1px solid var(--input-border); border-radius: var(--control-radius); background: var(--input-background); color: var(--text); padding: 0 6px; }
 dialog.share-dialog button { justify-self: start; height: var(--button-height); padding: 0 10px; border-radius: var(--button-radius); border: 1px solid var(--input-border); background: transparent; color: var(--text); cursor: pointer; }
 dialog.share-dialog ul { margin: 0; padding-left: 18px; }
+dialog.share-dialog form[hidden], dialog.share-dialog label[hidden] { display: none; }
+dialog.share-dialog textarea { border: 1px solid var(--input-border); border-radius: var(--control-radius); background: var(--input-background); color: var(--text); padding: 4px 6px; font: inherit; resize: vertical; }
+dialog.share-dialog :is(p, h3, h4) { margin: 0; overflow-wrap: anywhere; }
+dialog.share-dialog h3 { font-size: var(--size-inspector-title); font-weight: 600; }
+dialog.share-dialog h4 { font-size: var(--size-body); font-weight: 600; }
+dialog.share-dialog > section { padding-top: 12px; border-top: 1px solid var(--border); }
+dialog.share-dialog > section[hidden] { display: none; }
+dialog.share-dialog button:hover:not(:disabled) { background: var(--hover); }
+dialog.share-dialog button:disabled { opacity: .45; cursor: default; }
+dialog.share-dialog button.primary { background: var(--accent); border-color: rgba(0, 0, 0, .08); color: #fff; font-weight: 600; }
+dialog.share-dialog button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 90%, transparent); }
+/* What just happened stays in view: the dialog is longer than the screen. */
+dialog.share-dialog .share-message { position: sticky; top: -8px; z-index: 1; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--panel); }
+dialog.share-dialog .share-message:empty { display: none; }
+.access-external, .access-devices { display: grid; gap: 8px; }
+.access-external .share-row, .access-devices .share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.access-external .share-row p, .access-devices .share-row p { flex: 1 1 220px; min-width: 0; }
+.access-external-engagements { display: grid; gap: 6px; }
+.access-external-engagements .line-buttons { display: inline-flex; gap: 6px; margin-left: 6px; vertical-align: middle; }
+.access-external-engagements li > p { margin-top: 2px; color: var(--text-secondary); font-size: var(--size-detail); }
+.access-external-engagements form { margin-top: 6px; }
+dialog.share-dialog :is(.access-open-engagement, .access-assign-external) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 /* Access ▸ Connect ChatGPT or Claude (remote MCP). */
 dialog.share-dialog .access-assistant { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 dialog.share-dialog .access-assistant[hidden] { display: none; }
