@@ -124,7 +124,7 @@ export function engagementLines(participant, words, when) {
   if (!participant.engagements.length) return [words.externalNoEngagements];
   return participant.engagements.map((engagement) => {
     const actions = engagement.actions.map((a) => words.externalActions[a] || a).join(", ") || words.externalNoActions;
-    return words.externalEngagement(engagement.work, actions, when(engagement.expiresAt));
+    return words.externalEngagement(`${engagement.workspace}/${engagement.work}`, actions, when(engagement.expiresAt));
   });
 }
 
@@ -163,6 +163,16 @@ export function assignmentInputs(repo = "", files = "") {
   return inputs;
 }
 
+/// Where a request stands, for a row of `GET /api/external/outbound` or the
+/// answer to a new one. "Sent" needs the mailbox request it became, and
+/// "waiting for you" the card you can answer; without them the relay still
+/// has work to do and nothing went out.
+export function sendStatus({ state, request_id: sent, approval_request_id: card } = {}) {
+  if (state === "sent") return sent ? "sent" : "queued";
+  if (state === "awaiting_approval") return card ? "awaiting_approval" : "queued";
+  return ["declined", "expired", "refused"].includes(state) ? state : "queued";
+}
+
 /// One engagement's assignments from `GET /api/external/outbound`, newest
 /// first and at most `limit`, as lines of plain text. `null` rows (a failed
 /// read) give no lines.
@@ -171,7 +181,7 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
     .filter((row) => row.engagement_id === engagementId && row.payload?.type === "assignment")
     .sort((a, b) => b.created_at - a.created_at)
     .slice(0, limit)
-    .map((row) => words.externalAssignment(row.payload.objective, words.externalSendStates[row.state] || row.state));
+    .map((row) => words.externalAssignment(row.payload.objective, words.externalSendStates[sendStatus(row)]));
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -283,7 +293,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       <label>${words.externalOpenWork}<input name="work" list="access-open-works" autocomplete="off" maxlength="300" value="${GENERAL_WORK}" required></label>
       <datalist id="access-open-works"></datalist>
       <label>${words.externalOpenFor}<select name="days"><option value="1">${words.externalDays(1)}</option><option value="7" selected>${words.externalDays(7)}</option><option value="30">${words.externalDays(30)}</option></select></label>
-      <label>${words.externalOpenInput}<select name="level"><option value="excerpts">${words.externalLevelExcerpts}</option><option value="repo">${words.externalLevelRepo}</option></select></label>
+      <label>${words.externalOpenInput}<select name="level"><option value="repo">${words.externalLevelRepo}</option><option value="excerpts">${words.externalLevelExcerpts}</option></select></label>
       <button type="submit" class="primary">${words.externalOpenSubmit}</button>
     </form>
     <form class="access-assign-external" hidden>
@@ -607,7 +617,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     ask.addEventListener("click", () => {
       if (asking?.id !== engagement.id) askForm.reset();
       asking = engagement;
-      askForm.querySelector(".access-assign-to").textContent = words.externalAskTitle(participant.name, engagement.work);
+      askForm.querySelector(".access-assign-to").textContent = words.externalAskTitle(participant.name, `${engagement.workspace}/${engagement.work}`);
       askForm.querySelector(".access-assign-files").hidden = engagement.inputLevel === "repo";
       line.append(askForm);
       askForm.hidden = false;
@@ -617,7 +627,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     close.type = "button";
     close.textContent = words.externalClose;
     close.addEventListener("click", async () => {
-      if (!window.confirm(words.externalCloseConfirm(participant.name, engagement.work))) return;
+      if (!window.confirm(words.externalCloseConfirm(participant.name, `${engagement.workspace}/${engagement.work}`))) return;
       close.disabled = true;
       try {
         await request(`/api/external/engagements/${encodeURIComponent(engagement.id)}/revoke`, { method: "POST" });
@@ -640,7 +650,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     const select = openForm.elements.participant;
     const picked = select.value;
     select.replaceChildren(...live.map((row) => new Option(row.device ? `${row.name} (${row.device})` : row.name, row.id)));
-    if (live.some((row) => row.id === picked)) select.value = picked;
+    // A picked participant that is gone leaves nothing picked, not another one.
+    if (picked) select.value = picked;
     dialog.querySelector("#access-open-works").replaceChildren(...openableWorks(works || []).map((work) => new Option(work.title, work.value)));
     openForm.hidden = !live.length;
   }
@@ -794,7 +805,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       });
       closeAsk();
       await refresh();
-      message.textContent = receipt?.state === "awaiting_approval" ? words.externalAskWaiting : words.externalAskSent;
+      message.textContent = words.externalAskResults[sendStatus(receipt)];
     } catch (error) {
       message.textContent = error.message;
     } finally {
