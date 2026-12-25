@@ -161,7 +161,14 @@ a { color: inherit; text-decoration: none; }
 .project { display: flex; align-items: center; gap: 5px; padding: 6px 4px 0; color: var(--text-secondary); font-size: var(--size-meta); font-weight: 600; }
 .project .icon { width: 10px; height: 10px; }
 .project .n { color: var(--text-tertiary); font-weight: 400; }
-.fold { align-self: flex-start; }
+.fold { align-self: flex-start; padding-left: 4px; color: var(--text-secondary); }
+.fold .i-chevron { width: 9px; height: 9px; }
+.fold.closed .i-chevron, details:not([open]) > .fold .i-chevron { transform: rotate(-90deg); }
+.lane-tools { gap: 6px; }
+.external-approvals { color: var(--orange); }
+.external-group { display: grid; gap: 4px; }
+.external-row { padding: 0 4px; font-size: var(--size-detail); overflow-wrap: anywhere; }
+.external-untrusted { color: var(--text-tertiary); font-size: var(--size-meta); }
 
 .empty-board { margin: auto; max-width: 380px; padding: 32px; display: grid; justify-items: center; gap: 12px; text-align: center; color: var(--text-secondary); }
 .empty-board h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; }
@@ -390,6 +397,9 @@ dialog .error:empty { display: none; }
   /* The rail becomes the phone's page bar at the bottom: Home, Explore,
      Settings, each one tap away. */
   .window { flex-direction: column-reverse; }
+  /* A column's child is as tall as its content unless told otherwise: the
+     page must scroll inside, with its header in place. */
+  .editor { min-height: 0; }
   .rail { width: auto; flex-direction: row; justify-content: space-around; padding: 0; border-right: 0; border-top: 1px solid var(--border); }
   .rail-item { flex: 1; height: 48px; }
   .rail-item.active::before { left: 25%; right: 25%; top: 0; bottom: auto; width: auto; height: 2px; }
@@ -698,6 +708,9 @@ dialog.share-dialog .access-assistant[hidden] { display: none; }
 @media (max-width: 760px) {
   .view.explore { flex-direction: column; }
   .ex-side { width: auto; max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--border); }
+  /* Nothing chosen yet: the list has the whole page. */
+  .ex-side:has(+ .ex-view > .unpicked) { flex: 1; max-height: none; border-bottom: 0; }
+  .ex-view:has(> .unpicked) { display: none; }
   .ex-row { min-height: 40px; }
   .rail-spacer { display: none; }
 }
@@ -722,7 +735,8 @@ dialog.share-dialog .access-assistant[hidden] { display: none; }
 .ex-host .ex-facts + .ex-n { margin-left: 6px; }
 .ex-row.pane { padding-left: 52px; }
 .ex-row.pane .ex-sub { font-family: var(--font-mono); }
-.ex-group + .ex-row.pane { padding-left: 22px; }
+.ex-group ~ .ex-row.pane { padding-left: 22px; }
+.ex-section ~ .ex-row.pane { padding-left: 52px; }
 /* Explore's Panes | Messages switch, and the ways into Messages. */
 .ex-mode { margin-left: auto; }
 .ex-mode button { font-size: var(--size-meta); }

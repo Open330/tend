@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- What waits for your approval before it goes to an external participant (Muse, Dots) is now the first thing in Your turn on the web dashboard, with its Approve and Decline buttons, instead of a card among the projects and a line in a folded "External" group at the very end. Questions and results from external participants follow it.
+- The web dashboard's folds show a chevron, and the actions of Your turn look like buttons. The arrow of a project group was drawn as a black square.
+- Settings on the web no longer offers "Sign in as an operator" as the main action when this browser can already act.
+
+### Fixed
+- Home on a phone opens at its top. The page was as tall as all its cards and showed its end, with the header and the lane tabs out of reach.
+- Explore on a phone gives the list the whole page until you choose a pane.
+- A task whose agent stopped and is gone says how long ago it stopped. The card had no time.
+- The form that opens an engagement leaves the participant unpicked after the one you picked is gone, also when the list is read again.
+
 ## [0.10.88] - 2026-12-25
 
 ### Added

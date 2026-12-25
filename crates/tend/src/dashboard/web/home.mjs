@@ -456,6 +456,20 @@ function button(label, onClick, className = "btn", iconName = null) {
   return node;
 }
 
+/// A row that opens and closes what is under it: a chevron says so.
+function foldButton(label, open, onClick) {
+  const node = button(label, onClick, `btn ghost small fold${open ? "" : " closed"}`, "chevron");
+  node.setAttribute("aria-expanded", String(Boolean(open)));
+  return node;
+}
+
+/// The same row for a `<details>`, which keeps its own state.
+function foldSummary(label) {
+  const node = el("summary", "btn ghost small fold");
+  node.append(icon("chevron"), el("span", null, label));
+  return node;
+}
+
 function logo(product) {
   if (product === "claude") {
     const img = el("img", "logo");
@@ -469,6 +483,8 @@ function logo(product) {
 
 function hostBadge(alias, local) {
   const box = el("span", "hostbadge");
+  // A task with nobody on it has no host to name.
+  if (!alias) { box.hidden = true; return box; }
   const disc = el("span", `disc hue-${hostHue(alias)}`);
   disc.append(icon(local ? "laptop" : "server"));
   box.append(disc, el("span", null, alias));
@@ -1311,7 +1327,7 @@ function laterMenu(unit) {
     menu.append(button(S.returnNow, () => put(null), "btn ghost small"));
   } else {
     const options = el("details");
-    options.append(el("summary", "btn ghost small", S.later));
+    options.append(foldSummary(S.later));
     for (const [choice, label] of [["hour", S.oneHour], ["tomorrow", S.tomorrow], ["until_change", S.untilChange]]) {
       options.append(button(label, () => put(choice), "btn ghost small"));
     }
@@ -1360,7 +1376,7 @@ function outsideMenu(unit) {
       event.preventDefault();
       save(submit, { recheck_at: new Date(date.value).toISOString(), note: note.value.trim() || null });
     });
-    menu.append(el("summary", "btn ghost small", S.outside), form);
+    menu.append(foldSummary(S.outside), form);
     box.append(menu);
   }
   box.append(problem);
@@ -1427,6 +1443,7 @@ function filterTurnLane(data) {
   const matching = (units) => units?.filter((unit) => turnCategory(unit) === state.turnFilter);
   return {
     ...data,
+    approvals: matching(data.approvals),
     groups: data.groups.map((group) => ({ ...group, units: matching(group.units) })).filter((group) => group.units.length),
     older: matching(data.older),
     overdue: matching(data.overdue),
@@ -1535,11 +1552,10 @@ function renderTurnGroup(body, group) {
     const label = [project, host].filter(Boolean).join(" · ");
     const closed = state.collapsedTurn.has(key);
     const header = el("div", "project");
-    const toggle = button(label + " (" + units.length + ")", () => {
+    const toggle = foldButton(label + " (" + units.length + ")", !closed, () => {
       if (closed) state.collapsedTurn.delete(key); else state.collapsedTurn.add(key);
       render();
-    }, "btn ghost small", closed ? "right" : "down");
-    toggle.setAttribute("aria-expanded", String(!closed));
+    });
     header.append(toggle);
     if (units.some(u => u.triage) && canDecide()) {
       const triage = button(S.triage, () => openTurnBatch(units, label), "btn ghost small");
@@ -1594,22 +1610,39 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
-  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
+  if (filtered && !data.groups.length && ![data.approvals, data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
     body.append(el("div", "lane-empty", S.noMatchingDecisions));
+  }
+  // External participants come first: what waits for the owner before it
+  // leaves the Fleet as its own cards, then their questions and results.
+  if (lane === "needsYou" && data.approvals?.length) {
+    const header = el("div", "project external-approvals");
+    header.append(icon("people"), el("span", null, S.externalPending), el("span", "n", String(data.approvals.length)));
+    body.append(header, ...data.approvals.map(unitCard));
+  }
+  if (lane === "needsYou" && data.external?.count) {
+    const folds = state.folds[lane];
+    body.append(foldButton(folds.external ? S.hideExternal : S.externalCount(data.external.count), folds.external, () => {
+      folds.external = !folds.external;
+      render();
+    }));
+    if (folds.external) body.append(externalSection(data.external));
   }
   if (lane === "needsYou" && state.turnBatch && canDecide()) body.append(turnBatchPanel(state.turnBatch));
   const several = data.groups.length > 1;
   if (lane === "needsYou" && canDecide() && !state.turnBatch) {
-    const shown = [...data.groups.flatMap(g => g.units), ...(data.older || []).filter(u => !u.fyi)];
+    const shown = [...(data.approvals || []), ...data.groups.flatMap(g => g.units), ...(data.older || []).filter(u => !u.fyi)];
     const stale = [...new Map([...shown, ...(data.overdue || [])]
       .filter(u => u.stale && u.triage).map(u => [u.triage.authority, u])).values()];
+    const tools = el("div", "row lane-tools");
     if (state.olderBatch?.stale) body.append(olderBatch([]));
     else if (stale.length) {
-      body.append(button(S.stalePrompt(stale.length), () => openTurnBatch(stale, S.staleTriage, true), "btn ghost small"));
+      tools.append(button(S.stalePrompt(stale.length), () => openTurnBatch(stale, S.staleTriage, true), "btn small"));
     }
     if (shown.filter(u => u.triage).length > 1) {
-      body.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn ghost small"));
+      tools.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn small"));
     }
+    if (tools.children.length) body.append(tools);
   }
   for (const group of data.groups) {
     if (lane === "needsYou") { renderTurnGroup(body, group); continue; }
@@ -1631,10 +1664,10 @@ function renderLane(lane, data) {
   if (fyi) body.append(fyi);
   const fold = (list, open, show, hide, toggle, count = list?.length) => {
     if (!list?.length) return;
-    body.append(button(open ? hide : show(count), () => {
+    body.append(foldButton(open ? hide : show(count), open, () => {
       toggle();
       render();
-    }, "btn ghost small fold"));
+    }));
     if (open) for (const unit of list) body.append(unitCard(unit));
   };
   // Each lane opens its own folds (FleetLaneColumn's own toggles).
@@ -1658,10 +1691,10 @@ function renderLane(lane, data) {
     const deferred = data.deferred || [];
     const overdue = data.overdue || [];
     if (deferred.length || overdue.length) {
-      body.append(button(open.deferred ? S.hideDeferred : S.deferredCount(deferred.length + overdue.length), () => {
+      body.append(foldButton(open.deferred ? S.hideDeferred : S.deferredCount(deferred.length + overdue.length), open.deferred, () => {
         open.deferred = !open.deferred;
         render();
-      }, "btn ghost small fold"));
+      }));
       if (open.deferred) {
         for (const [word, cards] of [[S.overdue, overdue], [S.later, deferred]]) {
           if (cards.length) {
@@ -1673,13 +1706,6 @@ function renderLane(lane, data) {
     }
     fold(data.waiting, open.waiting, S.waitingCount, S.hideWaiting, () => (open.waiting = !open.waiting));
     fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
-    if (data.external?.count) {
-      body.append(button(open.external ? S.hideExternal : S.externalCount(data.external.count), () => {
-        open.external = !open.external;
-        render();
-      }, "btn ghost small fold"));
-      if (open.external) body.append(externalSection(data.external));
-    }
   } else {
     fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
   }
@@ -2628,6 +2654,7 @@ function findWhere(board, match) {
   if (!board) return null;
   for (const lane of LANES) {
     const data = board.lanes[lane];
+    for (const unit of data.approvals || []) if (match(unit)) return unit;
     for (const group of data.groups) for (const unit of group.units) if (match(unit)) return unit;
     for (const unit of data.older) if (match(unit)) return unit;
     for (const unit of data.olderDecided || []) if (match(unit)) return unit;
@@ -3371,7 +3398,7 @@ function renderStatus(board) {
   // The four-room mark, rule A: a room lights when anything is in it.
   // The agents on the board (the daemon's or the Fleet snapshot's).
   const boardAgents = board
-    ? LANES.flatMap((lane) => [...board.lanes[lane].groups.flatMap((g) => g.units), ...Object.values(board.lanes[lane].folds || {}).flat()])
+    ? LANES.flatMap((lane) => [...(board.lanes[lane].approvals || []), ...board.lanes[lane].groups.flatMap((g) => g.units), ...Object.values(board.lanes[lane].folds || {}).flat()])
         .flatMap((unit) => [...(unit.agents || []), ...(unit.helpers || [])])
     : [];
   const agents = [...(state.data.fleet?.hosts || []).flatMap((h) => h.remote?.agents || []), ...boardAgents];
@@ -3530,7 +3557,8 @@ function accessActions(access) {
   const nodes = [];
   const row = el("div", "row");
   if (login.available && !login.signed_in) {
-    const link = el("a", "btn primary", S.signIn);
+    // Already allowed to act (this browser's token): signing in is a choice.
+    const link = el("a", operatorAccess(access) ? "btn" : "btn primary", S.signIn);
     link.href = signInHref(normalizeLogin(login), shellReturnPath(window.location.pathname, window.location.hash));
     row.append(link);
   }

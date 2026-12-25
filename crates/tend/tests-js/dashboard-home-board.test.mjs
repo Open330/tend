@@ -528,6 +528,25 @@ test("the External group carries approvals, questions and results, and nothing w
   assert.deepEqual(externalGroup({ pending: "nope" }), { count: 0, pending: [], questions: [], results: [] });
 });
 
+test("an approval of what would leave the Fleet leads Your turn, once, whatever its age", () => {
+  const ask = (id, extra = {}) => ({ type: "decision", id, authority: id, host: "local", local: true, ...extra,
+    entry: { kind: "human_request", request_id: id, body: id, action: "approval" } });
+  const external = { pending: [{ id: "xo_1", approval_request_id: "a1", kind: "assignment", recipient: "dots" },
+    { id: "xo_2", approval_request_id: "a2", kind: "assignment", recipient: "muse" },
+    { id: "xo_3", approval_request_id: "gone", kind: "assignment", recipient: "muse" }], questions: [], results: [] };
+  const host = { alias: "local", local: true, state: "online" };
+  const board = fromServerBoard({ hosts: [host], decision_hosts: [{ ...host, queue: { items: [] } }], external,
+    lanes: { needs_you: { groups: [{ items: [ask("other"), ask("a1"), ask("a2", { older: true })] }] } } }, {});
+  const lane = board.lanes.needsYou;
+  assert.deepEqual(lane.approvals.map((unit) => unit.id), ["a1", "a2"]);
+  assert.deepEqual(lane.groups.flatMap((group) => group.units).map((unit) => unit.id), ["other"]);
+  assert.deepEqual(lane.older, []);
+  assert.equal(lane.count, 3);
+  // Listed apart only while no card stands for it.
+  assert.deepEqual(lane.external.pending.map((item) => item.id), ["xo_3"]);
+  assert.equal(lane.external.count, 1);
+});
+
 test("a card says an agent of it is in background, unless it needs you", () => {
   const unit = (lane, status) => ({ id: `${lane}-${status}`, lane, title: "Build", stages: [{ name: "claude", state: "done" }],
     agents: [{ kind: "claude_code", host: "h", local: true, state: "idle", status: { key: "status", status } }] });
