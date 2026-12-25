@@ -1025,6 +1025,40 @@ async fn a_refused_second_offer_never_fails_a_follow_up_whose_first_send_landed(
     }
 }
 
+/// A refusal is an answer: the ten minutes still run from the send nobody
+/// confirmed, for the offers and for the follow-ups behind it.
+#[tokio::test]
+async fn a_refused_second_offer_does_not_extend_the_ten_minutes() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "lost").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    rig.host.lock().unwrap().fail_send = false;
+    rig.state.devices.age_followups(590);
+    let sent = rig.state.devices.followup(&id).unwrap().updated_at;
+
+    rig.refuse(Some(overlap_refusal()));
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 2);
+    let row = rig.state.devices.followup(&id).unwrap();
+    assert_eq!(row.updated_at, sent);
+    assert!(row.next_check_at.is_some_and(|at| at <= sent + 600));
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "unknown", "{now}");
+    assert!(
+        !now["detail"].as_str().unwrap().contains("nothing was"),
+        "the first send may have been: {now}"
+    );
+
+    rig.state.devices.age_followups(20);
+    rig.refuse(None);
+    let (_, next) = rig.send(&key(), "s1", "the next one").await;
+    assert_eq!(next["state"], "delivered", "not held any longer: {next}");
+    rig.reconcile_due().await;
+    assert_eq!((rig.attempts(), rig.sends()), (3, 1), "the next one only");
+    assert!(rig.state.devices.followup(&id).unwrap().text.is_none());
+}
+
 /// Its ten minutes run out while the second hand-off's audit is written: a
 /// later follow-up may pass it from then on, so it is not sent after all.
 #[tokio::test]

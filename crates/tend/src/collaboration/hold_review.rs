@@ -1456,6 +1456,40 @@ mod tests {
         assert_eq!(again.id, next.id);
     }
 
+    /// A prompt that arrives while the next follow-up is being stored waits
+    /// for it: the session is not put to work between the two.
+    #[tokio::test]
+    async fn a_rested_session_stays_at_rest_until_the_next_follow_up_is_stored() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let registry = idle_since(time::Duration::minutes(5)).await;
+        let held = follow_up(&store, &registry, &holder, 1, true)
+            .await
+            .unwrap();
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        let mut row = get(&store, &held.id).await;
+        row.claimed_at = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
+        store.commit_request_rows(&[row]).await.unwrap();
+
+        let moment = std::time::Duration::from_millis(100);
+        // The commit cannot write while the mailbox is being read.
+        let reading = store.requests.read().await;
+        let mut next = Box::pin(follow_up(&store, &registry, &writer, 2, true));
+        assert!(tokio::time::timeout(moment, &mut next).await.is_err());
+        let event = AgentEvent::PromptSubmitted {
+            id: holder_id(),
+            prompt: "go on".into(),
+            at: OffsetDateTime::now_utc(),
+        };
+        let mut prompt = Box::pin(registry.apply(&event));
+        assert!(tokio::time::timeout(moment, &mut prompt).await.is_err());
+        drop(reading);
+        next.await.unwrap();
+        prompt.await;
+    }
+
     #[tokio::test]
     async fn live_unknown_and_unfinished_holders_stay_held() {
         let fx = fixture();

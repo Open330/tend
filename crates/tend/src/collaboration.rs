@@ -4742,16 +4742,20 @@ impl CollaborationStore {
         if !to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX) {
             to.verified_launch_id = None;
         }
+        // The person's follow-up may pass a session at rest. The sessions are
+        // held still from here through the commit, so a prompt that puts one
+        // back to work lands before this is judged or after it is stored.
+        let person = provenance.as_ref().is_some_and(|p| p.owner.is_some());
+        let sessions = match registry {
+            Some(registry) if person && hold_review::is_pathless_execute(&input) => {
+                Some(registry.hold().await)
+            }
+            _ => None,
+        };
         let execute_scope = {
-            // Judged here, under the transaction lock and against the
-            // sessions as they are now, never from an earlier look.
-            let person = provenance.as_ref().is_some_and(|p| p.owner.is_some());
-            let agents = match registry {
-                Some(registry) if person && hold_review::is_pathless_execute(&input) => {
-                    registry.hold().await.agents()
-                }
-                _ => Vec::new(),
-            };
+            let agents = sessions
+                .as_ref()
+                .map_or_else(Vec::new, crate::state::RegistryHold::agents);
             let requests = self.requests.read().await;
             let rested = hold_review::rested_holds(&requests, &agents, now);
             execute_overlap::reserve(
@@ -4968,6 +4972,7 @@ impl CollaborationStore {
         };
         self.commit_request_rows_keyed(&changed, &[], external_deadline)
             .await?;
+        drop(sessions);
         self.publish_change();
         // The commit may have stored it already cancelled (past the deadline).
         let request = self

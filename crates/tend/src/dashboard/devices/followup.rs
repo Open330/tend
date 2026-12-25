@@ -890,6 +890,9 @@ fn backoff(n: u32, (first, most): (i64, i64)) -> i64 {
     full - half + i64::try_from(random).unwrap_or(0)
 }
 
+/// How a refused first hand-off ends its reason.
+const NOT_DELIVERED: &str = "; nothing was delivered";
+
 const REVOKED: &str =
     "the device lost operate access or follow-ups were turned off before it was sent";
 
@@ -1359,11 +1362,15 @@ async fn record(state: &AppState, followup: &Followup) {
 /// Store and audit a change, if there was one.
 /// `read`: this pass looked its request up on its host (`Some`), and
 /// whether the host answered.
+/// `unconfirmed_since`: when the last send nobody confirmed was, if a later
+/// offer was refused. The refusal is an answer, so it does not hold later
+/// follow-ups, or keep the text, any longer.
 async fn settle(
     state: &AppState,
     before: &Followup,
     mut after: Followup,
     read: Option<bool>,
+    unconfirmed_since: Option<i64>,
 ) -> Followup {
     let now = now_unix();
     // A no-reply or unconfirmed alert is judged only right after a lookup:
@@ -1387,7 +1394,7 @@ async fn settle(
     rescheduled.outcome.final_read = before.outcome.final_read;
     rescheduled.outcome.silent_since = before.outcome.silent_since;
     if &rescheduled != before {
-        after.updated_at = now_unix();
+        after.updated_at = unconfirmed_since.unwrap_or_else(now_unix);
     }
     // Its text goes when it may not be offered again, not a backoff later.
     if after.state == FollowupState::Unknown && after.text.is_some() {
@@ -1702,6 +1709,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     let mut after = before.clone();
     // The host answered about its request this pass.
     let mut read = None;
+    let mut unconfirmed_since = None;
     // A delivered one is only ever read back, never handed off again.
     if after.maybe_on_host()
         || after.state == FollowupState::Delivered
@@ -1714,11 +1722,14 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         read = Some(said);
         schedule_check(&before, &mut after);
         let schedule = (after.checks, after.next_check_at);
+        let sent = before.updated_at;
         if let Some(authorized) = offer_again(state, fleet, &mut after, absent).await {
             let text = authorized.text.clone();
             before = authorized;
             dispatch(state, fleet, &mut after).await;
-            still_unknown(&mut after, text);
+            if still_unknown(&mut after, text) {
+                unconfirmed_since = Some(sent);
+            }
             // Unconfirmed again: asked about, and offered, ever less often.
             (after.checks, after.next_check_at) = if after.state == FollowupState::Unknown {
                 schedule
@@ -1762,7 +1773,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             }
         }
     }
-    Some(settle(state, &before, after, read).await)
+    Some(settle(state, &before, after, read, unconfirmed_since).await)
 }
 
 /// Whether a follow-up not yet handed off may go now: the pane to send it
@@ -1890,13 +1901,20 @@ async fn offer_again(
 /// What another offer may conclude: that its host has the request, or
 /// nothing. A refusal (access removed since, another agent's hold, the
 /// host's no) speaks for that offer only; the first send may still commit,
-/// so the follow-up stays `unknown` and is read back.
-fn still_unknown(followup: &mut Followup, text: Option<String>) {
+/// so the follow-up stays `unknown` and is read back. Returns whether the
+/// offer was refused.
+fn still_unknown(followup: &mut Followup, text: Option<String>) -> bool {
     let waits = followup.before_handoff();
     if !waits && followup.state != FollowupState::Failed {
-        return;
+        return false;
     }
-    let refused = followup.detail.take().unwrap_or_default();
+    let said = followup.detail.take().unwrap_or_default();
+    let refused = if waits {
+        "another agent's open work on that host holds files this session would change"
+    } else {
+        // True of that offer, not of the first send.
+        said.trim_end_matches(NOT_DELIVERED)
+    };
     unknown(
         followup,
         &format!("an earlier send was not confirmed and may still arrive; another was not taken: {refused}"),
@@ -1906,6 +1924,7 @@ fn still_unknown(followup: &mut Followup, text: Option<String>) {
     followup.conflict = None;
     // Another agent's hold may end; any other refusal is final.
     followup.text = text.filter(|_| waits);
+    true
 }
 
 /// Audit the hand-off, then authorize it against the device as it is now
@@ -2120,7 +2139,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         Ok(result) => followup.fail(
             Reason::HostRefused,
             format!(
-                "the host refused it ({}); nothing was delivered",
+                "the host refused it ({}){NOT_DELIVERED}",
                 line_of(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
@@ -2135,7 +2154,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             }
             Some(SendRefusal::ExecuteUnreserved) => followup.fail(
                 Reason::HostRefused,
-                "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",
+                format!("the host could not reserve the files this session would change (it may not know the session's folder yet){NOT_DELIVERED}"),
             ),
             None => {
                 // The host's words stay out of what a device reads: they
