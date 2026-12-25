@@ -5709,6 +5709,7 @@ version = "0.10.87"
 dependencies = [
  "anyhow",
  "clap",
+ "nix 0.29.0",
  "serde_json",
  "tempfile",
  "tend",

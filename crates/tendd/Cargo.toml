@@ -38,6 +38,10 @@ tracing-subscriber = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
 
+# Ends the relay's `ssh` with its `ProxyJump` child, without `unsafe`.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal"] }
+
 [dev-dependencies]
 tend-aas = { workspace = true, features = ["test-support"] }
 # Test builds never write worktree receipts (see tend-work's `test-no-receipts`).

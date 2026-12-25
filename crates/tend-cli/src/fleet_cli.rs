@@ -1030,6 +1030,8 @@ fn remote_tmux_command(
         "BatchMode=yes",
         "-o",
         "ClearAllForwardings=yes",
+        "-o",
+        "ControlMaster=no",
         "--",
         &host.ssh,
         &remote,
@@ -1096,6 +1098,8 @@ async fn doctor_remote(cfg: &Config, alias: &str, timeout: Duration) -> Result<(
             "BatchMode=yes",
             "-o",
             "ClearAllForwardings=yes",
+            "-o",
+            "ControlMaster=no",
             "--",
             &host.ssh,
             &host.tend_path,
@@ -1128,9 +1132,16 @@ async fn doctor_remote(cfg: &Config, alias: &str, timeout: Duration) -> Result<(
     .await
     .map_err(|_| anyhow::anyhow!("SSH/relay handshake timed out after {timeout:?}"))??;
     if read == 0 {
-        let _ = child.wait().await;
-        let error = stderr_task.await.unwrap_or_default();
-        bail!("SSH relay exited before hello: {error}");
+        // Another process may hold stderr open after ssh is gone.
+        let said = tokio::time::timeout(timeout, async {
+            let _ = child.wait().await;
+            stderr_task.await.unwrap_or_default()
+        })
+        .await;
+        bail!(
+            "SSH relay exited before hello: {}",
+            said.as_deref().unwrap_or("no reason arrived in time")
+        );
     }
     let frame: RelayFrame = serde_json::from_str(line.trim()).context("decoding relay hello")?;
     let RelayFrame::Hello { hello } = frame else {
@@ -1159,7 +1170,7 @@ async fn doctor_remote(cfg: &Config, alias: &str, timeout: Duration) -> Result<(
     );
     let _ = child.kill().await;
     let _ = child.wait().await;
-    let _ = stderr_task.await;
+    stderr_task.abort();
     Ok(())
 }
 

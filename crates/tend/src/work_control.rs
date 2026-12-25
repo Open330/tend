@@ -846,8 +846,8 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// `ssh -T -o BatchMode=yes -o ClearAllForwardings=yes [-o ConnectTimeout=N]
-/// -- <ssh> <tend_path> [--socket <remote_socket>] <args…>` as an argv.
+/// `ssh -T -o BatchMode=yes -o ClearAllForwardings=yes -o ControlMaster=no
+/// [-o ConnectTimeout=N] -- <ssh> <tend_path> [--socket <remote_socket>] <args…>` as an argv.
 ///
 /// OpenSSH joins everything after the destination with spaces and hands it to
 /// the remote login shell, so each `work …` argument is single-quoted. The
@@ -863,6 +863,9 @@ pub fn ssh_work_command_argv(target: &SshWorkTarget, args: &[String]) -> Vec<Str
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ClearAllForwardings=yes".to_string(),
+        // A master would outlive the command and hold its output open.
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
     ];
     if let Some(timeout) = target.connect_timeout {
         command_line.push("-o".to_string());
@@ -1222,6 +1225,8 @@ mod tests {
                 "-o",
                 "ClearAllForwardings=yes",
                 "-o",
+                "ControlMaster=no",
+                "-o",
                 "ConnectTimeout=10",
                 "--",
                 "dev.example",
@@ -1252,6 +1257,8 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ClearAllForwardings=yes",
+                "-o",
+                "ControlMaster=no",
                 "--",
                 "dev",
                 "tend",
