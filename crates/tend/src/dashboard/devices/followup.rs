@@ -295,9 +295,13 @@ impl Followup {
             )
     }
 
-    /// Handed off, not confirmed, and its text still here to offer again.
-    fn unconfirmed(&self) -> bool {
-        self.state == FollowupState::Unknown && self.text.is_some()
+    /// Handed off, not confirmed, and may be offered again: its text is
+    /// still here and no later follow-up may have passed it.
+    fn unconfirmed(&self, now: i64) -> bool {
+        self.state == FollowupState::Unknown
+            && self.text.is_some()
+            && now - self.updated_at < UNKNOWN_HOLDS_ORDER
+            && now < self.expires_at
     }
 
     /// Whether `target` is on the machine this was last handed to.
@@ -637,13 +641,13 @@ impl Devices {
         let slot = list
             .iter_mut()
             .find(|f| f.id == id)
-            .filter(|f| f.before_handoff() || f.unconfirmed())?;
+            .filter(|f| f.before_handoff() || f.unconfirmed(now_unix()))?;
         let allowed = enabled && operators.contains(&slot.device);
         let mut next = slot.clone();
-        if slot.unconfirmed() {
+        if slot.state == FollowupState::Unknown {
             // Its first send may have landed: what stops another leaves it
             // `unknown`, never failed.
-            if !allowed || now_unix() >= next.expires_at || !next.same_machine(target) {
+            if !allowed || !next.same_machine(target) {
                 return None;
             }
             next.state = FollowupState::Accepted;
@@ -703,6 +707,16 @@ impl Devices {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// Later passes run through; one already held still waits for its release.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn drop_followup_gates(&self) {
+        for gate in [&self.followup_gate, &self.attest_gate] {
+            *gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 
     #[cfg(test)]
@@ -1375,6 +1389,11 @@ async fn settle(
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
+    // Its text goes when it may not be offered again, not a backoff later.
+    if after.state == FollowupState::Unknown && after.text.is_some() {
+        let until = after.updated_at + UNKNOWN_HOLDS_ORDER;
+        after.next_check_at = after.next_check_at.map(|at| at.min(until));
+    }
     state.devices.put_followup(&after);
     if (after.state, after.phase, after.reason) != (before.state, before.phase, before.reason) {
         record(state, &after).await;
@@ -1696,8 +1715,10 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         schedule_check(&before, &mut after);
         let schedule = (after.checks, after.next_check_at);
         if let Some(authorized) = offer_again(state, fleet, &mut after, absent).await {
+            let text = authorized.text.clone();
             before = authorized;
             dispatch(state, fleet, &mut after).await;
+            still_unknown(&mut after, text);
             // Unconfirmed again: asked about, and offered, ever less often.
             (after.checks, after.next_check_at) = if after.state == FollowupState::Unknown {
                 schedule
@@ -1836,12 +1857,10 @@ async fn offer_again(
     followup: &mut Followup,
     absent: bool,
 ) -> Option<Followup> {
-    if !followup.unconfirmed() {
-        return None;
-    }
-    let now = now_unix();
-    if now - followup.updated_at >= UNKNOWN_HOLDS_ORDER || now >= followup.expires_at {
-        followup.text = None;
+    if !followup.unconfirmed(now_unix()) {
+        if followup.state == FollowupState::Unknown {
+            followup.text = None;
+        }
         return None;
     }
     if !absent {
@@ -1866,6 +1885,27 @@ async fn offer_again(
     let authorized = hand_off(state, &mut again, &target).await?;
     *followup = again;
     Some(authorized)
+}
+
+/// What another offer may conclude: that its host has the request, or
+/// nothing. A refusal (access removed since, another agent's hold, the
+/// host's no) speaks for that offer only; the first send may still commit,
+/// so the follow-up stays `unknown` and is read back.
+fn still_unknown(followup: &mut Followup, text: Option<String>) {
+    let waits = followup.before_handoff();
+    if !waits && followup.state != FollowupState::Failed {
+        return;
+    }
+    let refused = followup.detail.take().unwrap_or_default();
+    unknown(
+        followup,
+        &format!("an earlier send was not confirmed and may still arrive; another was not taken: {refused}"),
+    );
+    followup.phase = Some(Phase::Dispatching);
+    followup.reason = None;
+    followup.conflict = None;
+    // Another agent's hold may end; any other refusal is final.
+    followup.text = text.filter(|_| waits);
 }
 
 /// Audit the hand-off, then authorize it against the device as it is now

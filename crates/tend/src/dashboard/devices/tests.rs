@@ -1399,7 +1399,7 @@ async fn a_capture_waits_for_the_same_devices_earlier_one() {
     let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     assert!(state.devices.begin_capture(&device), "one is in flight");
     let waiting = tokio::spawn({
-        let app = app.clone();
+        let (app, token) = (app.clone(), token.clone());
         async move {
             call(
                 &app,
@@ -1419,6 +1419,23 @@ async fn a_capture_waits_for_the_same_devices_earlier_one() {
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(asked.lock().unwrap().len(), 1);
     assert!(state.devices.begin_capture(&device), "and gave it back");
+
+    // Limited while it waited: nothing is read.
+    let waiting = tokio::spawn(async move {
+        call(
+            &app,
+            "POST",
+            "/api/device/capture",
+            Some(&token),
+            Some(json!({"host": "mini", "session_id": "s-agent"})),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(state.devices.limit(&device).unwrap());
+    state.devices.end_capture(&device);
+    assert_eq!(waiting.await.unwrap().0, StatusCode::FORBIDDEN);
+    assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
 #[test]

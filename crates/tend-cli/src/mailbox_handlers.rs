@@ -551,7 +551,6 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
                         links,
                         withdraw_reply_wakes: withdraw,
                         recipient_slot: None,
-                        rested_holds: Vec::new(),
                         external_expires_at: None,
                         user_authorized,
                     },

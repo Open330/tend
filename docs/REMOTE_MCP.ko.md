@@ -97,7 +97,8 @@ allow_session_followup = true   # 기본값 false
   본문·session·기기로만 다시 넘기고(host 이름이 다른 기기를 가리키면 `host_refused`),
   넘길 때마다 권한·설정·session·idle을 다시 확인합니다. 다른 agent의 점유를 무시하지
   않고, 기기에는 그 요청 id나 경로를 보여 주지 않습니다. 파일을 지정하지 않은 이전
-  후속 지시는, 그 session이 일을 마치고 쉬고 있으면 다음 지시를 막지 않습니다. 같은 session으로 가는 후속
+  후속 지시는, 그 session이 일을 마치고 쉬고 있고 두 지시 모두 host가 사용자의 기기에서
+  온 것으로 확인했다면 다음 지시를 막지 않습니다. 같은 session으로 가는 후속
   지시는 받은 순서대로 갑니다. 다시 보내지 말고, 재시도할 때는 같은 `idempotency_key`를
   씁니다. `unknown`은 처음엔 바로, 그다음엔 점점 긴 간격(최대 30분)으로 다시 읽습니다.
 - **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는

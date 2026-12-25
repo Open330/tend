@@ -217,7 +217,8 @@ and the second are one request. This happens only within ten minutes of the
 last unconfirmed send (after that a later follow-up may have passed it, and
 the text is dropped), never after tendd stopped mid-send, and never when the
 host cannot be asked. A follow-up that may not be offered again (access
-removed, the switch off, the session gone) stays `unknown`, not `failed`.
+removed, the switch off, the session gone), or whose second offer is refused,
+stays `unknown`, not `failed`: the first send may still land.
 
 Treat `unknown` as "maybe delivered": read the
 session with `capture_agent`, and if the person still wants it, send a new
@@ -240,7 +241,7 @@ and machine (if the host name now reaches another machine: `failed`,
 session still there, still idle). It never overrides the other agent's hold,
 and the device never sees the holder's request or paths. An earlier follow-up
 of yours that named no files does not hold the next one back once its session
-is at rest ([COLLABORATION.md](COLLABORATION.md)). Follow-ups to one
+is at rest, when that host verified both as yours ([COLLABORATION.md](COLLABORATION.md)). Follow-ups to one
 session go in the order they were accepted, so a later one waits for an
 earlier one waiting on a conflict (or, for ten minutes, for an earlier one
 whose send is `unknown`, which may still commit). Do not send it again; to retry, reuse

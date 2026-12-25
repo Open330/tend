@@ -577,6 +577,24 @@ async fn capture_for(
             "fleet manager is not enabled".into(),
         ));
     };
+    let Some(_slot) = capture_slot(&state.devices, &device.id).await else {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "this device is already reading output; try again in a moment".into(),
+        ));
+    };
+    // After the wait: the device may have been limited meanwhile, and the
+    // session's pane may have gone to another.
+    if state
+        .devices
+        .attest_operate(&device.id, |_| Some(()))
+        .is_none()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this device may no longer read output".into(),
+        ));
+    }
     let snapshot = fleet.store.snapshot_selected(None).await;
     let not_found = || {
         (
@@ -602,12 +620,6 @@ async fn capture_for(
     ))?;
     let kind = crate::backend::pane_id_host_kind(&pane.pane_id).ok_or_else(not_found)?;
     let key = crate::topology::PaneKey::from_pane(kind, pane);
-    let Some(_slot) = capture_slot(&state.devices, &device.id).await else {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "this device is already reading output; try again in a moment".into(),
-        ));
-    };
     // Recorded before the host is asked, so an interrupted capture still
     // leaves a line naming the device and the agent.
     let mut intent = device_actor(device);

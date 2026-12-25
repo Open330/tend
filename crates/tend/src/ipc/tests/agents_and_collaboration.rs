@@ -2337,7 +2337,6 @@ async fn widening_a_listing_over_ipc_is_console_only() {
                         links: Vec::new(),
                         withdraw_reply_wakes: Vec::new(),
                         recipient_slot: None,
-                        rested_holds: Vec::new(),
                         external_expires_at: None,
                     },
                 )
@@ -2543,7 +2542,6 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
-                rested_holds: Vec::new(),
                 external_expires_at: None,
             },
         )
@@ -2581,7 +2579,6 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
-                rested_holds: Vec::new(),
                 external_expires_at: None,
             },
         )
@@ -2713,7 +2710,6 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
-                rested_holds: Vec::new(),
                 external_expires_at: None,
             },
         )
@@ -2877,7 +2873,6 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
-                rested_holds: Vec::new(),
                 external_expires_at: None,
             },
         )

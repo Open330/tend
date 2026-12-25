@@ -599,8 +599,8 @@ async fn send_request(
                 provenance.owner = owner.map(Box::new);
                 let sender_work = topology.durable_work(&sender);
                 match collaboration
-                    .create_past_rested(
-                        store,
+                    .create_watching(
+                        Some(store),
                         sender,
                         recipient,
                         *request,

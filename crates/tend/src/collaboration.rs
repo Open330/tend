@@ -2258,11 +2258,6 @@ pub struct NewRequest {
     /// from a client.
     #[serde(skip)]
     pub recipient_slot: Option<RecipientSlot>,
-    /// Open follow-ups from the person whose sessions are at rest, set by the
-    /// daemon ([`CollaborationStore::create_past_rested`]); their
-    /// reservations do not hold back this one. Never read from a client.
-    #[serde(skip)]
-    pub rested_holds: Vec<String>,
     /// The engagement expiry an external dispatch must not outlive, threaded by
     /// [`CollaborationStore::external_dispatch`] so the deadline is rechecked
     /// under the store transaction lock in `create` (a dispatch that waited on
@@ -2325,7 +2320,6 @@ impl Default for NewRequest {
             links: Vec::new(),
             withdraw_reply_wakes: Vec::new(),
             recipient_slot: None,
-            rested_holds: Vec::new(),
             external_expires_at: None,
             task_contract: None,
             supersedes_request_id: None,
@@ -4577,9 +4571,35 @@ impl CollaborationStore {
         Box::pin(self.create_from_pane(from, to, input, provenance, sender_work, None)).await
     }
 
-    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
     pub(crate) async fn create_from_pane(
         &self,
+        from: Participant,
+        to: Participant,
+        input: NewRequest,
+        provenance: Option<CollaborationProvenance>,
+        sender_work: Option<(String, String)>,
+        source_wait_since: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Box::pin(self.create_watching(
+            None,
+            from,
+            to,
+            input,
+            provenance,
+            sender_work,
+            source_wait_since,
+        ))
+        .await
+    }
+
+    /// [`Self::create_from_pane`] with the daemon's live sessions: the
+    /// person's verified follow-up is not held back by an earlier one whose
+    /// session is at rest ([`hold_review::rested_holds`]).
+    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
+    #[allow(clippy::too_many_arguments)] // `create_from_pane`'s, and the registry
+    pub(crate) async fn create_watching(
+        &self,
+        registry: Option<&crate::state::Store>,
         from: Participant,
         mut to: Participant,
         input: NewRequest,
@@ -4722,8 +4742,24 @@ impl CollaborationStore {
         if !to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX) {
             to.verified_launch_id = None;
         }
-        let execute_scope =
-            execute_overlap::reserve(self.requests.read().await.values(), &to, &input)?;
+        let execute_scope = {
+            // Judged here, under the transaction lock and against the
+            // sessions as they are now, never from an earlier look.
+            let person = provenance.as_ref().is_some_and(|p| p.owner.is_some());
+            let agents = match registry {
+                Some(registry) if person && hold_review::is_pathless_execute(&input) => {
+                    registry.hold().await.agents()
+                }
+                _ => Vec::new(),
+            };
+            let requests = self.requests.read().await;
+            let rested = hold_review::rested_holds(&requests, &agents, now);
+            execute_overlap::reserve(
+                requests.values().filter(|held| !rested.contains(&held.id)),
+                &to,
+                &input,
+            )?
+        };
         if let Some(old_id) = &input.supersedes_request_id {
             let requests = self.requests.read().await;
             let old = requests
