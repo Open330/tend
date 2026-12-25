@@ -271,10 +271,12 @@ pub fn draft_typed(raw: &str, kind: AgentKind) -> bool {
     let blank = |at: usize| lines[at].trim_matches(['›', '❯', ' ', '\u{a0}']).is_empty();
     let rows = match kind {
         AgentKind::ClaudeCode => {
-            let is_rule = |line: &str| line.chars().count() >= 5 && line.chars().all(|c| c == '─');
+            // The box's own edges start at the left; a draft's lines are
+            // indented, so a rule in one is not an edge. The upper edge may
+            // carry a label.
             let mut rules = (0..lines.len())
                 .rev()
-                .filter(|&at| is_rule(lines[at].trim()));
+                .filter(|&at| lines[at].starts_with("─────"));
             let (Some(bottom), Some(top)) = (rules.next(), rules.next()) else {
                 return false;
             };
@@ -293,14 +295,18 @@ pub fn draft_typed(raw: &str, kind: AgentKind) -> bool {
             let Some(at) = lines.iter().rposition(|line| line.starts_with('›')) else {
                 return false;
             };
-            // An empty composer shows its placeholder there. A blank first
-            // line may start a draft that goes on right below it.
-            let end = if blank(at) {
-                (at + 1..lines.len()).find(|&row| blank(row))
-            } else {
-                Some(at + 1)
-            };
-            at..end.unwrap_or(lines.len())
+            // A blank first line may start a draft that goes on right below.
+            // The key hints can stand there too: a draft's lines have a gap
+            // and the hints below them.
+            let below = (at + 1..lines.len()).find(|&row| blank(row));
+            let end = below.filter(|&end| {
+                blank(at)
+                    && (end..lines.len()).any(|row| !blank(row))
+                    && !lines[at + 1..end]
+                        .iter()
+                        .any(|line| line.contains("? for shortcuts"))
+            });
+            at..end.unwrap_or(at + 1)
         }
         _ => return false,
     };
@@ -508,6 +514,8 @@ mod tests {
             "❯ \u{1b}[7mx\u{1b}[0m",
             "❯ why does esc to interrupt appear?",
             "! ls",
+            "❯ please fix\n  ────────────────────\n  ❯",
+            "❯ please fix\n  ────────────────────\n  and this",
         ] {
             assert!(
                 draft_typed(&claude(typed), AgentKind::ClaudeCode),
@@ -540,6 +548,15 @@ mod tests {
                 "{not_typed:?}"
             );
         }
+        // The key hints may follow without a gap.
+        for hints in [
+            "› \n  ? for shortcuts",
+            "› \n  ? for shortcuts\n\n  3 warnings\n",
+        ] {
+            assert!(!draft_typed(hints, AgentKind::Codex), "{hints:?}");
+        }
+        let labelled = claude("❯ half typed").replacen("─\n❯", " my-session ──\n❯", 1);
+        assert!(draft_typed(&labelled, AgentKind::ClaudeCode));
         // A custom status line hides every known prompt mark.
         let custom = claude("❯ half typed").replace("⏵⏵ auto mode on", "~/repo · 42%");
         assert!(draft_typed(&custom, AgentKind::ClaudeCode));
