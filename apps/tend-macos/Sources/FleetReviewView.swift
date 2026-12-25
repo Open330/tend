@@ -287,7 +287,7 @@ struct FleetReviewDetail: View {
                     }
                     if let changed = work.finishedTime {
                         Text("·")
-                        Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                        TendRelativeTime(changed)
                             .monospacedDigit()
                     }
                 }
@@ -586,7 +586,7 @@ private struct FleetReviewInbox: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if let changed = work.finishedTime {
-                    Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(changed)
                         .font(TendType.meta)
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
@@ -761,7 +761,7 @@ private struct FleetReviewDigest: View {
                 }
                 Spacer(minLength: 6)
                 if let changed = work.finishedTime {
-                    Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(changed)
                         .font(TendType.meta)
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()

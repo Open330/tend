@@ -265,7 +265,7 @@ struct FleetWorkCard: View {
             }
             Spacer(minLength: 4)
             if let time = FleetBoard.shownTime(work) {
-                Text(time, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                TendRelativeTime(time)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()
@@ -347,7 +347,7 @@ struct FleetCompactRow: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             if let time {
-                Text(time, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                TendRelativeTime(time)
                     .font(TendType.meta)
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)

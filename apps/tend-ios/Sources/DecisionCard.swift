@@ -296,7 +296,7 @@ struct DecisionCard: View {
     @ViewBuilder
     private var time: some View {
         if let since = decision.since {
-            Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+            TendRelativeTime(since)
                 .monospacedDigit()
                 .fixedSize()
         }

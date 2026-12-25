@@ -308,7 +308,7 @@ struct NowBox: View {
                 Text(label.uppercased()).font(TendType.section).tracking(0.4).foregroundStyle(tint)
                 Spacer()
                 if let since = agent.since {
-                    Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(since)
                         .font(TendType.meta).monospacedDigit().foregroundStyle(TendInk.tertiary)
                 }
             }

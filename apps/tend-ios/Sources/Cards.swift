@@ -107,7 +107,7 @@ struct MetaRow: View {
             }
             Spacer(minLength: 4)
             if let since {
-                Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                TendRelativeTime(since)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()
@@ -131,7 +131,7 @@ struct DecidedCard: View {
                     .accessibilityIdentifier("pastOutcome")
                 Spacer(minLength: 4)
                 if let at = past.at {
-                    Text(at, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(at)
                         .font(TendType.meta)
                         .monospacedDigit()
                         .foregroundStyle(TendSurface.metaText)
@@ -480,7 +480,7 @@ struct WorkCard: View {
     @ViewBuilder
     private var time: some View {
         if let time = unit.time {
-            Text(time, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+            TendRelativeTime(time)
                 .monospacedDigit()
                 .fixedSize()
         }

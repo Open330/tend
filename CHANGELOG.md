@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An external participant with no open engagement is told that, instead of an authentication error that suggests connecting again.
 - `tend init` run from Tend for Mac's own copy no longer stops with "`cargo` not found" on a Mac without Rust. It looked for an installed `tendd` only on `PATH`; it now also finds the one beside itself, and the login item it writes starts that one.
 - "Open System Settings" beside a denied notification permission opens Tend's own page instead of the list of every app.
+- Settings › Notifications and the welcome guide show your answer as soon as you give it in the macOS banner. They kept saying "macOS will ask" until you left Tend and came back.
+- "5 min. ago" on a card in Tend for Mac and the iOS app keeps counting while the card stays on screen. A card that did not change kept the time it was first drawn with, such as "in 0 sec.".
 
 ## [0.10.87] - 2026-12-24
 

@@ -166,7 +166,7 @@ struct CantAnswerRow: View {
                 }
                 Text(verbatim: decision.host).lineLimit(1)
                 if let since = decision.since {
-                    Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                    TendRelativeTime(since)
                         .monospacedDigit()
                         .fixedSize()
                 }

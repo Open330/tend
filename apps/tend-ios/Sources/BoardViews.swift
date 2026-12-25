@@ -637,7 +637,7 @@ struct WorkDetailView: View {
                         }
                         Spacer(minLength: 4)
                         if let time = u.time {
-                            Text(time, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                            TendRelativeTime(time)
                                 .font(TendType.meta).monospacedDigit().foregroundStyle(TendInk.tertiary)
                         }
                     }

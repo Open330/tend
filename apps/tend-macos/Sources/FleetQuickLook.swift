@@ -178,7 +178,7 @@ struct FleetQuickLookView: View {
                         .font(TendType.label.weight(.semibold))
                         .foregroundStyle(status.needsAttention ? Color.orange : Color.secondary)
                     if let since {
-                        Text(since, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                        TendRelativeTime(since)
                             .font(TendType.meta)
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
