@@ -4043,35 +4043,29 @@ async fn errored_sender(ago: time::Duration) -> IdlePrimary {
 
 /// `%1` answered a request the session on `%2` sent.
 async fn owed_a_reply(fixture: IdlePrimary) -> IdlePrimary {
-    let request = fixture
-        .mailbox
-        .create(
-            fixture.recipient.clone(),
-            fixture.sender.clone(),
-            NewRequest {
-                body: "secret request body".into(),
-                expects_reply: true,
-                ..NewRequest::default()
-            },
-        )
+    let request = Box::pin(fixture.mailbox.create(
+        fixture.recipient.clone(),
+        fixture.sender.clone(),
+        NewRequest {
+            body: "secret request body".into(),
+            expects_reply: true,
+            ..NewRequest::default()
+        },
+    ))
+    .await
+    .unwrap();
+    Box::pin(fixture.mailbox.claim_by_id(&fixture.sender, &request.id))
         .await
         .unwrap();
-    fixture
-        .mailbox
-        .claim_by_id(&fixture.sender, &request.id)
-        .await
-        .unwrap();
-    fixture
-        .mailbox
-        .reply(
-            &fixture.sender,
-            &request.id,
-            RequestStatus::Completed,
-            "secret reply body".into(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+    Box::pin(fixture.mailbox.reply(
+        &fixture.sender,
+        &request.id,
+        RequestStatus::Completed,
+        "secret reply body".into(),
+        Vec::new(),
+    ))
+    .await
+    .unwrap();
     fixture
 }
 
