@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.88] - 2026-12-25
+
 ### Added
 - An agent's details show its last input: about how many tokens it last sent the model, how long ago, and whether the provider's cache time has passed ("~150k tokens · 1h ago · cache may have expired"), so you can see before resuming a rested agent that its context is likely to be sent again without the cache. The size is that of the last request, not a forecast of the next. Claude Code only for now, in `tend watch`, the dashboard's Explore, Tend for Mac and the iOS app. It appears after the agent's next finished turn, and is absent while it works and after its session starts again: a resume, a compaction or an account swap. Restarting tendd keeps it. Capability `last_input_v1`.
 - Tell an idle agent that waits on its own background work from one with nothing left to do, across every host at once. An agent whose turn ended with a background shell, subagent, monitor or scheduled prompt still going reads "background · 1 shell" in place of "idle" in `tend status`, `tend watch` and `tend fleet watch`, and "In background" in the dashboard's Explore, Tend for Mac and the iOS app; it goes on by itself when that finishes. `tend status` lists such agents in their own "Background" section for a day, after which they fold into "Earlier" like any idle agent. Details say "None left" when the agent reported nothing running, and say nothing when it did not report. Claude Code only for now, from the agent's next finished turn; only counts are kept, never commands or descriptions. On the Home board their cards stay in Finished, where their answer is read, and say "In background". Capability `background_work_v1`.
