@@ -264,8 +264,13 @@ pub fn read_idle_prompt(raw: &str, kind: AgentKind) -> IdlePrompt {
 ///
 /// Read on its own, not from [`read_idle_prompt`]: that one proves a prompt
 /// empty and gives up on anything it does not know, where text would be missed.
+/// A capture without any styling (herdr's) cannot tell a suggestion from typed
+/// text and shows no draft.
 #[must_use]
 pub fn draft_typed(raw: &str, kind: AgentKind) -> bool {
+    if !raw.contains("\u{1b}[") {
+        return false;
+    }
     let screen = crate::screen::strip_ansi(raw);
     let lines: Vec<&str> = screen.lines().collect();
     let blank = |at: usize| lines[at].trim_matches(['›', '❯', ' ', '\u{a0}']).is_empty();
@@ -501,9 +506,9 @@ mod tests {
     fn only_typed_text_is_a_draft() {
         let claude = |row: &str| {
             let rule = "─".repeat(20);
-            format!("⏺ Done.\n\n{rule}\n{row}\n{rule}\n  ⏵⏵ auto mode on\n")
+            format!("\u{1b}[39m⏺ Done.\n\n{rule}\n{row}\n{rule}\n  ⏵⏵ auto mode on\n")
         };
-        let codex = |row: &str| format!("• Done.\n\n{row}\n\n  ? for shortcuts\n");
+        let codex = |row: &str| format!("\u{1b}[39m• Done.\n\n{row}\n\n  ? for shortcuts\n");
         for typed in [
             "❯ half typed",
             "❯\u{a0}half typed\u{1b}[7m \u{1b}[0m",
@@ -549,18 +554,19 @@ mod tests {
             );
         }
         // The key hints may follow without a gap.
-        for hints in [
-            "› \n  ? for shortcuts",
-            "› \n  ? for shortcuts\n\n  3 warnings\n",
-        ] {
-            assert!(!draft_typed(hints, AgentKind::Codex), "{hints:?}");
+        for more in ["", "\n\n  3 warnings\n"] {
+            let screen = format!("\u{1b}[39m› \n  ? for shortcuts{more}");
+            assert!(!draft_typed(&screen, AgentKind::Codex), "{more:?}");
         }
+        // Without styling, a suggestion looks like typed text.
+        let unstyled = crate::screen::strip_ansi(&claude("❯ run the tests"));
+        assert!(!draft_typed(&unstyled, AgentKind::ClaudeCode));
         let labelled = claude("❯ half typed").replacen("─\n❯", " my-session ──\n❯", 1);
         assert!(draft_typed(&labelled, AgentKind::ClaudeCode));
         // A custom status line hides every known prompt mark.
         let custom = claude("❯ half typed").replace("⏵⏵ auto mode on", "~/repo · 42%");
         assert!(draft_typed(&custom, AgentKind::ClaudeCode));
-        assert!(!draft_typed("$ ls\n", AgentKind::ClaudeCode));
+        assert!(!draft_typed("\u{1b}[39m$ ls\n", AgentKind::ClaudeCode));
     }
 
     struct FakePane {

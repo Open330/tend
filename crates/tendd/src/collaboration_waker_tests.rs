@@ -4154,8 +4154,8 @@ async fn a_reply_wake_waits_for_the_persons_draft() {
         let fixture = owed_a_reply(idle_primary_of(kind, time::Duration::minutes(5)).await).await;
         let empty = fixture.screen.lock().unwrap().clone();
         *fixture.screen.lock().unwrap() = match kind {
-            AgentKind::Codex => "• Done.\n\n› half typed\n\n  ? for shortcuts\n".into(),
-            _ => EMPTY_CLAUDE_PROMPT.replace('❯', "❯ half typed"),
+            AgentKind::Codex => "\u{1b}[39m• Done.\n\n› half typed\n\n  ? for shortcuts\n".into(),
+            _ => EMPTY_CLAUDE_PROMPT.replace('❯', "\u{1b}[39m❯ half typed"),
         };
         fixture.scan().await;
         assert!(fixture.typed().is_empty(), "{:?}", fixture.typed());
