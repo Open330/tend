@@ -187,7 +187,14 @@ export function mountExplore(root, deps) {
   /// not done: it goes on by itself.
   const inBackground = (item) => Boolean(item.background?.length);
   const stateClass = (item) => (inBackground(item) ? "active" : item.group);
-  const stateWord = (item, state) => (inBackground(item) ? S.inBackground : S.stateLabels[state] || state);
+  /// The words of a pane's or a card's status. A usage cap and a question
+  /// left behind say so (`item.status`), as on Home and in Tend for Mac:
+  /// the raw state beside them is only "error" or "idle".
+  const stateWord = (item) => {
+    if (inBackground(item)) return S.inBackground;
+    const own = item.status === "limited" || item.status === "asked";
+    return S.status({ status: own ? item.status : item.agent?.state || item.state });
+  };
 
   function row(item) {
     const node = el("button", `ex-row ${item.group}${view.open?.id === item.id ? " selected" : ""}`);
@@ -200,7 +207,7 @@ export function mountExplore(root, deps) {
     else node.append(icon(item.agent ? "people" : "terminal"));
     node.append(el("span", "ex-name", item.title || item.pane));
     node.classList.add("pane");
-    node.append(el("span", "ex-sub", item.agent ? stateWord(item, item.agent.state) : item.command));
+    node.append(el("span", "ex-sub", item.agent ? stateWord(item) : item.command));
     node.addEventListener("click", () => openPane(item));
     return node;
   }
@@ -377,7 +384,7 @@ export function mountExplore(root, deps) {
     const mark = item.product ? logo(item.product) : null;
     head.append(mark || icon(item.state ? "people" : "terminal"));
     head.append(el("span", "ex-card-title", item.title));
-    if (item.state) head.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item, item.state)));
+    if (item.state) head.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item)));
     head.append(el("span", "ex-card-pane", item.pane), icon("chevron", "ex-card-go"));
     head.addEventListener("click", () => openPane(item.row));
     box.append(head);
@@ -513,7 +520,7 @@ export function mountExplore(root, deps) {
     meta.append(hostBadge(item.host, item.local), el("span", null, [item.session, item.window, item.repo].filter(Boolean).join(" · ")));
     titles.append(meta);
     top.append(titles);
-    if (item.agent) top.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item, item.agent.state)));
+    if (item.agent) top.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item)));
     if (item.local) top.append(button(S.paneMessages, () => go(messagesLink(paneMessagesState(item))), "btn small", "people"));
     // Invite someone to this pane or its window (they land on share.html);
     // the dialog is sharing-admin.mjs's.

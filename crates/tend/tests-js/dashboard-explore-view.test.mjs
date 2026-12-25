@@ -37,6 +37,7 @@ const deps = {
   S: new Proxy(
     {
       stateLabels: {},
+      status: (v) => v.status || "",
       statusGroups: {},
       exploreIdleSessions: (count) => `${count} idle sessions`,
       exploreSorts: { topology: "Topology", recent: "Latest activity", myPrompt: "My latest prompt", agentActivity: "Agent latest update" },
@@ -333,4 +334,35 @@ test("a deep link opens a window, falls back to its session, and a workspace fil
   assert.ok(find(box, (n) => n.dataset?.id === "mba:s:%1"), "the workspace's panes");
   window.location.hash = "";
   explore.destroy();
+});
+
+test("a usage cap and a question left behind are named, not their raw state", async () => {
+  const { stringsFor } = await import("../src/dashboard/web/home-strings.mjs");
+  const agent = (n, more) => ({ agent_session_id: `s${n}`, kind: "claude_code", pane: `%${n}`, tmux_socket: "s", last_prompt: `task ${n}`, ...more });
+  const agents = [
+    agent(1, { state: "error", rate_limit_scope: "five_hour" }),
+    agent(2, { state: "idle", rate_limit_scope: "five_hour" }),
+    agent(3, { state: "idle", awaiting_reply: { question: "Ship?" } }),
+    agent(4, { state: "error" }),
+    agent(5, { state: "idle", background: { shells: 1 } }),
+    agent(6, { state: "idle" }),
+  ];
+  const panes = agents.map((a, i) => ({ pane_id: a.pane, socket: "s", session: "w", window_index: "0", window_name: "one", pane_index: String(i) }));
+  for (const [lang, words] of [
+    ["en", ["Limited", "Limited", "Asked you", "Error", "In background", "Idle"]],
+    ["ko", ["제한됨", "제한됨", "답을 기다림", "오류", "백그라운드 작업 중", "대기"]],
+  ]) {
+    const page = new Node("div");
+    const own = mountExplore(page, { ...deps, S: stringsFor(lang) });
+    own.update({ hosts: [{ alias: "mba", local: true, state: "online", remote: { agents, panes } }] });
+    const rowOf = (n) => find(page, (node) => node.dataset?.id === `mba:s:%${n}`);
+    const sub = (node, cls) => find(node, (n) => n.className.split(" ").includes(cls))?.textContent;
+    assert.deepEqual(agents.map((_, i) => sub(rowOf(i + 1), "ex-sub")), words, `${lang}: list`);
+    // The open pane's heading says the same.
+    agents.forEach((_, i) => {
+      rowOf(i + 1).click();
+      assert.equal(sub(page, "ex-state"), words[i], `${lang}: heading ${i + 1}`);
+    });
+    own.destroy();
+  }
 });
