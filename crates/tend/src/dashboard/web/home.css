@@ -644,6 +644,7 @@ dialog input.rv-check { flex: none; width: auto; min-height: 0; margin: 0; paddi
 .ex-state { font-size: var(--size-meta); font-weight: 600; color: var(--text-secondary); }
 .ex-state.attention { color: var(--orange); }
 .ex-state.active { color: var(--blue); }
+.ex-state.limited { color: var(--purple); }
 .ex-output { flex: 1; min-height: 0; margin: 0; padding: 12px 16px; overflow: auto; background: var(--terminal); color: var(--text); font: 12px / 1.4 ui-monospace, "SF Mono", Menlo, Consolas, "Cascadia Mono", "tend-nerd-symbols", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ex-status:empty { display: none; }
 .ex-status { margin: 0; padding: 6px 16px; font-size: var(--size-meta); color: var(--text-secondary); border-top: 1px solid var(--border); }
