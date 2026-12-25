@@ -430,3 +430,11 @@ func humanReceiptsAreWrittenOnlyWhenTheyChange() throws {
     h.center.ingestHumanRequests([message, try humanAttentionMessage(host: "rtzr")])
     #expect(defaults.humanWrites == 2, "the stored receipts are already current")
 }
+
+@Test("Open System Settings links to Tend's own notification page")
+func notificationSettingsLinkNamesTheApp() {
+    #expect(TendSystemNotificationPage.url(bundleID: "dev.tend.mac").absoluteString
+        == "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=dev.tend.mac")
+    #expect(TendSystemNotificationPage.url(bundleID: nil).absoluteString
+        == "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+}

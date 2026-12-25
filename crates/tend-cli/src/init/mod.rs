@@ -271,7 +271,7 @@ fn preflight_ok(
     // A release installation is already built; wiring it never invokes cargo.
     let blockers: Vec<_> = blockers
         .into_iter()
-        .filter(|blocker| !(blocker.contains("`cargo`") && which::which("tendd").is_ok()))
+        .filter(|blocker| !(blocker.contains("`cargo`") && files::launchd::find_tendd().is_some()))
         .collect();
     if !blockers.is_empty() && !uninstall {
         for b in &blockers {

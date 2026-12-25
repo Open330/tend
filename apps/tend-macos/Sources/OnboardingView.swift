@@ -1101,9 +1101,7 @@ private struct OnboardingNotificationsPage: View {
                 Label("Notifications for Tend are off in System Settings.", systemImage: "bell.slash")
                     .foregroundStyle(.orange)
                 Button("Open System Settings") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    NSWorkspace.shared.open(TendSystemNotificationPage.url())
                 }
                 .buttonStyle(.tendSecondary)
             }
