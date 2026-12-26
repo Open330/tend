@@ -473,7 +473,9 @@ Korean) is [EXTERNAL.md](EXTERNAL.md).
    or a local agent in that Work calls `tend_call_peer` with target
    `@dots`. The engagement's first send, new text, and anything with an input or a
    basis commit (an identical request included) wait for your approval in the
-   decision queue, which shows the exact payload and recipient. A reply to a
+   decision queue, which shows the exact payload and recipient. The exception
+   is new text to a participant you let get text-only questions without asking
+   ([EXTERNAL.md](EXTERNAL.md); off by default). A reply to a
    participant's question or message always waits for your approval, with no
    size exemption. Inputs above the engagement's input
    level are refused. `tend external outbound` lists what went out and what

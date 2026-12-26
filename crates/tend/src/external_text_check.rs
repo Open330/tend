@@ -67,13 +67,16 @@ macro_rules! pattern {
     };
 }
 
-const SECRET_NAME: &str = r"(?:pass(?:word|code|wd|phrase)|\bpwd|\bpw\b|\botp|\bpin|secret|token|credential|api[ _-]?key|(?:access|private)[ _-]?key|비밀\s?번호|비번|암호|패스워드|시크릿|토큰|인증\s?(?:번호|코드|키)|(?:API|접근|비밀|개인)\s?키)s?";
-// The name and its value, whatever quotes, marks or line break stand between
-// them; or the name and then a word with a digit in it.
+const PASSWORD: &str = r"(?:pass(?:word|code|wd|phrase)|\bpwd|\bpw\b|\botp|\bpin|secret|credential|api[ _-]?key|(?:access|private)[ _-]?key|비밀\s?번호|비번|암호|패스워드|시크릿|인증\s?(?:번호|코드|키)|(?:API|접근|비밀|개인)\s?키)s?";
+/// Before a value: quotes, brackets, marks or a line break.
+const OPEN: &str = r#"[\s"'`*_(\[]"#;
+// The name and its value, with "is", a colon or the like between them; the
+// name and then a word with a digit in it; or, for a password, a word that
+// mixes letters and digits, or four digits, a few words later.
 pattern!(
     SECRET_WORD,
     format!(
-        r#"(?i){SECRET_NAME}[\s"'`*_)\]]*(?:(?:[:=]|\bis\b|은|는|이|가)[\s"'`*_(\[]*[^\s"'`*_(\[]|(?:을|를)[\s"'`*_(\[]*[a-z0-9]|[\s"'`*_(\[]\S*\p{{Nd}})"#
+        r#"(?i)(?:{PASSWORD}|tokens?|토큰)[\s"'`*_)\]]*(?:(?:[:=→]|->|-\s|\bis\b|\bwas\b){OPEN}*[^\s"'`*_(\[]|(?:은|는|이|가|을|를){OPEN}*[a-z0-9]|{OPEN}\S*\p{{Nd}})|{PASSWORD}(?:(?:은|는|이|가)\s*\S|(?:[^\S\n]+\S+){{0,4}}[^\S\n]+\S*(?:[a-z]\d|\d[a-z]|\d{{4}}))"#
     )
 );
 pattern!(
@@ -91,7 +94,18 @@ pattern!(
 );
 pattern!(
     SHORT_PHONE,
-    r"(?:^|\P{Nd})\p{Nd}{3}[-. ~_]\p{Nd}{4}(?:\P{Nd}|$)"
+    r"(?:^|\P{Nd})\p{Nd}{3}[-. _]\p{Nd}{4}(?:\P{Nd}|$)"
+);
+// A number that starts with 0 the way a phone number does, however its
+// parts are set apart.
+pattern!(
+    PHONE,
+    r"(?:^|\P{Nd})0\p{Nd}{1,2}\P{Nd}{1,3}\p{Nd}{3,4}\P{Nd}{1,3}\p{Nd}{4}(?:\P{Nd}|$)"
+);
+// Long runs of digits that are no such number: 10,000,000 and 2024-2026.
+pattern!(
+    AMOUNT,
+    r"^\s*(?:[1-9]\d{0,2}(?:,\d{3})+|(?:19|20)\d\d\s?[-~]\s?(?:19|20)\d\d)\s*$"
 );
 pattern!(
     DATE,
@@ -103,7 +117,7 @@ pattern!(
 );
 pattern!(
     INTERNAL,
-    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|[0-9a-f]{0,4}::[0-9a-f]"
+    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?:[^0-9a-z]|$)"
 );
 pattern!(
     LINK,
@@ -215,9 +229,11 @@ pub fn check(text: &str, private_names: &[String]) -> BTreeSet<Finding> {
         }
     }
     let numbers = DIGIT_RUN.find_iter(text).any(|run| {
-        run.as_str().chars().filter(|c| c.is_numeric()).count() >= 8 && !DATE.is_match(run.as_str())
+        run.as_str().chars().filter(|c| c.is_numeric()).count() >= 8
+            && !DATE.is_match(run.as_str())
+            && !AMOUNT.is_match(run.as_str())
     });
-    if numbers || SHORT_PHONE.is_match(text) {
+    if numbers || SHORT_PHONE.is_match(text) || PHONE.is_match(text) {
         found.insert(Finding::PhoneOrIdNumber);
     }
     // A long run with a digit in it, or longer than any word.
@@ -262,6 +278,10 @@ mod tests {
             "비밀번호 없이 로그인하는 방식과 토큰을 갱신하는 방식을 비교해 주세요.",
             "재시도 간격은 30, 60, 90, 120초입니다. 및/또는/혹은 다른 값이 나을까요?",
             "Which tokens should expire first, and is Node.js fine for this? Use a 2:1 ratio.",
+            "토큰이 만료되면 어디에서 갱신하나요? 토큰은 어디에 저장하나요?",
+            "Is std::fs or std::collections::HashMap the better example?",
+            "10,000,000 rows in 2024-2026, 100~1000명씩 나누면 될까요?",
+            "Would a password manager or passkeys suit 30 people better?",
             "이 경고 ⚠️ 가 ❤️ 보다 눈에 띄나요?",
         ] {
             assert_eq!(kinds(text), [], "{text}");
@@ -287,6 +307,15 @@ mod tests {
             ("credentials: admin/hunter", Secret),
             ("**password**: hunter", Secret),
             (r#""passcode": "hunter""#, Secret),
+            ("password was hunter", Secret),
+            ("password - hunter", Secret),
+            ("password → hunter", Secret),
+            ("password for prod is hunter2", Secret),
+            ("비밀번호 값은 hunter2", Secret),
+            ("아이디/비번 admin hunter2", Secret),
+            ("OTP 번호 123456", Secret),
+            ("비밀번호는 호랑이", Secret),
+            ("토큰은 abcdef", Secret),
             ("Authorization: Bearer abc.def", Secret),
             ("-----BEGIN OPENSSH PRIVATE KEY-----", Secret),
             ("ｐａｓｓｗｏｒｄ： hunter2", Secret),
@@ -305,6 +334,7 @@ mod tests {
             ("900101-1234567", PhoneOrIdNumber),
             ("call 555-1234", PhoneOrIdNumber),
             ("010,1234,5678", PhoneOrIdNumber),
+            ("010, 1234, 5678", PhoneOrIdNumber),
             ("010~1234~5678", PhoneOrIdNumber),
             ("010_1234_5678로", PhoneOrIdNumber),
             ("⁰¹⁰¹²³⁴⁵⁶⁷⁸", PhoneOrIdNumber),
@@ -328,6 +358,8 @@ mod tests {
             ("on build-box.local now", InternalAddress),
             ("at 192.168.0.12", InternalAddress),
             ("at fe80::1", InternalAddress),
+            ("주소는fe80::1ff:fe23에", InternalAddress),
+            ("on ::1", InternalAddress),
             ("db.prod.internal", InternalAddress),
             ("https://example.com/a", Link),
             ("docs at example.com", Link),

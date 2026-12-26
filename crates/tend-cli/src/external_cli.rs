@@ -107,7 +107,8 @@ enum ExternalCmd {
     /// Send an assignment to an engagement's participant. The engagement's
     /// first send, new text, and anything with an input or a basis commit
     /// wait for your approval in the decision queue (it shows the exact
-    /// payload).
+    /// payload). New text alone does not while the dashboard has text-only
+    /// questions to that participant going out without asking.
     Assign {
         /// The engagement id (`tend external engagements`).
         #[arg(long)]

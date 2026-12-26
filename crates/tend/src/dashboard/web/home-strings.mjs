@@ -126,8 +126,8 @@ const EN = {
     turnedOn: "Turned on. You can turn it off here at any time.",
     turnedOff: "Turned off. New text-only questions wait for you again. A text-only one identical to a request you approved before can still go out at once.",
     unsentLeft: (n) => (n === null
-      ? "Turned off, but whether texts that had not left yet wait for you could not be read. Press Turn off again, and do so before you go back to an older version of Tend."
-      : `Turned off, but ${n} ${n === 1 ? "text that had not left yet" : "texts that had not left yet"} could not be made into approval cards. This version still asks you before sending. Turn it off again before you go back to an older version of Tend.`),
+      ? "Turned off, but whether texts that had not left yet wait for you could not be read. Press Turn off again, or run tend external end-standing-text NAME, before you go back to an older version of Tend."
+      : `Turned off, but ${n} ${n === 1 ? "text that had not left yet" : "texts that had not left yet"} could not be made into approval cards. This version still asks you before sending. Press Turn off again, or run tend external end-standing-text NAME, before you go back to an older version of Tend.`),
     signIn: "To let text-only questions go out without asking you, sign in to this dashboard with your account in a browser. The dashboard token can only turn that off.",
     title: (name) => `Send text-only questions to ${name} without asking me`,
     days: (max) => `For how many days from now (1 to ${max})`,
@@ -946,8 +946,8 @@ const KO = {
     turnedOn: "켰습니다. 언제든 여기서 끌 수 있습니다.",
     turnedOff: "껐습니다. 텍스트만 있는 새 질문은 다시 승인을 기다립니다. 전에 승인한 요청과 내용이 똑같은 텍스트만 있는 질문은 바로 나갈 수 있습니다.",
     unsentLeft: (n) => (n === null
-      ? "껐지만, 아직 나가지 않은 글이 승인을 기다리는지 읽지 못했습니다. 다시 끄고, 이전 버전의 Tend로 되돌리기 전에도 다시 끄세요."
-      : `껐지만, 아직 나가지 않은 글 ${n}개를 승인 카드로 바꾸지 못했습니다. 이 버전은 보내기 전에 승인을 묻습니다. 이전 버전의 Tend로 되돌리기 전에 다시 끄세요.`),
+      ? "껐지만, 아직 나가지 않은 글이 승인을 기다리는지 읽지 못했습니다. 이전 버전의 Tend로 되돌리기 전에 끄기를 다시 누르거나 tend external end-standing-text NAME을 실행하세요."
+      : `껐지만, 아직 나가지 않은 글 ${n}개를 승인 카드로 바꾸지 못했습니다. 이 버전은 보내기 전에 승인을 묻습니다. 이전 버전의 Tend로 되돌리기 전에 끄기를 다시 누르거나 tend external end-standing-text NAME을 실행하세요.`),
     signIn: "텍스트만 있는 질문을 묻지 않고 보내려면 브라우저에서 내 계정으로 이 대시보드에 로그인한 뒤 켜세요. 대시보드 토큰으로는 끄기만 할 수 있습니다.",
     title: (name) => `${name}에게 텍스트만 있는 질문을 묻지 않고 보내기`,
     days: (max) => `지금부터 며칠 동안 (1~${max})`,

@@ -227,7 +227,9 @@ public_url = "https://tend.example.com"
 4. **일 보내기.** `tend external assign --engagement ENG --objective … --criterion … --input repo=https://… --input excerpt=src/lib.rs:10-40`,
    또는 그 Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를
    지정합니다. 참여의 첫 전송, 새 글, 그리고 입력이나 기준 커밋이 있는 요청(전에
-   승인한 것과 똑같아도)은 결정 큐에서 승인을 기다립니다. 승인 카드는 보낼 내용
+   승인한 것과 똑같아도)은 결정 큐에서 승인을 기다립니다. 텍스트만 있는 질문을
+   묻지 않고 보내도록 켜 둔 참여자에게 가는 새 글은 예외입니다(기본은 꺼짐,
+   [EXTERNAL.md](EXTERNAL.md)). 승인 카드는 보낼 내용
    전체와 수신자를 그대로 보여 줍니다. 외부 질문에 대한 답과 메시지에 대한 답은
    길이에 상관없이 항상 승인을 받습니다. 참여의
    입력 단계보다 높은 입력은 거부됩니다. `tend external outbound`로 나간 것과
