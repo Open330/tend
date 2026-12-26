@@ -69,15 +69,37 @@ macro_rules! pattern {
 
 const PASSWORD: &str = r"(?:pass(?:word|code|wd|phrase)|\bpwd|\bpw\b|\botp|\bpin|secret|credential|api[ _-]?key|(?:access|private)[ _-]?key|비밀\s?번호|비번|암호|패스워드|시크릿|인증\s?(?:번호|코드|키)|(?:API|접근|비밀|개인)\s?키)s?";
 /// Before a value: quotes, brackets, marks or a line break.
-const OPEN: &str = r#"[\s"'`*_(\[]"#;
+const OPEN: &str = r#"[\s"'`“”‘’「『*_(\[]"#;
 // The name and its value, with "is", a colon or the like between them; the
 // name and then a word with a digit in it; or, for a password, a word that
 // mixes letters and digits, or four digits, a few words later.
 pattern!(
     SECRET_WORD,
     format!(
-        r#"(?i)(?:{PASSWORD}|tokens?|토큰)[\s"'`*_)\]]*(?:(?:[:=→]|->|-\s|\bis\b|\bwas\b){OPEN}*[^\s"'`*_(\[]|(?:은|는|이|가|을|를){OPEN}*[a-z0-9]|{OPEN}\S*\p{{Nd}})|{PASSWORD}(?:(?:은|는|이|가)\s*\S|(?:[^\S\n]+\S+){{0,4}}[^\S\n]+\S*(?:[a-z]\d|\d[a-z]|\d{{4}}))"#
+        r#"(?i)(?:{PASSWORD}|tokens?|토큰)[\s"'`“”‘’「『*_)\]]*(?:(?:[:=→]|->|-\s|\bis\b|\bwas\b){OPEN}*[^\s"'`“”‘’「『*_(\[]|(?:은|는|이|가|을|를){OPEN}*[a-z0-9]|{OPEN}\S*\p{{Nd}})|{PASSWORD}(?:(?:은|는|이|가)\s*\S|(?:[^\S\n]+\S+){{0,4}}[^\S\n]+\S*(?:[a-z]\d|\d[a-z]|\d{{4}}))"#
     )
+);
+// A Korean sentence that gives a token: 토큰은 "…", 토큰은 다음과 같습니다: …,
+// or a value a few words on. One that only talks about tokens is Hangul to
+// its end. In English, "the token for … is" and a word with a digit in it.
+pattern!(
+    TOKEN_VALUE,
+    r"(?i)(?:tokens?|토큰)\s?(?:값)?(?:은|는|이|가|을|를)(?:\s*[^\s가-힣?.,!)]|\s*!\S|\s*\S*\p{Nd}|(?:[^\S\n]+[^\s:=→]+){0,4}[^\S\n]*[:=→]\s*\S|\s*(?:다음|아래)[^\n]{0,8}같|\S*(?:\s+\S+){0,4}\s+\S*(?:[a-z]\d|\d[a-z]|\d{4}))|tokens?(?:[^\S\n]+\S+){1,6}[^\S\n]+(?:is|was)\s+\S*\d"
+);
+// A password further into a sentence, or under a shorter name: DB_PASS=…,
+// "pass: …", "the password for … is …", 비밀번호를 …로, four groups of four.
+pattern!(
+    PASSWORD_SAID,
+    r#"(?i)_(?:pass|pwd|pw|pin|otp)[\s"']*[:=]\s*\S|secret_key\w*\s*[:=]|(?:^|[^\w-])pass\s*[:=]\s*\S|(?:password|비밀번호|비번)(?:\s?값(?:은|이)|로|를|을)[\s"'`“”‘’「『*(\[]*[a-z0-9]|passwords?\s+(?:for|of|to|on)(?:[^\S\n]+\S+){1,8}[^\S\n]+(?:is|was)\s+\S|(?:passwords?|비밀번호)[\s:=]+[a-z]{4}(?: [a-z]{4}){3}\b"#
+);
+// One-time and recovery codes, and keys called only "key".
+pattern!(
+    CODE_OR_KEY,
+    r#"(?i)(?:\b(?:cvc|cvv)2?|\b(?:verification|security|auth|login|recovery|backup|one-time|2fa|mfa)\s?codes?|(?:확인|보안|복구|백업)\s?코드|핀\s?번호|\b(?:signing|encryption|licen[sc]e|ssh)\s?key|라이선스\s?키|\bkey\s+is|\bkey\s*[:=]|키(?:는|은))[\s"'`“”‘’「『*:=(]*(?:(?:is|은|는|가)\b)?[\s"'`“”‘’「『*:=(]*\S*\d|(?:seed|recovery) phrase\s*(?:[:=]|\bis\b)"#
+);
+pattern!(
+    KEY_PREFIX,
+    r"(?i)\b(?:sk-|hf_|npm_|whsec_|gh[pousr]_|SG\.)[a-z0-9]{6}|\bbasic\s+[a-z0-9+/=]{10}"
 );
 pattern!(
     SECRET_SHAPE,
@@ -113,11 +135,11 @@ pattern!(
 );
 pattern!(
     LOCAL_PATH,
-    r"(?i)(?:^|[^\p{L}\p{N}.])(?:~[\p{L}\p{N}._-]*/|/[\p{L}\p{N}._-]+/[\p{L}\p{N}._-])|[가-힣]/[a-z0-9._-]+/[a-z0-9._-]|/(?:users|home|root|private|volumes|var|tmp)/|\$\{?home\b|%userprofile%|\b[a-z]:[\\/]|\\\\[\p{L}\p{N}]|\\users\\"
+    r"(?i)(?:^|[^\p{L}\p{N}.])(?:~[\p{L}\p{N}._-]*/|/[\p{L}\p{N}._-]+/[\p{L}\p{N}._-])|[가-힣]~/|[가-힣]/[a-z0-9._-]+/[a-z0-9._-]|/(?:users|home|root|private|volumes|var|tmp)/|\$\{?home\b|%userprofile%|\b[a-z]:[\\/]|\\\\[\p{L}\p{N}]|\\users\\"
 );
 pattern!(
     INTERNAL,
-    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?:[^0-9a-z]|$)"
+    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|\b[a-z][a-z-]*\d+:\d{2,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?:[^0-9a-z]|$)"
 );
 pattern!(
     LINK,
@@ -211,8 +233,16 @@ pub fn check(text: &str, private_names: &[String]) -> BTreeSet<Finding> {
     let text = folded(text);
     let text = text.as_ref();
     if crate::agent_records::redact(text) != text
-        || SECRET_WORD.is_match(text)
-        || SECRET_SHAPE.is_match(text)
+        || [
+            &SECRET_WORD,
+            &TOKEN_VALUE,
+            &PASSWORD_SAID,
+            &CODE_OR_KEY,
+            &KEY_PREFIX,
+            &SECRET_SHAPE,
+        ]
+        .iter()
+        .any(|secret| secret.is_match(text))
     {
         found.insert(Finding::Secret);
     }
@@ -282,6 +312,9 @@ mod tests {
             "Is std::fs or std::collections::HashMap the better example?",
             "10,000,000 rows in 2024-2026, 100~1000명씩 나누면 될까요?",
             "Would a password manager or passkeys suit 30 people better?",
+            "토큰은 보통 30분 뒤에 만료되나요? OAuth 토큰을 매번 새로 받을까요?",
+            "The key idea is caching; which status codes and exit code should it retry?",
+            "Do all tests pass on T::default and std::fs::File?",
             "이 경고 ⚠️ 가 ❤️ 보다 눈에 띄나요?",
         ] {
             assert_eq!(kinds(text), [], "{text}");
@@ -310,6 +343,9 @@ mod tests {
             ("password was hunter", Secret),
             ("password - hunter", Secret),
             ("password → hunter", Secret),
+            ("password: “hunter”", Secret),
+            ("비밀번호는 ‘hunter’", Secret),
+            ("“password” “hunter2”", Secret),
             ("password for prod is hunter2", Secret),
             ("비밀번호 값은 hunter2", Secret),
             ("아이디/비번 admin hunter2", Secret),
@@ -346,11 +382,54 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_inside_a_sentence_asks_the_owner() {
+        for text in [
+            "토큰은: abcdef",
+            "토큰은 “abcdef”",
+            "토큰은 <abcdef>",
+            "토큰은 $ecret!",
+            "토큰은 다음과 같습니다: aB3xK9",
+            "토큰은 아래와 같습니다.\naB3xK9pQ",
+            "토큰은 실제로 aB3xK9pQ 입니다",
+            "토큰은 운영용 123456 입니다",
+            "토큰이 유출됐습니다: aB3xK9",
+            "토큰 값은 aB3xK9pQ",
+            "토큰은운영용 aB3xK9pQ",
+            "the token for prod is aB3xK9",
+            "DB_PASS=hunter",
+            "MYSQL_PWD=hunter",
+            "my_pin=1234",
+            "SECRET_KEY_BASE=abc",
+            "pass: hunter",
+            "The password for our staging database is hunter",
+            "비밀번호 값은 hunter",
+            "비밀번호로 hunter를 써요",
+            "비밀번호를 “hunter”로 바꿨어요",
+            "app password abcd efgh ijkl mnop",
+            "verification code 482913",
+            "2FA code: 482913",
+            "확인 코드 482913",
+            "보안코드 1234",
+            "핀번호 1234",
+            "recovery code ABCD-1234",
+            "seed phrase: apple river stone",
+            "encryption key abc123",
+            "키는 abc123 입니다",
+            "sk-abc12345",
+            "whsec_abcdef12",
+            "Basic YWRtaW46aHVu",
+        ] {
+            assert!(kinds(text).contains(&Finding::Secret), "{text}");
+        }
+    }
+
+    #[test]
     fn places_code_and_odd_characters_ask_the_owner() {
         use Finding::*;
         for (text, finding) in [
             ("see /Users/someone/notes", LocalPath),
             ("see ~/notes", LocalPath),
+            ("경로는~/notes", LocalPath),
             ("see ~someone/notes", LocalPath),
             ("path=/opt/tool/bin", LocalPath),
             ("see $HOME", LocalPath),
@@ -369,6 +448,10 @@ mod tests {
             ("at fe80::1", InternalAddress),
             ("주소는fe80::1ff:fe23에", InternalAddress),
             ("on ::1", InternalAddress),
+            ("ip:fe80::1", InternalAddress),
+            ("주소:fe80::1", InternalAddress),
+            ("mac:aa:bb:cc:dd:ee:ff", InternalAddress),
+            ("db01:80", InternalAddress),
             ("db.prod.internal", InternalAddress),
             ("https://example.com/a", Link),
             ("docs at example.com", Link),
