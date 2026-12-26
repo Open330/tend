@@ -113,19 +113,18 @@ pub(crate) fn launch_alive_in(
 }
 
 /// The probe's process table; empty when it cannot be read (a failed
-/// `ps`, or a host without one). Blocking.
+/// `ps`, one that does not answer in time, or a host without one). Blocking.
 #[cfg(unix)]
 pub(crate) fn read_launch_table() -> Vec<LaunchProcess> {
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,etime="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_launch_table(&String::from_utf8_lossy(&output.stdout))
+    use crate::process_snapshot::{BoundedReader, PROCESS_TABLE_DEADLINE};
+    // Its own reader: a scan that stands still must not refuse this one.
+    static READER: BoundedReader = BoundedReader::new();
+    let mut command = std::process::Command::new("ps");
+    command.args(["-A", "-o", "pid=,ppid=,pgid=,stat=,etime="]);
+    READER
+        .read(command, PROCESS_TABLE_DEADLINE)
+        .map(|stdout| parse_launch_table(&String::from_utf8_lossy(&stdout)))
+        .unwrap_or_default()
 }
 
 /// Windows has no process groups to follow a reparented child by, so the
