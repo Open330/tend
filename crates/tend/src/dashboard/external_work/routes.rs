@@ -165,10 +165,9 @@ async fn outbound(State(state): State<AppState>) -> Response {
             let rows: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|row| {
-                    let used = uses.get(&row.id);
                     let mut value = json!(row);
-                    if let Some(used) = used {
-                        value["text_allowance"] = json!(used);
+                    if let Some(charge) = uses.get(&row.id) {
+                        value["text_allowance"] = json!(charge);
                     }
                     value
                 })
