@@ -49,6 +49,8 @@ pub(super) struct ServerCtx {
     pub(super) work_queue: Arc<super::work_queue::QueueRuntime>,
     pub(super) mux_snapshots: Arc<crate::mux_snapshot_control::MuxSnapshotControl>,
     pub(super) config_path: Option<PathBuf>,
+    /// The activity ledger, when this daemon keeps one.
+    pub(super) activity_path: Option<PathBuf>,
     pub(super) dashboard_url: crate::dashboard_link::DashboardLink,
     pub(super) swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
     /// Where this daemon reads its node id and the Fleet hubs it trusts for
@@ -528,6 +530,7 @@ fn route<'a>(
         | RequestBody::CollaborationHoldReview { .. }
         | RequestBody::CollaborationHoldList { .. }
         | RequestBody::CollaborationHoldRelease { .. }
+        | RequestBody::CollaborationCloseOrphans { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }
         | RequestBody::ExternalEvents { .. }

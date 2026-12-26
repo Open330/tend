@@ -1011,6 +1011,147 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
     serving.await.unwrap();
 }
 
+/// Orphaned reports are previewed and closed only by the operator console:
+/// the report of a sender that is there is kept, that of a gone one closed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one mailbox: refused, kept, changed, then closed
+async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
+    use collaboration::orphan_reports::tests::{agent, scan};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("orphans.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "peer", AgentKind::ClaudeCode).await;
+    let backend: SharedBackend = CountingPaneBackend::new(
+        HostKind::Tmux,
+        vec![
+            collaboration_test_pane("%1", "0"),
+            collaboration_test_pane("%2", "1"),
+        ],
+    );
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let activity = dir.path().join("activity.ndjson");
+    crate::activity::append_entry(
+        &activity,
+        &crate::ActivityEntry::StateTransition(crate::activity::StateTransitionEntry::new(
+            crate::activity::StateTransitionInput {
+                at: time::OffsetDateTime::now_utc() - time::Duration::days(2),
+                kind: AgentKind::ClaudeCode,
+                session_id: "someone".into(),
+                pane: None,
+                session_name: None,
+                cwd: None,
+                from: crate::AgentState::Working,
+                to: crate::AgentState::Idle,
+                state_entered_at: None,
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_activity_path(Some(activity))
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let origin = |pane: &str, console: bool| CollaborationOrigin {
+        pane: pane.into(),
+        socket: (!console).then(|| "default".into()),
+        console,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let sent = client
+        .collaboration_send(
+            &origin("%1", false),
+            "pane:%2",
+            &collaboration::NewRequest {
+                expects_reply: true,
+                body: "step 1 done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .collaboration_claim(&origin("%2", false), &sent.id)
+        .await
+        .unwrap();
+    mailbox
+        .age_for_test(&sent.id, time::Duration::days(30))
+        .await;
+
+    let refused = client
+        .collaboration_close_orphans(&origin("%1", false), 86_400, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("operator console"), "{refused}");
+    let operator = origin("", true);
+    let seen = client
+        .collaboration_close_orphans(&operator, 86_400, None)
+        .await
+        .unwrap();
+    assert!(seen.requests.is_empty() && !seen.closed);
+    assert_eq!(seen.kept.sender_present, 1);
+
+    let orphan = mailbox
+        .create(
+            agent("%8", "worker"),
+            agent("%2", "peer"),
+            collaboration::NewRequest {
+                expects_reply: true,
+                body: "step 2 done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .collaboration_claim(&origin("%2", false), &orphan.id)
+        .await
+        .unwrap();
+    mailbox
+        .age_for_test(&orphan.id, time::Duration::days(30))
+        .await;
+    store.subject_observations().set_scan(scan());
+    let stale = client
+        .collaboration_close_orphans(&operator, 86_400, Some(("old", &seen.revision)))
+        .await;
+    assert!(stale.is_err(), "the set changed since that preview");
+    let seen = client
+        .collaboration_close_orphans(&operator, 86_400, None)
+        .await
+        .unwrap();
+    assert_eq!(seen.requests.len(), 1, "{:?}", seen.kept);
+    let done = client
+        .collaboration_close_orphans(&operator, 86_400, Some(("old", &seen.revision)))
+        .await
+        .unwrap();
+    assert!(done.closed && done.requests[0].request_id == orphan.id);
+    assert_eq!(
+        client
+            .collaboration_get(&operator, &orphan.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Cancelled
+    );
+    assert_eq!(
+        client
+            .collaboration_get(&operator, &sent.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Claimed
+    );
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// An overlap refusal names its holder for this host's caller; the hold is
 /// reviewed and released only by the operator console, never through the
 /// unguarded retirement, and an unknown holder stays held.

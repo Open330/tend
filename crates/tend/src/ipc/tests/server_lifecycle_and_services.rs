@@ -424,6 +424,7 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
         ask: crate::ask::AskStore::in_memory(crate::ask::AskOptions::default()),
         agent_directory: Arc::default(),
         automation: AutomationStore::in_memory(crate::automation::AutomationConfig::default()),
+        activity_path: None,
         restart: None,
         fleet: None,
         pipeline_runs: PipelineRunStore::in_memory(),

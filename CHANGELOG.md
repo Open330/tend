@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
+
 ### Fixed
 - On a Mac, the status pass of tendd no longer stands still when one `ps` does. Now and then a `ps` that normally takes a tenth of a second did not answer for minutes, and until it did closed panes stayed listed and stuck agents were not noticed. That pass now gives up after 10 seconds, goes on with everything else and tries again on its next pass. While it cannot read the processes, agents keep the process details they had; a `ps` that failed used to clear them.
 - A read-only request whose recipient stopped before it was shown any of it, and about which nobody was asked, no longer stays open for good. It expires after `[collaboration] expire_queued_after` (7 days by default), like any other request nobody took, and its sender sees it as expired. A request that may edit, one a person was asked about, one its recipient may have seen, and one whose recipient hit a limit or an error are left as they were.

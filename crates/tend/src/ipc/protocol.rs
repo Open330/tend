@@ -1408,6 +1408,18 @@ pub(super) enum RequestBody {
         revision: Option<String>,
         dry_run: bool,
     },
+    /// Preview, or with the preview's revision close, the claimed read-only
+    /// requests whose sender is gone (`tend msg close-orphans`). Operator
+    /// console origin only.
+    CollaborationCloseOrphans {
+        origin: CollaborationOrigin,
+        older_than_secs: u64,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        revision: Option<String>,
+        dry_run: bool,
+    },
     /// Legacy operator expiry. Human decisions are protected on this server.
     CollaborationExpire {
         older_than_secs: u64,
@@ -1610,6 +1622,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY,
     collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
     collaboration::hold_review::HOLD_LIST_CAPABILITY,
+    collaboration::orphan_reports::CLOSE_ORPHANS_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_peek",
@@ -1903,6 +1916,8 @@ pub struct Response {
     pub collaboration_hold: Option<collaboration::hold_review::HoldReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_holds: Option<collaboration::hold_review::StaleHolds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_orphans: Option<collaboration::orphan_reports::OrphanReports>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_plan: Option<collaboration::WorkerDrainPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2162,6 +2177,7 @@ impl Response {
             collaboration_expire_summary: None,
             collaboration_hold: None,
             collaboration_holds: None,
+            collaboration_orphans: None,
             worker_drain_plan: None,
             worker_drain_acquire: None,
             worker_drain_token: None,

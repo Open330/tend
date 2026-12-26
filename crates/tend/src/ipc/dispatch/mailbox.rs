@@ -113,6 +113,9 @@ pub(super) fn handle<'a>(
         body @ RequestBody::CollaborationExpireQuietGroup { .. } => {
             Box::pin(collaboration_expire_quiet_group(ctx, conn, turn, body))
         }
+        body @ RequestBody::CollaborationCloseOrphans { .. } => {
+            Box::pin(collaboration_close_orphans(ctx, conn, turn, body))
+        }
         body @ RequestBody::CollaborationRetire { .. } => {
             Box::pin(collaboration_retire(ctx, conn, turn, body))
         }
@@ -1942,6 +1945,82 @@ async fn collaboration_hold(
         }
         _ => unreachable!("dispatch routed another request to collaboration_hold"),
     };
+    Ok(Flow::Respond(response))
+}
+
+/// `tend msg close-orphans`: this host's operator only.
+async fn collaboration_close_orphans(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    use collaboration::orphan_reports::{HostView, SessionHistory};
+    let RequestBody::CollaborationCloseOrphans {
+        origin,
+        older_than_secs,
+        reason,
+        revision,
+        dry_run,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to collaboration_close_orphans")
+    };
+    turn.kind = "collaboration_close_orphans";
+    let audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::CloseOrphans, origin.clone());
+    let commit = match (dry_run, reason.as_deref(), revision.as_deref()) {
+        (true, _, _) => Ok(None),
+        (false, Some(reason), Some(revision)) => Ok(Some((reason, revision))),
+        (false, _, _) => Err("closing needs a reason and the revision a preview returned"),
+    };
+    let response = if !origin.console || origin.agent_session_id.is_some() || origin.exact_session {
+        Response::err("closing orphaned reports requires an explicit operator console origin")
+    } else {
+        match commit {
+            Err(error) => Response::err(error),
+            Ok(commit) => {
+                let topology = collaboration_participants(
+                    &ctx.store,
+                    &ctx.backends,
+                    &ctx.collaboration,
+                    None,
+                    None,
+                )
+                .await;
+                let history = match &ctx.activity_path {
+                    Some(path) => SessionHistory::read(path).await,
+                    None => None,
+                };
+                match ctx
+                    .collaboration
+                    .close_orphans(
+                        older_than_secs,
+                        commit,
+                        &ctx.store,
+                        HostView {
+                            participants: &topology.participants,
+                            panes: &topology.panes,
+                            history: history.as_ref(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(orphans) => {
+                        let mut response = Response::ok();
+                        response.collaboration_orphans = Some(orphans);
+                        response
+                    }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            }
+        }
+    };
+    turn.pending_audit = Some(collaboration_audit_entry(
+        &conn.collaboration_actor,
+        audit_context,
+        &response,
+    ));
     Ok(Flow::Respond(response))
 }
 

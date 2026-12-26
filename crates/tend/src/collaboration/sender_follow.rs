@@ -148,6 +148,38 @@ pub fn sender_whereabouts(
     SenderWhereabouts::Gone
 }
 
+/// Whether any session holds one of the names `request`'s sender had, even
+/// when several do and [`sender_whereabouts`] names no successor. Without a
+/// pane list that cannot be ruled out.
+pub(super) fn slot_may_be_held(
+    request: &CollaborationRequest,
+    participants: &[Participant],
+    panes: &[PaneInfo],
+) -> bool {
+    let Some(slot) = request
+        .sender_follow
+        .as_ref()
+        .and_then(|follow| follow.slot.as_ref())
+    else {
+        return false;
+    };
+    let by = |role: Option<String>, alias: Option<String>| RecipientSlot {
+        role,
+        alias,
+        ..slot.clone()
+    };
+    let names = [
+        slot.alias.clone().map(|alias| by(None, Some(alias))),
+        slot.role.clone().map(|role| by(Some(role), None)),
+    ];
+    panes.is_empty()
+        || names.into_iter().flatten().any(|name| {
+            participants
+                .iter()
+                .any(|p| !p.same_session(&request.from) && name.held_by(p, panes))
+        })
+}
+
 /// The text of a gone-sender item about `parent`'s reply.
 pub(super) fn gone_sender_body(parent: &CollaborationRequest) -> String {
     let status = parent.status;

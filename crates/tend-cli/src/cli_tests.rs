@@ -2539,6 +2539,25 @@ fn retirement_defaults_to_preview_and_requires_exact_id_reason_and_evidence() {
 }
 
 #[test]
+fn closing_orphans_previews_unless_executed_with_a_reason_and_the_revision() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["tend", "msg", "close-orphans"];
+        argv.extend(extra);
+        Args::try_parse_from(argv)
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().cmd,
+        Some(Cmd::Msg {
+            action: MsgCmd::CloseOrphans { execute: false, older_than, .. }
+        }) if older_than == "7d"
+    ));
+    assert!(parse(&["--execute"]).is_err());
+    assert!(parse(&["--execute", "--reason", "r"]).is_err());
+    assert!(parse(&["--execute", "--revision", "orphans_a"]).is_err());
+    assert!(parse(&["--execute", "--reason", "r", "--revision", "orphans_a"]).is_ok());
+}
+
+#[test]
 fn releasing_a_hold_previews_unless_executed_with_the_previews_revision() {
     let base = [
         "tend",

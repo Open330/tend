@@ -61,6 +61,9 @@ pub enum CollaborationAuditOperation {
     /// `collaboration_hold_release`: an operator released one reviewed
     /// execute reservation (or previewed it).
     ReleaseHold,
+    /// `collaboration_close_orphans`: an operator closed the reports of
+    /// senders that are gone (or previewed it).
+    CloseOrphans,
     PromotePurpose,
     WorkerSpawnRelease,
     WorkerDrainPlan,

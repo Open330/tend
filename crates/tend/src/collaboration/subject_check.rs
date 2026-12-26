@@ -705,6 +705,18 @@ pub(super) fn nothing_could_be_subject(
         })
 }
 
+/// Whether a fresh scan accounts for every agent of `kind` running here,
+/// so that none could be a session tendd does not see by its id.
+pub(super) fn every_agent_accounted_for(
+    inputs: &SubjectInputs<'_>,
+    kind: AgentKind,
+    now: OffsetDateTime,
+) -> bool {
+    inputs.scan.is_some_and(|scan| {
+        now - scan.at <= SCAN_FRESH && present_state(scan, inputs.agents, kind, now, Purpose::Close)
+    })
+}
+
 /// What a scan is judged against for one subject.
 struct Seen<'a> {
     session: &'a str,

@@ -381,6 +381,29 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         }
         return Ok(());
     }
+    if let MsgCmd::CloseOrphans {
+        older_than,
+        reason,
+        execute,
+        revision,
+        json,
+    } = action
+    {
+        let secs = parse_duration_secs(&older_than)?;
+        let commit = reason
+            .as_deref()
+            .zip(revision.as_deref())
+            .filter(|_| execute);
+        let result = client
+            .collaboration_close_orphans(&operator_console(), secs, commit)
+            .await?;
+        if json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            print!("{}", orphans_text(&result, &older_than));
+        }
+        return Ok(());
+    }
     if matches!(action, MsgCmd::Hold { .. } | MsgCmd::ReleaseHold { .. }) {
         return cmd_msg_hold(client, action).await;
     }
@@ -750,7 +773,8 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         MsgCmd::Expire { .. }
         | MsgCmd::Retire { .. }
         | MsgCmd::Hold { .. }
-        | MsgCmd::ReleaseHold { .. } => {
+        | MsgCmd::ReleaseHold { .. }
+        | MsgCmd::CloseOrphans { .. } => {
             unreachable!("handled before resolving an origin")
         }
     }
@@ -841,6 +865,72 @@ fn stale_holds_text(list: &tend::collaboration::hold_review::StaleHolds, age: &s
     }
     if list.holds.len() < list.total {
         let _ = writeln!(out, "\n({} more not listed)", list.total - list.holds.len());
+    }
+    out
+}
+
+/// `msg close-orphans`: what would close (or closed), what is kept and why.
+fn orphans_text(result: &tend::collaboration::orphan_reports::OrphanReports, age: &str) -> String {
+    use std::fmt::Write as _;
+    let verb = if result.closed {
+        "closed"
+    } else {
+        "would close"
+    };
+    let mut out = String::new();
+    for request in &result.requests {
+        let causes: Vec<_> = request.causes.iter().map(|cause| cause.as_str()).collect();
+        let _ = write!(
+            out,
+            "{verb}  {}  {:?}  {}  {} -> {}  (sender {})\n  {}\n",
+            one_line(&request.request_id),
+            request.kind,
+            request.created_at.date(),
+            one_line(&request.sender),
+            one_line(&request.recipient),
+            causes.join(", "),
+            one_line(&request.opening)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{} request(s) {verb}: claimed, unanswered, nothing on them for {age}, sender gone",
+        result.requests.len()
+    );
+    if result.more > 0 {
+        let _ = writeln!(
+            out,
+            "{} more qualify; run it again after these",
+            result.more
+        );
+    }
+    let kept = &result.kept;
+    for (count, why) in [
+        (
+            kept.sender_present,
+            "their sender is still there, did something recently, or has a successor",
+        ),
+        (
+            kept.sender_unknown,
+            "Tend cannot tell whether their sender is gone",
+        ),
+        (
+            kept.decision,
+            "they carry a person's decision or were sent on a person's word",
+        ),
+        (kept.assignment, "they are assigned work"),
+        (kept.open_follow_on, "work below them is still open"),
+    ] {
+        if count > 0 {
+            let _ = writeln!(out, "kept {count}: {why}");
+        }
+    }
+    if !result.closed && !result.requests.is_empty() {
+        let _ = writeln!(
+            out,
+            "nothing was changed; close these with --older-than {age} --reason \"...\" --execute --revision {}",
+            result.revision
+        );
     }
     out
 }

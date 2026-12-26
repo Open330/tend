@@ -1326,6 +1326,32 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    /// `tend msg close-orphans`: preview, or with the reason and the
+    /// preview's revision close, the reports whose sender is gone.
+    pub async fn collaboration_close_orphans(
+        &self,
+        origin: &CollaborationOrigin,
+        older_than_secs: u64,
+        commit: Option<(&str, &str)>,
+    ) -> Result<collaboration::orphan_reports::OrphanReports, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == collaboration::orphan_reports::CLOSE_ORPHANS_CAPABILITY)
+        {
+            return Err(RuntimeError::Daemon(
+                "daemon lacks collaboration_close_orphans_v1; upgrade and restart tendd".into(),
+            ));
+        }
+        let (reason, revision) = commit.unzip();
+        let response = self
+            .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_close_orphans","origin":origin,"older_than_secs":older_than_secs,"reason":reason,"revision":revision,"dry_run":commit.is_none()}))
+            .await?;
+        serde_json::from_value(response["collaboration_orphans"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
     /// `tend msg release-hold`: preview, or commit with the preview's
     /// revision.
     pub async fn collaboration_hold_release(
