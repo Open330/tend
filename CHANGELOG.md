@@ -7,13 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.90] - 2026-12-27
+
 ### Added
 - Let an external participant's next questions go out without asking you each time, if you choose to. When you approve an engagement's first send on the web dashboard, you can also allow up to a number of later text-only questions (10 suggested, 25 at most). What an agent writes may then leave before you see it. It is off unless you tick it. Anything with a file, repository or commit, and every reply to the participant, still waits for you. `tend external outbound` marks what went out this way and how many are left, and `tend external end-text-allowance ENGAGEMENT` ends it.
 - Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
 
+### Changed
+- A request sent to a session you work in yourself is easier to notice for it. With `hook_transport = "primary"`, a request from the console or another host reaches a busy session when its turn ends or at its next prompt. One it must accept first is announced only by its ID, at the end of the turn or after 30 seconds of idle with an empty input, and only when the sender asked for a notification (`notify=true`). The request still waits until the session takes it, and a draft you are typing is left alone.
+
 ### Fixed
 - On a Mac, the status pass of tendd no longer stands still when one `ps` does. Now and then a `ps` that normally takes a tenth of a second did not answer for minutes, and until it did closed panes stayed listed and stuck agents were not noticed. That pass now gives up after 10 seconds, goes on with everything else and tries again on its next pass. While it cannot read the processes, agents keep the process details they had; a `ps` that failed used to clear them.
 - A read-only request whose recipient stopped before it was shown any of it, and about which nobody was asked, no longer stays open for good. It expires after `[collaboration] expire_queued_after` (7 days by default), like any other request nobody took, and its sender sees it as expired. A request that may edit, one a person was asked about, one its recipient may have seen, and one whose recipient hit a limit or an error are left as they were.
+- When Tend tells ChatGPT or another remote app to continue a session with `send_followup`, it now also says what to do if the app does not have that tool: the app holds an old tool list, and refreshing Tend's tools in its settings brings it. Before, the app could only report that it was stuck.
 
 ## [0.10.89] - 2026-12-26
 

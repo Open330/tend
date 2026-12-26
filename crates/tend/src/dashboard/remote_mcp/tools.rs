@@ -514,6 +514,12 @@ fn followup_off(state: &AppState, scope: Scope) -> Option<&'static str> {
     }
 }
 
+/// For a client told to use `send_followup` that does not have it: apps like
+/// `ChatGPT` keep the tool list they read when they connected.
+const TOOL_MISSING: &str = "If send_followup is not among your tools, your app holds an old tool list: \
+     ask the person to refresh Tend's tools in the app's settings (ChatGPT: the Tend app's page, Refresh), \
+     then try again, in a new chat if it is still missing. Signing in again is not needed.";
+
 /// How a waiting agent (no formal question) is answered from here: with
 /// `send_followup` to its host and session, or only in its terminal.
 fn waiting_answer(state: &AppState, scope: Scope, host: &str, session: &str) -> Value {
@@ -1338,6 +1344,10 @@ async fn start(
         && arg(args, "idempotency_key")
             .filter(|key| uuid::Uuid::parse_str(key).is_ok())
             .is_some_and(|key| state.devices.find_start(&device.id, key).is_none());
+    let missing = match followup_off(state, device.scope) {
+        None => format!(". {TOOL_MISSING}"),
+        Some(_) => String::new(),
+    };
     if let (true, Some(host), Some(project)) = (fresh, arg(args, "host"), arg(args, "project")) {
         if home_folder(project) && !flag("confirm_home") {
             return (
@@ -1358,7 +1368,7 @@ async fn start(
                         "host": host,
                         "project": project,
                         "existing_sessions": existing,
-                        "hint": "send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session",
+                        "hint": format!("send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session{missing}"),
                     }),
                 );
             }
@@ -1604,6 +1614,7 @@ fn waiting_refusal(
                         "idempotency_key": "<a new UUID>",
                     },
                 },
+                "hint": TOOL_MISSING,
             }),
         ),
         Some(why) => refuse(
