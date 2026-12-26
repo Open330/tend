@@ -5,6 +5,8 @@
 //! originals and execute reservations are left for their own reviewed
 //! closes, and a claimed request is never expired. Nor is one the user
 //! authorized: it is the user's to close, so it stays for `tend msg expire`.
+//! The one addition: an interrupted original that nobody was asked about
+//! ([`interrupted_with_no_way_out`]).
 //! Each expired row records why in a console update; its sender sees it
 //! `expired` (a `tend msg wait` on it returns), as with `tend msg expire`.
 
@@ -14,6 +16,7 @@ use time::OffsetDateTime;
 
 use super::{
     CollaborationError, CollaborationRequest, CollaborationStore, Participant, RequestStatus,
+    WorkMode,
 };
 
 /// The default of `[collaboration] expire_queued_after`.
@@ -30,7 +33,7 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && request.claimed_at.is_none()
         && request.created_at < cutoff
         && !request.needs_human_response()
-        && !request.peer_interrupted()
+        && (!request.peer_interrupted() || interrupted_with_no_way_out(request))
         && !super::hold_review::is_execute_hold(request)
         // Held for a protected session's review: its decision card is open.
         && !request.review_held()
@@ -39,6 +42,32 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && !request.from.is_external()
         && request.system_ask.is_none()
         && !request.user_authorized
+}
+
+/// A read-only question to a session that stopped before it was shown any of
+/// it, with no recovery item for a person and no decision on it. An
+/// interrupted original is otherwise left alone because its item decides;
+/// with none (its sender acknowledged the interruption) and a recipient that
+/// never comes back, it would stay queued for good.
+///
+/// Read from the work mode, not from what it reserves: a request that may
+/// edit is never expired here, also one that holds no reservation. A capped
+/// or failed recipient is expected back, so only `stopped` counts.
+fn interrupted_with_no_way_out(request: &CollaborationRequest) -> bool {
+    let shown = request.notified_at.is_some()
+        || request.wake_delivery.is_some()
+        || request.wake_prompt_observed_at.is_some()
+        || request
+            .turn_offer
+            .as_ref()
+            .is_some_and(|offer| offer.latest_offer_at().is_some());
+    request.work_mode == WorkMode::ReadOnly
+        && !shown
+        && request.interruption.as_ref().is_some_and(|info| {
+            info.reason == "stopped"
+                && info.decision.is_none()
+                && info.action_request_id.as_deref().is_none_or(str::is_empty)
+        })
 }
 
 fn reason(after: time::Duration) -> String {
@@ -93,6 +122,10 @@ impl CollaborationStore {
             .map(|request| {
                 let mut request = request.clone();
                 request.status = RequestStatus::Expired;
+                // Its episode ends with it, as when it is retired.
+                if let Some(info) = &mut request.interruption {
+                    info.active = false;
+                }
                 request.append_update(
                     Participant::console(request.from.room.clone()),
                     format!("{QUEUE_EXPIRED_PREFIX}{why}"),
@@ -233,5 +266,133 @@ mod tests {
             !expirable(&held, later),
             "its review card would close as ParentClosed"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_request_expires_only_when_nothing_else_can_close_it() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut stuck = store
+            .create(
+                participant("%1", "sender"),
+                participant("%2", "stopped"),
+                NewRequest {
+                    body: "question".into(),
+                    kind: RequestKind::Question,
+                    expects_reply: true,
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = stuck.created_at;
+        let later = now + EXPIRE_QUEUED_AFTER + time::Duration::hours(1);
+        stuck.interruption = Some(
+            serde_json::from_value(serde_json::json!({
+                "request_id": stuck.id, "reason": "stopped", "active": true,
+                "observed_at": now
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            }))
+            .unwrap(),
+        );
+        assert!(stuck.peer_interrupted());
+        assert!(expirable(&stuck, later), "no item, no decision, never sent");
+        assert!(!expirable(&stuck, now), "not before the bound");
+
+        let mut linked = stuck.clone();
+        linked.interruption.as_mut().unwrap().action_request_id = Some("req_item".into());
+        assert!(!expirable(&linked, later), "its recovery item decides");
+
+        let mut reached = stuck.clone();
+        reached.notified_at = Some(now);
+        assert!(!expirable(&reached, later), "its delivery is uncertain");
+
+        let mut offered = stuck.clone();
+        offered.turn_offer = Some(
+            serde_json::from_value(serde_json::json!({ "first_offer_at": now
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap() }))
+            .unwrap(),
+        );
+        assert!(!expirable(&offered, later), "its recipient saw the body");
+
+        let mut capped = stuck.clone();
+        capped.interruption.as_mut().unwrap().reason = "rate_limited".into();
+        assert!(!expirable(&capped, later), "its recipient comes back");
+
+        let mut execute = stuck.clone();
+        execute.work_mode = WorkMode::Execute;
+        assert!(!expirable(&execute, later), "a hold has its own review");
+        execute.allow_path_overlap = true;
+        assert!(
+            !crate::collaboration::hold_review::is_execute_hold(&execute),
+            "reserves nothing"
+        );
+        assert!(!expirable(&execute, later), "but it may still edit");
+
+        stuck.user_authorized = true;
+        assert!(!expirable(&stuck, later), "the user's to close");
+    }
+
+    async fn agent(pane: &str, session: &str, state: crate::AgentState) -> crate::Agent {
+        let store = crate::state::Store::shared();
+        store
+            .apply(&crate::AgentEvent::Started {
+                id: crate::AgentId {
+                    kind: crate::AgentKind::Codex,
+                    session_id: session.into(),
+                    surface: None,
+                    pane: Some(pane.into()),
+                    tmux_socket: None,
+                    cwd: None,
+                },
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        let mut agent = store.snapshot().await.remove(0);
+        agent.state = state;
+        agent
+    }
+
+    /// Through the reconciler, not a hand-built row: while the
+    /// stopped recipient's request has no item yet (the sender still has its
+    /// grace) it expires; once a person is asked, it is left to them.
+    #[tokio::test]
+    async fn a_stopped_recipients_request_expires_unless_a_person_was_asked() {
+        use crate::AgentState::{Stopped, Working};
+        let peer = agent("%2", "peer", Stopped).await;
+        for (sender_state, expires) in [(Working, true), (Stopped, false)] {
+            let store = CollaborationStore::in_memory(CollaborationOptions::default());
+            store.set_expire_queued_after(Some(EXPIRE_QUEUED_AFTER));
+            let sender = participant("%1", "sender");
+            let request = store
+                .create(
+                    sender.clone(),
+                    participant("%2", "peer"),
+                    NewRequest {
+                        body: "question".into(),
+                        kind: RequestKind::Question,
+                        expects_reply: true,
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let agents = [agent("%1", "sender", sender_state).await, peer.clone()];
+            store.reconcile_peer_interruptions(&agents).await.unwrap();
+            let row = store.get_for(&sender, &request.id).await.unwrap();
+            assert!(row.peer_interrupted());
+            let item = &row.interruption.as_ref().unwrap().action_request_id;
+            assert_eq!(item.is_none(), expires);
+
+            let later = OffsetDateTime::now_utc() + EXPIRE_QUEUED_AFTER + time::Duration::hours(1);
+            let expired = store.expire_stale_queued(later).await.unwrap();
+            assert_eq!(expired.iter().any(|r| r.id == request.id), expires);
+            if expires {
+                let row = store.get_for(&sender, &request.id).await.unwrap();
+                assert_eq!(row.status, RequestStatus::Expired);
+                assert!(!row.interruption.unwrap().active, "its episode ended");
+            }
+        }
     }
 }

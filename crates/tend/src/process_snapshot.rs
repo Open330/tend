@@ -346,7 +346,7 @@ impl ReaderRun {
             self.warned = Some(std::time::Instant::now());
             tracing::warn!(
                 waited_secs = self.since.elapsed().as_secs(),
-                "`ps` has not answered; keeping what the last process scan found",
+                "`ps` has not answered; going on without its process list",
             );
         }
     }
