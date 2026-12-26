@@ -252,7 +252,9 @@ public_url = "https://tend.example.com"
 본문은 64 KiB 미만(P1은 업로드 없음), 감사 로그에는 id와 상태만 남고 본문은
 남지 않습니다. 거부한 호출에는 `report_shape`, `not_claimed`,
 `stale_generation` 같은 고정된 이유 코드(`reason`)도 남습니다. 참여자에게 보낸
-오류 문장은 보낸 내용을 인용할 수 있어 기록하지 않습니다. 거부된 `ext_submit`은
+오류 문장은 보낸 내용을 인용할 수 있어 기록하지 않습니다. id는 Tend가 발급하는
+형식과 똑같을 때만, idempotency key는 짧은 지문(`key_fingerprint`, 재시도면 같은
+값)으로만, 모르는 도구 이름은 `<unknown>`으로 남깁니다. 거부된 `ext_submit`은
 key를 한동안 잡고 있을 수 있으니, 고친 호출에는 새 key를 씁니다.
 
 결과가 글뿐인 참여자는 증거 종류 `text`를 씁니다. `ext_submit`만 받는 종류입니다.

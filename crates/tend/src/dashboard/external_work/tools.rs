@@ -688,6 +688,23 @@ fn report_refusal(
     ))
 }
 
+/// Refuse a report entry that is not a JSON object. serde also reads a
+/// struct from an array of its fields in order, which would pass every check
+/// here that looks a field up by name.
+fn named_fields(entry: &Value) -> Result<(), Refusal> {
+    if entry.is_object() {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::BAD_REQUEST,
+        "report_entry_not_object",
+        concat!(
+            "every entry of report.criteria and of an evidence list must be a JSON object with named fields, as in ",
+            text_report!()
+        ),
+    ))
+}
+
 /// Turn each evidence entry of kind `text` (the submission's own text) into
 /// the reference the mailbox stores: an `artifact` whose locator is
 /// `submission:summary` or `submission:evidence:N`.
@@ -700,6 +717,7 @@ fn report_refusal(
 fn own_text(report: &mut Value, summary: &str, inline: &[Value]) -> Result<(), Refusal> {
     fn resolve(list: Option<&mut Value>, summary: &str, inline: &[Value]) -> Result<(), Refusal> {
         for item in list.and_then(Value::as_array_mut).into_iter().flatten() {
+            named_fields(item)?;
             let locator = item.get("locator").and_then(Value::as_str).unwrap_or("");
             if item.get("kind").and_then(Value::as_str) != Some("text") {
                 if locator.trim_start().starts_with(OWN_TEXT_PREFIX) {
@@ -747,6 +765,7 @@ fn own_text(report: &mut Value, summary: &str, inline: &[Value]) -> Result<(), R
         .into_iter()
         .flatten()
     {
+        named_fields(criterion)?;
         resolve(criterion.get_mut("evidence"), summary, inline)?;
     }
     Ok(())
@@ -1128,26 +1147,91 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     .await
 }
 
-/// The identifiers a call names, for its audit line: only these keys,
-/// bounded, never a body. A client can put anything under them, so a string
-/// is kept only where an id belongs and only when it looks like one.
-fn target(args: &Value) -> Value {
-    let id_like = |text: &str| {
-        text.len() <= 200
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b))
+const INVALID: &str = "<invalid>";
+
+/// Whether `text` is `prefix`, then an id as [`uuid`] writes it.
+fn is_uuid_id(text: &str, prefix: &str, suffix: &str, simple: bool) -> bool {
+    let Some(middle) = text
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+    else {
+        return false;
     };
+    uuid::Uuid::parse_str(middle).is_ok_and(|id| {
+        middle
+            == if simple {
+                id.simple().to_string()
+            } else {
+                id.hyphenated().to_string()
+            }
+    })
+}
+
+/// Whether `text` is a counted request id: `req_<nanos>_<n>` or
+/// `xreq_<nanos>_<n>_x`, both numbers in hex.
+fn is_counted_id(text: &str) -> bool {
+    let hex = |part: &str| {
+        (1..=16).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    text.strip_prefix("xreq_")
+        .and_then(|rest| rest.strip_suffix("_x"))
+        .or_else(|| text.strip_prefix("req_"))
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(nanos, n)| hex(nanos) && hex(n))
+}
+
+/// Whether `value` has the exact shape Tend gives the ids of `field`.
+fn is_issued_id(field: &str, value: &str) -> bool {
+    match field {
+        "id" => {
+            is_uuid_id(value, "xdispatch-", "-x", false)
+                || is_uuid_id(value, "dispatch-", "", false)
+                || is_counted_id(value)
+        }
+        "engagement" => is_uuid_id(value, "engagement_", "", true),
+        "attempt" => is_uuid_id(value, "", "", false),
+        _ => false,
+    }
+}
+
+/// A client's idempotency key, as the audit line shows it: enough to tell a
+/// retry from a new call, never the key, which may be any text.
+fn key_fingerprint(principal: &ExternalPrincipal, key: &str) -> String {
+    let mut hex = super::sha256_hex(&format!("tend:ext-key:{}:{key}", principal.participant_id));
+    hex.truncate(12);
+    hex
+}
+
+/// What a call names, for its audit line. A client can put anything
+/// anywhere, so only the fields `tool` takes are looked at, an id is kept
+/// only in the exact shape Tend issues, the idempotency key only as
+/// [`key_fingerprint`], and anything else is a constant.
+fn target(principal: &ExternalPrincipal, tool: &Tool, args: &Value) -> Value {
+    let schema = (tool.schema)();
     let mut out = serde_json::Map::new();
-    for key in ["id", "engagement", "attempt", "key", "generation", "after"] {
-        let Some(value) = args.get(key) else { continue };
-        let number = matches!(key, "generation" | "after");
-        let shown = match value {
-            Value::String(text) if !number && id_like(text) => json!(text),
-            Value::Number(n) if number => json!(n),
-            _ => json!("<invalid>"),
+    for field in ["id", "engagement", "attempt", "key", "generation", "after"] {
+        if schema["properties"].get(field).is_none() {
+            continue;
+        }
+        let Some(value) = args.get(field) else {
+            continue;
         };
-        out.insert(key.to_owned(), shown);
+        let shown = match (field, value) {
+            ("generation" | "after", value) => value.as_u64().map(|n| json!(n)),
+            ("key", Value::String(key)) => {
+                out.insert(
+                    "key_fingerprint".to_owned(),
+                    json!(key_fingerprint(principal, key)),
+                );
+                continue;
+            }
+            (_, Value::String(id)) if is_issued_id(field, id) => Some(json!(id)),
+            _ => None,
+        };
+        out.insert(field.to_owned(), shown.unwrap_or_else(|| json!(INVALID)));
     }
     Value::Object(out)
 }
@@ -1163,13 +1247,10 @@ pub(in crate::dashboard) async fn audit(
     status: StatusCode,
     reason: Option<&'static str>,
 ) {
-    let tool = tool.map(|name| {
-        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            name.to_owned()
-        } else {
-            "<invalid>".to_owned()
-        }
-    });
+    // An unknown name is the caller's text, so it is not kept.
+    let known = tool.and_then(|name| TOOLS.iter().find(|known| known.name == name));
+    let shown = tool.map(|_| known.map_or("<unknown>", |known| known.name));
+    let named = known.map_or_else(|| json!({}), |known| target(principal, known, args));
     let mut entry = json!({
         "by": format!("external:{}", principal.name),
         "account": match &principal.via_device {
@@ -1179,8 +1260,8 @@ pub(in crate::dashboard) async fn audit(
             }),
             None => json!({ "credential": "external", "participant": principal.participant_id }),
         },
-        "action": "mcp_tool", "tool": tool,
-        "target": target(args), "status": status.as_u16(),
+        "action": "mcp_tool", "tool": shown,
+        "target": named, "status": status.as_u16(),
     });
     if let Some(reason) = reason {
         entry["reason"] = json!(reason);

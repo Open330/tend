@@ -7,14 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.90] - 2026-12-27
-
 ### Added
-- Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
 - An external participant (Muse, Dots) whose result is only text can say so: `ext_submit` accepts evidence of kind `text`, which points at the submission's own summary or an inline entry. A completed result needed a commit, test run, artifact or agent event, so a text-only advisor had to make one up. Only `ext_submit` accepts it, it is stored as an artifact that older versions can read, and it does not count as verified. The tool now shows a complete example and what a locator looks like for each kind.
 
 ### Changed
 - A refused `ext_*` call tells the participant what to change, and its `mcp_tool` audit line has a `reason`, a fixed code such as `report_shape` or `not_claimed`. The line had only a status, so a refused submission could not be explained afterwards. The message itself is not recorded: it may quote what was sent.
+
+### Security
+- The audit line of an `ext_*` call holds only what Tend issued. An id, an idempotency key or a tool name was copied as the participant sent it, so a token or text put there by mistake was kept in `dashboard-decisions.jsonl`. An id is now kept only in the exact form Tend issues, the key only as a short fingerprint, and an unknown tool name as `<unknown>`.
+
+## [0.10.90] - 2026-12-27
+
+### Added
+- Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
 
 ### Changed
 - A request sent to a session you work in yourself is easier to notice for it. With `hook_transport = "primary"`, a request from the console or another host reaches a busy session when its turn ends or at its next prompt. One it must accept first is announced only by its ID, at the end of the turn or after 30 seconds of idle with an empty input, and only when the sender asked for a notification (`notify=true`). The request still waits until the session takes it, and a draft you are typing is left alone.
