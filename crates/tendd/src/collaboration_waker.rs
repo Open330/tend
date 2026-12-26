@@ -499,7 +499,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     collaboration.note_ready_pending_recipients(ready_pending);
 
-    wake_senders_of_ready_replies(
+    Box::pin(wake_senders_of_ready_replies(
         collaboration,
         &participants,
         &panes,
@@ -507,10 +507,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
         replies,
         wake_inflight,
         store,
-    )
+    ))
     .await;
 
-    wake_senders_of_external_questions(
+    Box::pin(wake_senders_of_external_questions(
         collaboration,
         &participants,
         &panes,
@@ -518,7 +518,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
         questions,
         wake_inflight,
         store,
-    )
+    ))
     .await;
     // Work and replies get the first opportunity. The ID-only notice uses
     // the same input guard, empty prompt proof and per-session wake slot.
@@ -1741,27 +1741,10 @@ async fn send_idle_primary_pointer(
         return false;
     };
     let protected = !request.user_authorized;
-    let reserved_at = if protected {
-        if ready != PrimaryReady::Idle {
-            return false;
-        }
-        let Ok(Some(at)) = collaboration
-            .reserve_protected_notice(&request.id, recipient)
-            .await
-        else {
-            return false;
-        };
-        at
-    } else {
-        let Ok(tend::collaboration::turn_offer::TypedWake::Allowed {
-            reserved_at: Some(at),
-        }) = collaboration
-            .reserve_idle_primary_pointer(&request.id, recipient)
-            .await
-        else {
-            return false;
-        };
-        at
+    let Some(reserved_at) =
+        reserve_primary_pointer(collaboration, recipient, request, &ready).await
+    else {
+        return false;
     };
     let release = || async {
         if protected {
@@ -1819,6 +1802,32 @@ async fn send_idle_primary_pointer(
         "idle primary pointer typed",
     );
     true
+}
+
+async fn reserve_primary_pointer(
+    collaboration: &CollaborationStore,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    ready: &PrimaryReady,
+) -> Option<time::OffsetDateTime> {
+    if !request.user_authorized {
+        if *ready != PrimaryReady::Idle {
+            return None;
+        }
+        return collaboration
+            .reserve_protected_notice(&request.id, recipient)
+            .await
+            .ok()
+            .flatten();
+    }
+    match collaboration
+        .reserve_idle_primary_pointer(&request.id, recipient)
+        .await
+        .ok()?
+    {
+        tend::collaboration::turn_offer::TypedWake::Allowed { reserved_at } => reserved_at,
+        tend::collaboration::turn_offer::TypedWake::Refused => None,
+    }
 }
 
 /// Record why the pointer was held back, for the sender's diagnostics.
