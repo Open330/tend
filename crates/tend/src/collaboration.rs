@@ -19,8 +19,9 @@ pub use contract::{
 };
 pub use external::{ExternalEvent, ExternalEventKind, ExternalFeed};
 pub use external_relay::{
-    ExternalOutbound, ExternalProposal, ExternalProposalKind, OutboundFuture,
-    MAX_EXTERNAL_MESSAGE_BYTES, UNTRUSTED_LABEL,
+    ExternalOutbound, ExternalProposal, ExternalProposalKind, OutboundFuture, OutboundWait,
+    MAX_EXTERNAL_MESSAGE_BYTES, NOT_CALLABLE_HERE, OUTBOUND_ID_PREFIX, UNKNOWN_OUTBOUND,
+    UNTRUSTED_LABEL,
 };
 mod execute_overlap;
 pub mod fyi;
@@ -647,6 +648,10 @@ pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
 /// external participant through the dashboard's outbound relay
 /// (`external_propose`; stream C of the external-operators contract).
 pub const EXTERNAL_OUTBOUND_CAPABILITY: &str = "external_outbound_v1";
+
+/// `collaboration_wait` takes the `outbound_id` of an `external_propose`
+/// receipt: it waits through the owner's decision and then for the answer.
+pub const EXTERNAL_OUTBOUND_WAIT_CAPABILITY: &str = "external_outbound_wait_v1";
 
 /// Room host used by every external endpoint. It is not a tmux server, so the
 /// pane scan never resolves it and no wake path can type at it.

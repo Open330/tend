@@ -43,6 +43,7 @@ pub(in crate::dashboard) mod store;
 #[cfg(test)]
 mod tests;
 pub(in crate::dashboard) mod tools;
+mod wait;
 
 /// Serializes sends across the process (budget check, then dispatch).
 static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -2686,6 +2687,10 @@ impl ExternalOutbound for Hook {
             };
             Box::pin(relay.propose_from_agent(proposal)).await
         })
+    }
+
+    fn outcome(&self, outbound_id: String, caller: Participant) -> OutboundFuture<'_> {
+        Box::pin(async move { wait::outcome(&self.store, &outbound_id, &caller) })
     }
 }
 

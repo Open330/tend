@@ -4,6 +4,9 @@
 //! Cargo supplies the CLI path from this package. Build the sibling `tendd`
 //! binary in the same target/profile directory before running these tests.
 
+#[cfg(unix)]
+mod common;
+
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -137,6 +140,9 @@ struct Daemon {
     /// `backups/` and CLI hooks could spool into the real hook spool.
     data_home: PathBuf,
     state_home: PathBuf,
+    /// The sandbox a test that launches agents runs in, daemon and CLI alike.
+    #[cfg(unix)]
+    sandbox: Option<common::Sandbox>,
     /// Per-test history NDJSON path. Tests that want to verify on-disk
     /// persistence read this directly; tests that don't care about
     /// history simply ignore it.
@@ -160,6 +166,25 @@ impl Daemon {
     }
 
     fn spawn_with_env(extra_toml: Option<&str>, env: &[(&str, String)]) -> Self {
+        Self::spawn_prepared(extra_toml, env, |_| {})
+    }
+
+    /// A daemon that may be asked to launch agents: it and every CLI call
+    /// start inside `sandbox`, with nothing of the operator's environment.
+    #[cfg(unix)]
+    fn spawn_sandboxed(sandbox: common::Sandbox) -> Self {
+        sandbox.assert_isolated();
+        let mut daemon = Self::spawn_prepared(None, &[], |command| sandbox.apply(command));
+        daemon.sandbox = Some(sandbox);
+        daemon
+    }
+
+    /// `prepare` runs on the daemon's command before anything is set on it.
+    fn spawn_prepared(
+        extra_toml: Option<&str>,
+        env: &[(&str, String)],
+        prepare: impl FnOnce(&mut Command),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         // Leak tempdir intentionally — it's owned by the test's lifetime.
         let dir = dir.keep();
@@ -212,12 +237,18 @@ enabled = false
         std::fs::write(&cfg_path, &toml).expect("write test config");
 
         let stderr_path = dir.join("tendd.stderr");
-        let mut child = Command::new(bin("tendd"))
+        let mut command = Command::new(bin("tendd"));
+        prepare(&mut command);
+        let mut child = command
             .envs(env.iter().map(|(k, v)| (*k, v)))
             .arg("--socket")
             .arg(&socket)
             .arg("--config")
             .arg(&cfg_path)
+            // `--config` configures the daemon alone. An `agent_start` or
+            // `work up` it runs reads the CLI's config, which is this
+            // variable or else the operator's real file.
+            .env("TEND_CONFIG", &cfg_path)
             .env("RUST_LOG", "tend=warn")
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_STATE_HOME", &state_home)
@@ -238,6 +269,8 @@ enabled = false
             tmux_tmpdir,
             data_home,
             state_home,
+            #[cfg(unix)]
+            sandbox: None,
             history: history_path,
             activity: activity_path,
         }
@@ -245,6 +278,10 @@ enabled = false
 
     fn cli(&self) -> Command {
         let mut c = Command::new(bin("tend"));
+        #[cfg(unix)]
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.apply(&mut c);
+        }
         c.env("TEND_SOCKET", &self.socket);
         // Keep the client half of each E2E test isolated too. Without this,
         // the daemon reads the temporary config while the CLI can pick up an
@@ -894,6 +931,8 @@ path = {}
             tmux_tmpdir,
             data_home,
             state_home,
+            #[cfg(unix)]
+            sandbox: None,
             history: history_path,
             activity: activity_path,
         },
@@ -1520,29 +1559,21 @@ fn a_daemon_on_its_own_socket_and_config_leaves_the_default_data_dir_alone() {
 #[cfg(unix)]
 #[test]
 fn a_native_launch_waits_for_its_agent_and_says_when_it_did_not_start() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let bin_dir = tempfile::tempdir().unwrap().keep();
-    let claude = bin_dir.join("claude");
-    std::fs::write(
-        &claude,
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path().join("home");
+    let sandbox = common::Sandbox::new(work.path());
+    sandbox.agent(
+        "claude",
         "#!/bin/sh\nfor last; do :; done\nprintf '> %s\\n' \"$last\"\ncase \"$last\" in\n  *login*) printf '  \\342\\216\\277  Not logged in \\302\\267 Please run /login\\n' ;;\n  *theme*) printf '\\033[2GChoose\\033[9Gthe\\033[13Gtext\\033[18Gstyle\\033[24Gthat\\033[29Glooks\\033[35Gbest\\n' ;;\n  *) printf '\\342\\227\\217 ok\\n' ;;\nesac\nprintf '\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\n\\342\\235\\257 \\n\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200\\n  ? for shortcuts\\n'\nexec sleep 30\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
     );
-    let daemon = Daemon::spawn_with_env(None, &[("PATH", path.clone())]);
+    let daemon = Daemon::spawn_sandboxed(sandbox);
     let start = |prompt: &str| {
         let out = daemon
             .cli()
-            .env("PATH", &path)
             .args([
                 "agent", "start", "--host", "native", "--agent", "claude", "--json",
             ])
-            .args(["--cwd", bin_dir.to_str().unwrap(), "--prompt", prompt])
+            .args(["--cwd", cwd.to_str().unwrap(), "--prompt", prompt])
             .output()
             .expect("run tend agent start");
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
@@ -1595,7 +1626,7 @@ fn a_native_launch_waits_for_its_agent_and_says_when_it_did_not_start() {
         "request": {
             "agent": "claude",
             "placement": "native",
-            "cwd": bin_dir,
+            "cwd": cwd,
             "prompt": "please login",
         },
     });

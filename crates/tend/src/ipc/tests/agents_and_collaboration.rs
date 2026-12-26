@@ -1402,6 +1402,17 @@ impl collaboration::ExternalOutbound for RecordingRelay {
             }))
         })
     }
+
+    fn outcome(
+        &self,
+        outbound_id: String,
+        caller: collaboration::Participant,
+    ) -> collaboration::OutboundFuture<'_> {
+        assert_eq!(caller.pane, "%1", "asked as the waiting agent");
+        Box::pin(
+            async move { Ok(serde_json::json!({"outbound_id": outbound_id, "state": "declined"})) },
+        )
+    }
 }
 
 #[tokio::test]
@@ -1440,9 +1451,12 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("no peer or external participant named @dots"),
+        // The start is what released CLIs look for before trying a peer.
+        error.contains("no peer or external participant named")
+            && error.contains("no dashboard on this host"),
         "{error}"
     );
+    assert!(!error.contains("dots"), "{error}");
 
     let relay = std::sync::Arc::new(RecordingRelay(std::sync::Mutex::new(Vec::new())));
     mailbox.set_external_outbound(relay.clone());
@@ -1472,6 +1486,21 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
             collaboration::ExternalProposalKind::Assign { recipient, .. } if recipient == "dots"
         ));
     }
+    // Its receipt's id can be waited on like a request.
+    let waited = client
+        .collaboration_wait_outcome(
+            &agent,
+            "xo_test",
+            5,
+            collaboration::CollaborationReadView::Outcome,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        waited,
+        collaboration::OutboundWait::Receipt(receipt)
+            if receipt["outbound_id"] == "xo_test" && receipt["state"] == "declined"
+    ));
 
     // An external request the agent delegated: its update is never appended
     // directly; it becomes an outbound answer proposal. The participant must

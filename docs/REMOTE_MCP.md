@@ -94,8 +94,11 @@ of that route applies unchanged. Every authenticated call — refused ones
 (unknown tool, wrong scope) included — also writes an `mcp_tool`
 line to the decision audit: the device, its OAuth client reference (kept with
 the device, the same one `mcp_token_issued` names), who approved it, the tool,
-the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
-`idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
+the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`)
+and the status, never a body (`answer`, `request`, `note`). An identifier is
+written as sent when the call succeeded or it is one Tend knows; otherwise it
+is `<unrecognized:…>` with a short fingerprint. The `idempotency_key` is
+always only a fingerprint (`key_fingerprint`).
 Tool calls are not rate limited: a client is one the owner approved, and
 removing it in Access stops it at the next call.
 
@@ -485,7 +488,7 @@ them:
 
 | Tool | What it does | Engagement needs |
 | --- | --- | --- |
-| `ext_events(after, engagement?)` | its event feed (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`), oldest first after the cursor; poll it | a live engagement |
+| `ext_events(after?, engagement?)` | its events (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`) from all its open engagements, or the named one, oldest first; poll it, passing each answer's `cursor` back as `after` | a live engagement |
 | `ext_get_assignment(id)` | one assignment (or its own message) projected to allowed fields: objective, acceptance criteria, approved inputs, basis revision, status, attempt, generation, and the thread with the requester | a live engagement |
 | `ext_claim(id, key)` | accept the attempt created at dispatch | `text_result` |
 | `ext_update(id, attempt, generation, key, body)` | progress or a question; refused against an older generation | `converse` |

@@ -27,6 +27,7 @@
 //! [`compact::MAX_RESULT_BYTES`] without saying `truncated: true`.
 use super::compact::{self, Page};
 use super::oauth;
+use crate::dashboard::audit_names::{self, AuditNames};
 use crate::dashboard::devices::{self, DeviceAuth, Scope};
 use crate::dashboard::external::ExternalPrincipal;
 use crate::dashboard::external_work;
@@ -913,10 +914,18 @@ fn segment(value: &str) -> String {
         .replace('+', "%20")
 }
 
-/// The identifiers a call names, for its audit line: only these keys,
-/// only strings, bounded, control characters refused. Never a body
-/// (`answer`, `request`, `note`).
-fn target(args: &Value) -> Value {
+/// The identifiers a call names, for its audit line. A client can put
+/// anything anywhere, a token by mistake included, so only the fields `tool`
+/// takes are looked at (never a body: `answer`, `request`, `note`), and each
+/// is written as [`AuditNames`] allows: by name when it names something
+/// real, otherwise as a fingerprint. The idempotency key is always one.
+async fn target(
+    state: &AppState,
+    device: &DeviceAuth,
+    tool: &Tool,
+    args: &Value,
+    status: StatusCode,
+) -> Value {
     const KEYS: [&str; 6] = [
         "id",
         "host",
@@ -925,16 +934,26 @@ fn target(args: &Value) -> Value {
         "pipeline",
         "idempotency_key",
     ];
+    let schema = (tool.schema)();
+    let given: Vec<(&str, &Value)> = KEYS
+        .into_iter()
+        .filter(|key| schema["properties"].get(key).is_some())
+        .filter_map(|key| Some((key, args.get(key)?)))
+        .collect();
+    if given.is_empty() {
+        return json!({});
+    }
+    let names = AuditNames::read(state, status).await;
     let mut out = serde_json::Map::new();
-    for key in KEYS {
-        let Some(value) = args.get(key) else { continue };
-        let shown = match value.as_str() {
-            Some(text) if text.chars().count() <= 200 && !text.chars().any(char::is_control) => {
-                json!(text)
+    for (key, value) in given {
+        let (field, shown) = match value.as_str() {
+            Some(text) if key == "idempotency_key" => {
+                ("key_fingerprint", audit_names::key(&device.id, text))
             }
-            _ => json!("<invalid>"),
+            Some(text) => (key, names.shown(key, text)),
+            None => (key, "<invalid>".to_owned()),
         };
-        out.insert(key.to_owned(), shown);
+        out.insert(field.to_owned(), json!(shown));
     }
     Value::Object(out)
 }
@@ -953,7 +972,10 @@ async fn audit_call(
 ) {
     let known = tool.and_then(|name| TOOLS.iter().find(|known| known.name == name));
     let shown = tool.map(|_| known.map_or("<unknown>", |known| known.name));
-    let named = known.map_or_else(|| json!({}), |_| target(args));
+    let named = match known {
+        Some(known) => target(state, device, known, args, status).await,
+        None => json!({}),
+    };
     let mut entry = json!({
         "by": devices::Device::label(&device.name, &device.id),
         "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },

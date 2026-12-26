@@ -967,8 +967,19 @@ async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
     }
     assert_eq!(lines[0]["tool"], "start_work");
     assert_eq!(lines[0]["target"]["project"], "/p");
-    assert_eq!(lines[0]["target"]["pipeline"], "x");
-    assert_eq!(lines[0]["target"]["idempotency_key"], key.as_str());
+    // The start was refused: no host "h" or pipeline "x" is known here.
+    for field in ["host", "pipeline"] {
+        let shown = lines[0]["target"][field].as_str().unwrap();
+        assert!(shown.starts_with("<unrecognized:"), "{field}: {shown}");
+    }
+    assert_eq!(
+        lines[0]["target"]["key_fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert!(!text.contains(&key), "the key itself is not kept");
     assert_eq!(lines[1]["tool"], "<unknown>");
     assert_eq!(lines[1]["status"], 404);
     assert!(lines[2]["tool"].is_null());
@@ -3066,7 +3077,75 @@ async fn a_follow_up_through_mcp_reaches_the_idle_session_once() {
         .collect();
     assert_eq!(tools[0]["tool"], "send_followup");
     assert_eq!(tools[0]["target"]["session_id"], "s1");
-    assert_eq!(tools[0]["target"]["idempotency_key"], key.as_str());
+    assert_eq!(tools[0]["target"]["host"], "mini");
+    // A retry reads as the same call, without the key.
+    let print = &tools[0]["target"]["key_fingerprint"];
+    assert_eq!(print.as_str().unwrap().len(), 12);
+    assert_eq!(&tools[1]["target"]["key_fingerprint"], print);
+    assert!(tools.iter().all(|line| !line.to_string().contains(&key)));
+    let read = tools.iter().find(|t| t["tool"] == "get_followup").unwrap();
+    assert_eq!(read["target"]["id"], id.as_str());
+}
+
+/// A client can put a token in any field by mistake; the audit file must not
+/// keep it, whichever tool and field it was, while real names stay readable.
+#[tokio::test]
+async fn a_token_in_any_field_of_any_tool_is_not_kept_in_the_audit() {
+    const SECRET: &str = "sk-live-PLANTED-0123456789";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let (state, _host) = followup_state(true, log.clone()).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let listed = rpc(&app, &token, "tools/list", json!({})).await.json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let real = |field: &str| match field {
+        "host" => "mini".to_owned(),
+        "session_id" => "s1".to_owned(),
+        "project" => "/p".to_owned(),
+        _ => uuid::Uuid::new_v4().to_string(),
+    };
+    let mut planted = 0;
+    for tool_def in tools {
+        let name = tool_def["name"].as_str().unwrap();
+        let fields: Vec<&String> = tool_def["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        for field in &fields {
+            // The planted field alone, then beside otherwise plausible ones.
+            let mut full = serde_json::Map::new();
+            for other in &fields {
+                full.insert((*other).clone(), json!(real(other)));
+            }
+            full.insert((*field).clone(), json!(SECRET));
+            for args in [json!({(field.as_str()): SECRET}), Value::Object(full)] {
+                rpc(
+                    &app,
+                    &token,
+                    "tools/call",
+                    json!({"name": name, "arguments": args}),
+                )
+                .await;
+                planted += 1;
+            }
+        }
+    }
+    assert!(planted > 20, "{planted}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &Value| line["action"] == "mcp_tool")
+        .collect();
+    assert_eq!(lines.len(), planted);
+    let leaks: Vec<&str> = text.lines().filter(|l| l.contains("PLANTED")).collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+    // Refused beside a planted value, a real host and session still read.
+    assert!(lines.iter().any(|line| line["status"] != 200
+        && line["target"]["host"] == "mini"
+        && line["target"]["session_id"] == "s1"));
 }
 
 #[tokio::test]

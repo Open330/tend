@@ -9,11 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - An external participant (Muse, Dots) whose result is only text can say so: `ext_submit` accepts evidence of kind `text`, which points at the submission's own summary or an inline entry. A completed result needed a commit, test run, artifact or agent event, so a text-only advisor had to make one up. Only `ext_submit` accepts it, it is stored as an artifact that older versions can read, and it does not count as verified. The tool now shows a complete example and what a locator looks like for each kind.
+- The reply to an `@name` call to an external participant has a `wait_id`. Pass it to `tend_wait`: it waits through your approval and then for the answer, and says so if the send was declined or expired. Before, the calling agent had nothing to wait on until you approved. Needs this version of both `tendd` and the CLI.
 
 ### Changed
+- `ext_events` works for a participant with several open engagements and no `engagement` named: it returns the events of all of them, each naming its engagement, and a `cursor` to pass back as `after`. It was refused before. With one engagement, or one named, the answer keeps its form. A bare number is still refused while several are open, unless `engagement` is given, because it is a place in only one of them.
 - A refused `ext_*` call tells the participant what to change, and its `mcp_tool` audit line has a `reason`, a fixed code such as `report_shape` or `not_claimed`. The line had only a status, so a refused submission could not be explained afterwards. The message itself is not recorded: it may quote what was sent.
 
+### Fixed
+- An `@name` that cannot be called from where the agent is says what is needed. An external participant can be called only from a Work on the host whose dashboard it is connected to; the error said only that no peer matched. It does not say whether such a participant exists.
+- An external participant's answer given both as the summary and as inline evidence reaches the calling agent once.
+- A message to an external participant no longer starts with the `@name` that only said who to send it to. Any other mention stays.
+- `tend_call_peer` to an external participant needs no `body` when `task_contract` says what to do.
+
 ### Security
+- The audit line of a paired device's own tool call no longer keeps whatever was put in an id, host, project or pipeline field, or the idempotency key, so a token put there by mistake is not kept. A name is written as sent when the call succeeded or it is one Tend knows; otherwise, and always for the key, only a short fingerprint is. The same holds for a refused screen read, start and follow-up, and for marking a result as reviewed.
 - The audit line of an `ext_*` call no longer holds text the participant sent. An id, an idempotency key or a tool name was copied as the participant sent it, so a token or text put there by mistake was kept in `dashboard-decisions.jsonl`. An id is now kept only if it matches the format of Tend's ids, the key only as a short fingerprint, and an unknown tool name as `<unknown>`. A paired device's call to an unknown tool, or to an `ext_*` tool it is not linked for, is recorded the same way, without its arguments.
 
 ## [0.10.90] - 2026-12-27

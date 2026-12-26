@@ -2409,7 +2409,7 @@ async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
     let (runtime, _commands) = crate::fleet::FleetRuntime::new(store);
     let mut state = state(Some(TOKEN))
         .with_fleet(Some(runtime))
-        .with_devices(Devices::open(None).await.unwrap());
+        .with_devices(Devices::memory());
     let cfg = Arc::make_mut(&mut state.config);
     cfg.allow_work_start = true;
     cfg.work_projects.clone_from(&folders);

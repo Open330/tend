@@ -1137,6 +1137,27 @@ impl Client {
         timeout_secs: u64,
         view: collaboration::CollaborationReadView,
     ) -> Result<CollaborationRequest, RuntimeError> {
+        match self
+            .collaboration_wait_outcome(origin, request_id, timeout_secs, view)
+            .await?
+        {
+            collaboration::OutboundWait::Request(request) => Ok(*request),
+            collaboration::OutboundWait::Receipt(receipt) => Err(RuntimeError::Json(
+                serde::de::Error::custom(receipt["message"].as_str().unwrap_or("nothing was sent")),
+            )),
+        }
+    }
+
+    /// [`Self::collaboration_wait_view`] that also takes the `outbound_id` of
+    /// a send to an external participant (`external_outbound_wait_v1`), which
+    /// ends with a receipt while, or if, it did not go out.
+    pub async fn collaboration_wait_outcome(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        timeout_secs: u64,
+        view: collaboration::CollaborationReadView,
+    ) -> Result<collaboration::OutboundWait, RuntimeError> {
         let timeout_secs = timeout_secs.clamp(1, MAX_COLLABORATION_WAIT_SECS);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut backoff = WAIT_RETRY_INITIAL;
@@ -1160,11 +1181,16 @@ impl Client {
             let budget = Duration::from_secs(secs).saturating_add(CLIENT_CALL_TIMEOUT);
             let retry = match self.call_with_timeout(&req, budget).await {
                 Ok(resp) if resp["ok"].as_bool().unwrap_or(false) => {
+                    if resp["external_outbound"].is_object() {
+                        return Ok(collaboration::OutboundWait::Receipt(
+                            resp["external_outbound"].clone(),
+                        ));
+                    }
                     let mut request: CollaborationRequest =
                         serde_json::from_value(resp["collaboration_request"].clone())
                             .map_err(RuntimeError::Json)?;
                     view.apply(&mut request);
-                    return Ok(request);
+                    return Ok(collaboration::OutboundWait::Request(Box::new(request)));
                 }
                 Ok(resp) if resp["restarting"].as_bool() == Some(true) => {
                     reached = true;
@@ -1188,7 +1214,7 @@ impl Client {
                             .collaboration_wait_legacy(origin, request_id, deadline)
                             .await?;
                         view.apply(&mut request);
-                        return Ok(request);
+                        return Ok(collaboration::OutboundWait::Request(Box::new(request)));
                     }
                     return Err(RuntimeError::Json(serde::de::Error::custom(
                         error.to_string(),

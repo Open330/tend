@@ -706,12 +706,20 @@ pub(super) async fn reviewed_handler(
             }
         }
     };
+    // A device's words are kept only when they name what was found.
+    let (id, key) = if device.is_some() {
+        let names = super::audit_names::AuditNames::read(&state, status).await;
+        let key = names.shown("review_key", &body.review_key);
+        (names.shown("id", &body.id), key)
+    } else {
+        (body.id.clone(), body.review_key.clone())
+    };
     super::decisions::audit(
         state.decision_audit.as_ref(),
         json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-            "by": by, "account": account, "action": "home_reviewed", "id": body.id,
-            "key": body.review_key, "outcome": outcome, "status": status.as_u16(),
+            "by": by, "account": account, "action": "home_reviewed", "id": id,
+            "key": key, "outcome": outcome, "status": status.as_u16(),
         }),
     )
     .await;

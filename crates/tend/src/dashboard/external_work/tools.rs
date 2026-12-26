@@ -8,7 +8,7 @@
 //!
 //! | Tool | Needs | Mailbox op |
 //! | --- | --- | --- |
-//! | `ext_events(after, engagement?)` | a live engagement | `external_events` |
+//! | `ext_events(after?, engagement?)` | a live engagement (or all the caller's) | `external_events` |
 //! | `ext_get_assignment(id)` | a live engagement | read, projected to allowed fields |
 //! | `ext_claim(id, key)` | `text_result` or `patch` | `external_claim` |
 //! | `ext_update(id, attempt, generation, key, body)` | `converse` | `external_update` |
@@ -22,7 +22,9 @@
 //! never the refusal's message (it may quote the caller's text).
 use super::super::external::{Action, Engagement, EngagementError, ExternalPrincipal, Mutation};
 use super::{endpoint, is_local, relay_console, Payload, Relay};
-use crate::collaboration::{CollaborationRequest, Participant, RequestStatus, TaskReport};
+use crate::collaboration::{
+    CollaborationRequest, ExternalEvent, ExternalFeed, Participant, RequestStatus, TaskReport,
+};
 use crate::dashboard::server::AppState;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -93,11 +95,14 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "ext_events",
         title: "Read your events",
-        description: "Your event feed for one engagement (dispatched, claimed, updated, submitted, cancelled, replied), oldest first, after the cursor you pass. Each event names a request id; read it with ext_get_assignment. Poll this; nothing is pushed.",
+        description: "Your events (dispatched, claimed, updated, submitted, cancelled, replied), oldest first, from all your open engagements. Each names its engagement and a request id; read it with ext_get_assignment. Poll this; nothing is pushed. Pass an answer's `cursor` back as `after` for only what came later.",
         read_only: true,
         schema: || json!({ "type": "object", "properties": {
-            "after": { "type": "integer", "minimum": 0, "description": "The highest seq you have seen; 0 for everything." },
-            "engagement": { "type": "string", "description": "Which engagement; needed only when you have more than one open." },
+            "after": {
+                "type": ["object", "integer"],
+                "description": "The last answer's `cursor`; omit for everything. Or the highest seq seen in one engagement.",
+            },
+            "engagement": { "type": "string", "description": "Only this one." },
             "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
         }, "additionalProperties": false }),
     },
@@ -913,79 +918,232 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
     }
 }
 
+/// Where a caller has read up to: one engagement's `seq`, or each
+/// engagement's own. Sequences are per engagement, so no single number can
+/// stand for several of them.
+enum Cursor {
+    Seq(u64),
+    Each(serde_json::Map<String, Value>),
+}
+
+impl Cursor {
+    fn from_args(args: &Value) -> Result<Self, Refusal> {
+        let invalid = || {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "cursor_invalid",
+                "after is a whole number, or the `cursor` object of an earlier answer as it was returned",
+            )
+        };
+        match args.get("after") {
+            None | Some(Value::Null) => Ok(Self::Seq(0)),
+            Some(Value::Object(each)) => each
+                .values()
+                .all(Value::is_u64)
+                .then(|| Self::Each(each.clone()))
+                .ok_or_else(invalid),
+            Some(value) => value.as_u64().map(Self::Seq).ok_or_else(invalid),
+        }
+    }
+
+    /// Up to where `engagement` was read; one this cursor does not name has
+    /// not been read at all.
+    fn of(&self, engagement: &str) -> u64 {
+        match self {
+            Self::Seq(seq) => *seq,
+            Self::Each(each) => each.get(engagement).and_then(Value::as_u64).unwrap_or(0),
+        }
+    }
+
+    /// What this cursor holds for `open`: nothing else a caller put in it is
+    /// ever returned.
+    fn kept(&self, open: &[String]) -> serde_json::Map<String, Value> {
+        let Self::Each(each) = self else {
+            return serde_json::Map::new();
+        };
+        open.iter()
+            .filter_map(|id| Some((id.clone(), json!(each.get(id)?.as_u64()?))))
+            .collect()
+    }
+}
+
+/// The caller's own engagements that are neither revoked nor expired, in a
+/// fixed order. Each is still re-checked by [`engagement`] before its feed is
+/// read.
+fn open_engagements(relay: &Relay, principal: &ExternalPrincipal) -> Vec<String> {
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut open: Vec<String> = relay
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| {
+            e.participant_id == principal.participant_id
+                && e.revoked_at.is_none()
+                && e.expires_at > at
+        })
+        .map(|e| e.id)
+        .collect();
+    open.sort();
+    open
+}
+
+/// The cursor to read `feed` from next: the last event's seq, or, when the
+/// reader fell behind retention and must re-snapshot, the oldest still
+/// retained, so the next poll resumes from live history rather than a gap.
+fn next_after(feed: &ExternalFeed, after: u64) -> u64 {
+    match feed.events.last() {
+        Some(event) => event.seq,
+        None if feed.snapshot_needed => feed.oldest_retained.saturating_sub(1),
+        None => after,
+    }
+}
+
+/// `event`, naming its engagement: a seq means nothing without one.
+fn named_event(engagement: &str, event: &ExternalEvent) -> Value {
+    let mut event = json!(event);
+    event["engagement"] = json!(engagement);
+    event
+}
+
 async fn events(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> Outcome {
-    let after = args.get("after").and_then(Value::as_u64).unwrap_or(0);
+    let after = Cursor::from_args(args)?;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(64, |l| usize::try_from(l.clamp(1, 256)).unwrap_or(64));
-    let engagement_id = if let Some(id) = args.get("engagement").and_then(Value::as_str) {
-        id.to_owned()
-    } else {
-        {
-            let at = time::OffsetDateTime::now_utc().unix_timestamp();
-            let open: Vec<String> = relay
-                .external
-                .engagements()
-                .into_iter()
-                .filter(|e| {
-                    e.participant_id == principal.participant_id
-                        && e.revoked_at.is_none()
-                        && e.expires_at > at
-                })
-                .map(|e| e.id)
-                .collect();
-            match open.as_slice() {
-                [one] => one.clone(),
-                [] => {
-                    return Err(refuse(
-                        StatusCode::CONFLICT,
-                        "no_open_engagement",
-                        "you are connected, but have no open engagement: the owner has not given you work yet. Nothing is wrong with your sign-in; the owner opens one in Tend, or an agent there asks for you by @name",
-                    ))
-                }
-                many => {
-                    return Err(refuse(
-                        StatusCode::BAD_REQUEST,
-                        "engagement_ambiguous",
-                        format!(
-                            "you have several open engagements: name the engagement in `engagement`, one of {}",
-                            many.join(", ")
-                        ),
-                    ))
-                }
-            }
+    let open = open_engagements(relay, principal);
+    let named = args.get("engagement").and_then(Value::as_str);
+    let id = match (named, open.as_slice()) {
+        (Some(id), _) => id,
+        (None, [one]) => one,
+        (None, []) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "no_open_engagement",
+                "you are connected, but have no open engagement: the owner has not given you work yet. Nothing is wrong with your sign-in; the owner opens one in Tend, or an agent there asks for you by @name",
+            ))
         }
+        (None, many) => return all_events(relay, principal, many, &after, limit).await,
     };
-    let engagement = engagement(relay, principal, &engagement_id, &ANY)?;
+    let engagement = engagement(relay, principal, id, &ANY)?;
+    let after_here = after.of(&engagement.id);
     let feed = relay
         .collaboration
-        .external_events(&endpoint(&engagement), after, limit)
+        .external_events(&endpoint(&engagement), after_here, limit)
         .await
         .map_err(|e| mailbox_error(&e))?;
-    // The cursor to poll from next is the last event's seq, or — when the
-    // reader fell behind retention and must re-snapshot — the oldest still
-    // retained, so the next poll resumes from live history rather than a gap.
-    let next = feed.events.last().map_or_else(
-        || {
-            if feed.snapshot_needed {
-                feed.oldest_retained.saturating_sub(1)
-            } else {
-                after
-            }
-        },
-        |event| event.seq,
-    );
+    let next = next_after(&feed, after_here);
+    let mut cursor = after.kept(&open);
+    cursor.insert(engagement.id.clone(), json!(next));
     Ok(json!({
         "engagement": engagement.id,
-        "events": feed.events,
+        "events": feed.events.iter().map(|e| named_event(&engagement.id, e)).collect::<Vec<_>>(),
         "next_after": next,
+        // The same position in the form that still works once a second
+        // engagement opens.
+        "cursor": cursor,
         // The reader's cursor fell behind pruning: some events are gone, so it
         // should re-read current state (ext_get_assignment) rather than trust
         // a contiguous feed. `latest_seq` is where the feed now stands.
         "snapshot_needed": feed.snapshot_needed,
         "latest_seq": feed.latest_seq,
     }))
+}
+
+/// `ext_events` over every open engagement of the caller, oldest first.
+///
+/// Each engagement keeps its own position in `cursor`. Only a prefix of each
+/// feed is ever returned, and its position moves only past what was returned
+/// here, so nothing is skipped or repeated whatever `limit` cuts, and an
+/// engagement that opens later starts at its first event.
+async fn all_events(
+    relay: &Relay,
+    principal: &ExternalPrincipal,
+    open: &[String],
+    after: &Cursor,
+    limit: usize,
+) -> Outcome {
+    if matches!(after, Cursor::Seq(seq) if *seq > 0) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "cursor_ambiguous",
+            format!(
+                "you now have several open engagements, and a number is a position in only one of them. Pass the `cursor` object of your last answer as `after`; or `engagement` with the number, one of {}; or leave `after` out to read all of them from the start",
+                open.join(", ")
+            ),
+        ));
+    }
+    let mut cursor = after.kept(open);
+    let mut feeds = Vec::new();
+    let mut not_read = Vec::new();
+    let mut refused = None;
+    for id in open {
+        let engagement = match engagement(relay, principal, id, &ANY) {
+            Ok(engagement) => engagement,
+            // Closed since it was listed: it is no longer the caller's.
+            Err(refusal) if matches!(refusal.reason, "engagement_closed" | "not_found") => {
+                cursor.remove(id);
+                refused = Some(refusal);
+                continue;
+            }
+            // Its position stays, so it resumes there once it can be read.
+            Err(refusal) => {
+                not_read.push(json!({ "engagement": id, "reason": refusal.reason }));
+                refused = Some(refusal);
+                continue;
+            }
+        };
+        let from = after.of(id);
+        let feed = relay
+            .collaboration
+            .external_events(&endpoint(&engagement), from, limit)
+            .await
+            .map_err(|e| mailbox_error(&e))?;
+        feeds.push((id, from, feed));
+    }
+    if let (true, Some(refusal)) = (feeds.is_empty(), refused) {
+        return Err(refusal);
+    }
+    // Merge by time, always taking a feed's first event left, so what is
+    // taken from each is a prefix even if a clock went backwards.
+    let mut taken = vec![0; feeds.len()];
+    let mut events = Vec::new();
+    while events.len() < limit {
+        let Some((n, event)) = feeds
+            .iter()
+            .enumerate()
+            .filter_map(|(n, (_, _, feed))| Some((n, feed.events.get(taken[n])?)))
+            .min_by_key(|(_, event)| event.at)
+        else {
+            break;
+        };
+        events.push(named_event(feeds[n].0, event));
+        taken[n] += 1;
+    }
+    let mut engagements = Vec::new();
+    for ((id, from, mut feed), taken) in feeds.into_iter().zip(taken) {
+        feed.events.truncate(taken);
+        let next = next_after(&feed, from);
+        cursor.insert(id.clone(), json!(next));
+        engagements.push(json!({
+            "engagement": id,
+            "next_after": next,
+            "snapshot_needed": feed.snapshot_needed,
+            "latest_seq": feed.latest_seq,
+        }));
+    }
+    let snapshot_needed = engagements.iter().any(|e| e["snapshot_needed"] == true);
+    let mut out = json!({
+        "events": events,
+        "next_after": cursor,
+        "cursor": cursor,
+        "snapshot_needed": snapshot_needed,
+        "engagements": engagements,
+    });
+    if !not_read.is_empty() {
+        out["not_read"] = json!(not_read);
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_lines)] // argument checks, inline evidence, then one keyed op
@@ -1039,6 +1197,13 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         summary.to_owned()
     };
     let mut total = 0;
+    // Text already in the body, and what to call it: a client that gives its
+    // answer as the summary and again as evidence has the requester read it
+    // once. The entry keeps its number and label, which locators point at.
+    let mut given = Vec::new();
+    if !summary.is_empty() {
+        given.push((summary, "the summary".to_owned()));
+    }
     for (n, item) in evidence.iter().enumerate() {
         let label = item
             .get("label")
@@ -1067,7 +1232,13 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
                 format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all"),
             ));
         }
-        let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n{text}");
+        let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n");
+        if let Some((_, first)) = given.iter().find(|(seen, _)| *seen == text.trim()) {
+            let _ = write!(body, "(the same text as {first})");
+        } else {
+            body.push_str(text);
+            given.push((text.trim(), format!("inline evidence {n}")));
+        }
     }
     let mut report = args
         .get("report")
@@ -1183,8 +1354,13 @@ fn is_counted_id(text: &str) -> bool {
         .is_some_and(|(nanos, n)| hex(nanos) && hex(n))
 }
 
+/// Whether `text` is a review item's id.
+pub(in crate::dashboard) fn is_review_id(text: &str) -> bool {
+    is_uuid_id(text, "rv_", "", true)
+}
+
 /// Whether `value` has the exact shape Tend gives the ids of `field`.
-fn is_issued_id(field: &str, value: &str) -> bool {
+pub(in crate::dashboard) fn is_issued_id(field: &str, value: &str) -> bool {
     match field {
         "id" => {
             is_uuid_id(value, "xdispatch-", "-x", false)
@@ -1200,7 +1376,12 @@ fn is_issued_id(field: &str, value: &str) -> bool {
 /// A client's idempotency key, as the audit line shows it: enough to tell a
 /// retry from a new call, never the key, which may be any text.
 fn key_fingerprint(principal: &ExternalPrincipal, key: &str) -> String {
-    let mut hex = super::sha256_hex(&format!("tend:ext-key:{}:{key}", principal.participant_id));
+    fingerprint(&format!("tend:ext-key:{}:{key}", principal.participant_id))
+}
+
+/// A short digest that tells two values apart without holding either.
+pub(in crate::dashboard) fn fingerprint(text: &str) -> String {
+    let mut hex = super::sha256_hex(text);
     hex.truncate(12);
     hex
 }
@@ -1220,6 +1401,8 @@ fn target(principal: &ExternalPrincipal, tool: &Tool, args: &Value) -> Value {
             continue;
         };
         let shown = match (field, value) {
+            // A cursor over several engagements: that it was one, not its keys.
+            ("after", Value::Object(_)) => Some(json!("cursor")),
             ("generation" | "after", value) => value.as_u64().map(|n| json!(n)),
             ("key", Value::String(key)) => {
                 out.insert(
