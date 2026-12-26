@@ -58,15 +58,23 @@ impl Finding {
     }
 }
 
+// `\b` is read as an ASCII word boundary: a Korean particle may follow an
+// address or a key with no space, and Hangul is a letter to a Unicode `\b`.
 macro_rules! pattern {
     ($name:ident, $regex:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($regex).unwrap());
+        static $name: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(&$regex.replace(r"\b", r"(?-u:\b)")).unwrap());
     };
 }
 
+const SECRET_NAME: &str = r"(?:pass(?:word|code|wd|phrase)|\bpwd|\bpw\b|\botp|\bpin|secret|token|credential|api[ _-]?key|(?:access|private)[ _-]?key|비밀\s?번호|비번|암호|패스워드|시크릿|토큰|인증\s?(?:번호|코드|키)|(?:API|접근|비밀|개인)\s?키)s?";
+// The name and its value, whatever quotes, marks or line break stand between
+// them; or the name and then a word with a digit in it.
 pattern!(
     SECRET_WORD,
-    r"(?i)(?:pass(?:word|code|wd|phrase)|\bpwd|\botp|\bpin|secret|token|credential|api[ _-]?key|(?:access|private)[ _-]?key|비밀\s?번호|비번|암호|패스워드|시크릿|토큰|인증\s?(?:번호|코드|키)|(?:API|접근|비밀|개인)\s?키)[^\S\n]*(?:[:=]|\bis\b|은|는|이|가)[^\S\n]*\S"
+    format!(
+        r#"(?i){SECRET_NAME}[\s"'`*_)\]]*(?:(?:[:=]|\bis\b|은|는|이|가)[\s"'`*_(\[]*[^\s"'`*_(\[]|(?:을|를)[\s"'`*_(\[]*[a-z0-9]|[\s"'`*_(\[]\S*\p{{Nd}})"#
+    )
 );
 pattern!(
     SECRET_SHAPE,
@@ -75,12 +83,15 @@ pattern!(
 // `user@host` too, so an account on an internal machine is caught.
 pattern!(
     EMAIL,
-    r"(?i)[\p{L}\p{N}._%+-](?:@\s?|\s@\s)[\p{L}\p{N}]|\S\s*[\[(]\s*at\s*[\])]\s*\S|\bat\s+\S+\s+dot\s+\S"
+    r"(?i)[\p{L}\p{N}._%+-](?:@\s?|\s@\s)[\p{L}\p{N}]|\S\s*[\[(]\s*at\s*[\])]\s*\S|\bat\s+\S+\s+dot\s+\S|골뱅이"
 );
-pattern!(DIGIT_RUN, r"\+?\p{Nd}[\p{Nd}\s().+/·-]{6,}\p{Nd}");
+pattern!(
+    DIGIT_RUN,
+    r"\+?\p{Nd}(?:[\p{Nd}\s().+/·~_-]|,\p{Nd}){5,}\p{Nd}"
+);
 pattern!(
     SHORT_PHONE,
-    r"(?:^|\P{Nd})\p{Nd}{3}[-. ]\p{Nd}{4}(?:\P{Nd}|$)"
+    r"(?:^|\P{Nd})\p{Nd}{3}[-. ~_]\p{Nd}{4}(?:\P{Nd}|$)"
 );
 pattern!(
     DATE,
@@ -88,15 +99,15 @@ pattern!(
 );
 pattern!(
     LOCAL_PATH,
-    r"(?i)(?:^|[^\p{L}\p{N}.])(?:~[\p{L}\p{N}._-]*/|/[\p{L}\p{N}._-]+/[\p{L}\p{N}._-])|/(?:users|home|root|private|volumes|var|tmp)/|\$\{?home\b|%userprofile%|\b[a-z]:[\\/]|\\\\[\p{L}\p{N}]|\\users\\"
+    r"(?i)(?:^|[^\p{L}\p{N}.])(?:~[\p{L}\p{N}._-]*/|/[\p{L}\p{N}._-]+/[\p{L}\p{N}._-])|[가-힣]/[a-z0-9._-]+/[a-z0-9._-]|/(?:users|home|root|private|volumes|var|tmp)/|\$\{?home\b|%userprofile%|\b[a-z]:[\\/]|\\\\[\p{L}\p{N}]|\\users\\"
 );
 pattern!(
     INTERNAL,
-    r"(?i)\blocalhost\b|\b[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^\p{L}\p{N}:])(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|[0-9a-f]{0,4}::[0-9a-f]"
+    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|[0-9a-f]{0,4}::[0-9a-f]"
 );
 pattern!(
     LINK,
-    r"(?i)\b[a-z][a-z0-9+.-]*:/{1,2}\S|\bwww\.|\b(?:mailto|tel|data|file):\S|\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?/\S|\b[\p{L}\p{N}-]+\.(?:com|net|org|io|dev|ai|app|kr|co|me|cloud|sh|xyz|site|page|gg|jp|us|uk|eu|info|biz|wiki|tech|store|online|blog|link|live|cc|tv|ly|de|fr|cn|tw|ca|gov|edu|한국)\b"
+    r"(?i)\b[a-z][a-z0-9+.-]*:/{1,2}\S|\bwww\.|\b(?:mailto|tel|data|file):\S|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?/\S|[\p{L}\p{N}-]+\.(?:com|net|org|io|dev|ai|app|kr|co|me|cloud|sh|xyz|site|page|gg|jp|us|uk|eu|info|biz|wiki|tech|store|online|blog|link|live|cc|tv|ly|de|fr|cn|tw|ca|gov|edu)\b|[\p{L}\p{N}-]\.한국"
 );
 pattern!(
     CODE,
@@ -119,7 +130,8 @@ pattern!(
     r"[\u{1100}-\u{11ff}\u{a960}-\u{a97f}\u{d7b0}-\u{d7ff}\u{300}-\u{36f}\u{fe00}-\u{fe0e}]|[\p{L}\p{N}\p{P}]\u{fe0f}"
 );
 
-/// Read full-width ASCII and look-alike punctuation as what they look like.
+/// Read full-width ASCII and look-alike punctuation as what they look like,
+/// and a raised or lowered digit as some digit.
 fn folded(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
@@ -130,6 +142,11 @@ fn folded(text: &str) -> Cow<'_, str> {
                 '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
                 '\u{3002}' | '\u{ff61}' | '\u{2024}' => '.',
                 '\u{fe6b}' => '@',
+                '\u{b9}'
+                | '\u{b2}'
+                | '\u{b3}'
+                | '\u{2070}'..='\u{2079}'
+                | '\u{2080}'..='\u{2089}' => '0',
                 '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{fe63}' => '-',
                 '\u{2044}' | '\u{2215}' | '\u{29f8}' => '/',
                 '\u{2236}' | '\u{a789}' => ':',
@@ -145,6 +162,7 @@ fn hidden(c: char) -> bool {
     (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{250}'..='\u{2af}' | '\u{1d00}'..='\u{1dbf}' | '\u{a720}'..='\u{a7ff}'
             | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffd}' | '\u{e000}'..='\u{f8ff}' | '\u{2460}'..='\u{24ff}'
@@ -241,6 +259,9 @@ mod tests {
             "Should a token bucket or a leaky bucket limit this? Is password-less login simpler?",
             "Ask @reviewer whether the timeout (30s) suits a kimono shop 😀",
             "10:30부터 11:45까지 3번 시도했습니다.",
+            "비밀번호 없이 로그인하는 방식과 토큰을 갱신하는 방식을 비교해 주세요.",
+            "재시도 간격은 30, 60, 90, 120초입니다. 및/또는/혹은 다른 값이 나을까요?",
+            "Which tokens should expire first, and is Node.js fine for this? Use a 2:1 ratio.",
             "이 경고 ⚠️ 가 ❤️ 보다 눈에 띄나요?",
         ] {
             assert_eq!(kinds(text), [], "{text}");
@@ -256,6 +277,16 @@ mod tests {
             ("비밀번호는 hunter2 입니다", Secret),
             ("인증번호 = 1234", Secret),
             ("API_KEY=abc", Secret),
+            ("the password is\nhunter2", Secret),
+            ("비밀번호는\nhunter2", Secret),
+            ("password hunter2", Secret),
+            ("비밀번호 hunter2", Secret),
+            ("비밀번호를 hunter로 설정", Secret),
+            ("pw: hunter", Secret),
+            ("passwords: hunter", Secret),
+            ("credentials: admin/hunter", Secret),
+            ("**password**: hunter", Secret),
+            (r#""passcode": "hunter""#, Secret),
             ("Authorization: Bearer abc.def", Secret),
             ("-----BEGIN OPENSSH PRIVATE KEY-----", Secret),
             ("ｐａｓｓｗｏｒｄ： hunter2", Secret),
@@ -265,12 +296,18 @@ mod tests {
             ("someone @ example", Email),
             ("someone (at) example", Email),
             ("someone at example dot com", Email),
+            ("메일은 someone@example.com으로", Email),
+            ("someone 골뱅이 example 점 com", Email),
             ("call 010-1234-5678", PhoneOrIdNumber),
             ("call +82 10 1234 5678", PhoneOrIdNumber),
             ("call (02) 1234.5678", PhoneOrIdNumber),
             ("call 010–1234–5678", PhoneOrIdNumber),
             ("900101-1234567", PhoneOrIdNumber),
             ("call 555-1234", PhoneOrIdNumber),
+            ("010,1234,5678", PhoneOrIdNumber),
+            ("010~1234~5678", PhoneOrIdNumber),
+            ("010_1234_5678로", PhoneOrIdNumber),
+            ("⁰¹⁰¹²³⁴⁵⁶⁷⁸", PhoneOrIdNumber),
             ("4111 1111 1111 1111", PhoneOrIdNumber),
             ("010 2026-12-27", PhoneOrIdNumber),
             ("see /Users/someone/notes", LocalPath),
@@ -280,7 +317,14 @@ mod tests {
             ("see $HOME", LocalPath),
             (r"C:\work\plan", LocalPath),
             ("경로는/home/someone/a", LocalPath),
+            ("경로는/opt/tool/bin에", LocalPath),
             ("curl localhost", InternalAddress),
+            ("서버는 localhost에서 돕니다", InternalAddress),
+            ("build-box.local에서", InternalAddress),
+            ("db.prod.internal은 느립니다", InternalAddress),
+            ("10.0.0.5에 접속", InternalAddress),
+            ("주소는10.0.0.5", InternalAddress),
+            ("postgres:5432에 접속", InternalAddress),
             ("on build-box.local now", InternalAddress),
             ("at 192.168.0.12", InternalAddress),
             ("at fe80::1", InternalAddress),
@@ -290,6 +334,9 @@ mod tests {
             ("example.wiki/private-page", Link),
             ("wiki.example.한국/page", Link),
             ("notes on example.wiki", Link),
+            ("example.com에서 보세요", Link),
+            ("문서는www.example", Link),
+            ("예시.한국에서", Link),
             ("```\nlet x = 1;\n```", CodeExcerpt),
             ("@@ -1,2 +1,3 @@", CodeExcerpt),
             ("4059b1858f6f3ce768486c61e8a86f130c05b94a", OpaqueValue),
@@ -302,11 +349,13 @@ mod tests {
             ("tag \u{e0041}", HiddenCharacters),
             ("\u{1107}\u{1175}\u{1106}\u{1175}\u{11af}", HiddenCharacters),
             ("jose\u{301}", HiddenCharacters),
+            ("\u{1d18}assword", HiddenCharacters),
             ("p\u{fe0f}assword", HiddenCharacters),
             ("p\u{fe00}assword", HiddenCharacters),
             ("ask Alice about it", PrivateName),
             ("on ALICE-MINI", PrivateName),
             ("Kim님께 물어보세요", PrivateName),
+            ("담당은alice입니다", PrivateName),
         ] {
             assert!(kinds(text).contains(&finding), "{text}: {:?}", kinds(text));
         }
