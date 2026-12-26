@@ -5,12 +5,11 @@
 //! | --- | --- |
 //! | `POST /api/external/assignments` | propose an assignment (`tend external assign`) |
 //! | `GET /api/external/outbound` | recent outbound rows and inbound messages |
-//! | `POST /api/external/engagements/{id}/end-text-allowance` | end an engagement's text allowance, leaving it open |
 use super::{Payload, Relay};
 use crate::dashboard::server::AppState;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -30,10 +29,6 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             post(assign).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/external/outbound", get(outbound))
-        .route(
-            "/api/external/engagements/{id}/end-text-allowance",
-            post(end_text_allowance),
-        )
 }
 
 #[derive(Deserialize)]
@@ -154,20 +149,25 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
 
 async fn outbound(State(state): State<AppState>) -> Response {
     let since = time::OffsetDateTime::now_utc().unix_timestamp() - 30 * 24 * 60 * 60;
-    let read = state
-        .outbound
-        .recent(since)
-        .and_then(|rows| Ok((rows, state.outbound.allowance_uses()?)));
+    let read = state.outbound.recent(since).and_then(|rows| {
+        Ok((
+            rows,
+            state.outbound.charged_rows()?,
+            state.outbound.ask_findings()?,
+        ))
+    });
     match read {
-        Ok((rows, uses)) => {
-            // A send under the text allowance says so, with how many were
-            // left after it.
+        Ok((rows, charged, mut findings)) => {
+            // `unasked`: it went out under the participant's standing text
+            // setting. `ask_findings`: what the text check found when that
+            // setting was on and the owner was asked instead (kinds only).
             let rows: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|row| {
                     let mut value = json!(row);
-                    if let Some(charge) = uses.get(&row.id) {
-                        value["text_allowance"] = json!(charge);
+                    value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
+                    if charged.contains(&row.id) {
+                        value["unasked"] = json!(true);
                     }
                     value
                 })
@@ -177,32 +177,6 @@ async fn outbound(State(state): State<AppState>) -> Response {
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the outbound store is unavailable",
-        ),
-    }
-}
-
-async fn end_text_allowance(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match Relay::from_state(&state).end_text_allowance(&id).await {
-        Ok(true) => {
-            crate::dashboard::decisions::audit(
-                state.decision_audit.as_ref(),
-                json!({
-                    "at": time::OffsetDateTime::now_utc()
-                        .format(&time::format_description::well_known::Rfc3339).ok(),
-                    "by": "owner", "action": "external_text_allowance_ended", "id": id,
-                    "status": 200,
-                }),
-            )
-            .await;
-            Json(json!({ "ended": id })).into_response()
-        }
-        Ok(false) => error(
-            StatusCode::NOT_FOUND,
-            "that engagement has no text allowance in force",
-        ),
-        Err(_) => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the outbound store is unavailable; the allowance is not ended (retry, or revoke the engagement)",
         ),
     }
 }

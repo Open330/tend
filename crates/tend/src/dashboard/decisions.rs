@@ -393,9 +393,6 @@ pub(super) async fn queue_handler(
         // Approvals of outbound sends and external participants' messages
         // form the queue's External group.
         super::external_work::mark_queue(host);
-        if device.is_none() && host["local"] == true {
-            super::external_work::offer_text_allowance(&state, host);
-        }
         // A paired device never receives an external participant's card at all:
         // its payload (objectives, excerpts, private-repo grants, an external
         // question's text) is for the local owner only. The owner over
@@ -2518,11 +2515,6 @@ pub(super) struct HumanAnswer {
     /// An explicit approval decision rather than a free-form answer.
     #[serde(default)]
     approval: Option<crate::collaboration::ApprovalDecision>,
-    /// With `approval: approved` on the card of an external participant's
-    /// first send: how many later text-only sends on that engagement may go
-    /// out without asking again. The owner's session or token only.
-    #[serde(default)]
-    allow_text: Option<u32>,
     /// `decision_submission_v1`: the client's key for this answer.
     #[serde(default)]
     submission: Option<String>,
@@ -2555,7 +2547,6 @@ fn operator_approval(
         recorded_by,
         credential,
         attested: None,
-        allow_text: None,
     })
 }
 
@@ -2646,51 +2637,6 @@ pub(super) async fn answer_handler(
     .await
 }
 
-/// Whether the answer's `allow_text` may be recorded with it; nothing is
-/// recorded otherwise. A paired device is refused before the id is looked at,
-/// so the refusal says nothing about the card.
-async fn check_allow_text(
-    state: &AppState,
-    id: &str,
-    answer: &HumanAnswer,
-    device: bool,
-) -> Result<(), (StatusCode, serde_json::Value)> {
-    use super::external_work::store::MAX_TEXT_ALLOWANCE;
-    let Some(allowed) = answer.allow_text else {
-        return Ok(());
-    };
-    if device {
-        return Err(failure(
-            StatusCode::FORBIDDEN,
-            "allow_text is set only by the owner on the dashboard",
-        ));
-    }
-    if answer.approval != Some(crate::collaboration::ApprovalDecision::Approved) {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "allow_text goes only with approval \"approved\"",
-        ));
-    }
-    if !(1..=MAX_TEXT_ALLOWANCE).contains(&allowed) {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            format!("allow_text must be 1 to {MAX_TEXT_ALLOWANCE}"),
-        ));
-    }
-    // Looked up in this host's store, so a card on another host has none.
-    match super::external_work::takes_text_allowance(state, id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(failure(
-            StatusCode::CONFLICT,
-            "a text allowance goes only with an engagement's first send on this host; nothing was recorded",
-        )),
-        Err(_) => Err(failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the outbound store is unavailable; nothing was recorded",
-        )),
-    }
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn answer_decide(
     state: AppState,
@@ -2721,12 +2667,9 @@ async fn answer_decide(
         return failure(StatusCode::BAD_REQUEST, "approval and decline disagree");
     }
     answer.declined |= answer.approval == Some(ApprovalDecision::Declined);
-    if let Err(refused) = check_allow_text(&state, &id, &answer, device.is_some()).await {
-        return refused;
-    }
     let approval = match answer.approval {
         Some(decision) => {
-            let Some(mut record) =
+            let Some(record) =
                 operator_approval(&state, &headers, device.as_ref(), decision, by.clone())
             else {
                 return failure(
@@ -2734,7 +2677,6 @@ async fn answer_decide(
                     "operator authentication is required",
                 );
             };
-            record.allow_text = answer.allow_text;
             Some(record)
         }
         None => None,
@@ -2820,17 +2762,17 @@ async fn answer_decide(
         .await
     };
     let outcome = body["error"].as_str().unwrap_or("recorded").to_owned();
-    let mut entry = json!({
-        "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-        "by": by, "account": account, "action": "answer", "host": remote, "id": id,
-        "declined": answer.declined, "approval": answer.approval,
-        "submission": mine.map(|s| &s.key),
-        "outcome": outcome, "status": code.as_u16(),
-    });
-    if let Some(allowed) = answer.allow_text {
-        entry["allow_text"] = json!(allowed);
-    }
-    audit(state.decision_audit.as_ref(), entry.via(&headers)).await;
+    audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": by, "account": account, "action": "answer", "host": remote, "id": id,
+            "declined": answer.declined, "approval": answer.approval,
+            "submission": mine.map(|s| &s.key),
+            "outcome": outcome, "status": code.as_u16(),
+        }).via(&headers),
+    )
+    .await;
     (code, body)
 }
 

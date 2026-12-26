@@ -97,13 +97,12 @@ enum ExternalCmd {
         /// The engagement id (from `tend external engagements`).
         engagement: String,
     },
-    /// End an engagement's text allowance (given on the dashboard when you
-    /// approved its first send): new text asks you again (a request
-    /// identical to one you approved still does not). The engagement stays
-    /// open; `disengage` ends both.
-    EndTextAllowance {
-        /// The engagement id (from `tend external engagements`).
-        engagement: String,
+    /// Turn off sending text questions to a participant without asking: new
+    /// text asks you again (a request identical to one you approved still
+    /// does not). Turning it on takes the dashboard, signed in in a browser.
+    EndStandingText {
+        /// The participant's id or name.
+        who: String,
     },
     /// Send an assignment to an engagement's participant. The engagement's
     /// first send, and any input outside its fixed input set, waits for
@@ -342,7 +341,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
         }
         ExternalCmd::Engagements => engagements(cfg).await,
         ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
-        ExternalCmd::EndTextAllowance { engagement } => end_text_allowance(cfg, &engagement).await,
+        ExternalCmd::EndStandingText { who } => end_standing_text(cfg, &who).await,
         ExternalCmd::Assign {
             engagement,
             objective,
@@ -460,27 +459,39 @@ async fn outbound(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// How an outbound row under the owner's text allowance reads: that nobody
-/// was asked, and how many were left after it. Empty for every other row.
+/// What an outbound row adds about asking: that nobody was asked, or what in
+/// the text made it ask. Empty for every other row.
 fn unasked(row: &Value) -> String {
-    let used = &row["text_allowance"];
-    match (used["remaining"].as_u64(), used["granted"].as_u64()) {
-        (Some(left), Some(granted)) => {
-            format!("  text allowance, not asked ({left} of {granted} left)")
-        }
-        _ => String::new(),
+    if row["unasked"] == true {
+        return "  sent without asking".to_owned();
+    }
+    let found: Vec<String> = row["ask_findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|finding| finding.replace('_', " "))
+        .collect();
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!("  asked because of: {}", found.join(", "))
     }
 }
 
-/// An engagement's text allowance, for its row. Empty when it has none.
-fn text_allowance(engagement: &Value) -> String {
-    let allowance = &engagement["text_allowance"];
-    match (
-        allowance["remaining"].as_u64(),
-        allowance["granted"].as_u64(),
-    ) {
-        (Some(_), Some(_)) if allowance["ended_at"].is_i64() => "  text allowance ended".to_owned(),
-        (Some(left), Some(granted)) => format!("  text allowance: {left} of {granted} left"),
+/// A participant's standing text setting, for its row. Empty when it is off
+/// or its time is over (`now`).
+fn standing_text(participant: &Value, now: time::OffsetDateTime) -> String {
+    let standing = &participant["standing_text"];
+    let expires = standing["expires_at"].as_str().and_then(|at| {
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+    });
+    match (expires, standing["daily_limit"].as_u64()) {
+        (Some(expires), Some(limit)) if standing["enabled"] == true && expires > now => format!(
+            "  text goes without asking until {} ({} of {limit} used in 24 hours)",
+            when(expires.unix_timestamp()),
+            standing["used_24h"].as_u64().unwrap_or(limit)
+        ),
         _ => String::new(),
     }
 }
@@ -523,8 +534,11 @@ async fn list(cfg: &Config) -> Result<()> {
             p["name"].as_str().unwrap_or("?"),
             p["kind"].as_str().unwrap_or("?"),
             when(p["created_at"].as_i64().unwrap_or_default()),
-            state
+            state + &standing_text(&p, time::OffsetDateTime::now_utc())
         );
+    }
+    if value["standing_text_unavailable"] == true {
+        println!("whether text goes without asking could not be read");
     }
     Ok(())
 }
@@ -573,7 +587,23 @@ async fn link(cfg: &Config, device: &str, name: &str, kind: Kind) -> Result<()> 
 }
 
 async fn revoke(cfg: &Config, who: &str) -> Result<()> {
-    // Resolve a name to an id so the path route (which takes an id) is right.
+    let id = participant_id(cfg, who).await?;
+    let path = format!("/api/external/participants/{id}/revoke");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("revoked {id}");
+    Ok(())
+}
+
+async fn end_standing_text(cfg: &Config, who: &str) -> Result<()> {
+    let id = participant_id(cfg, who).await?;
+    let path = format!("/api/external/participants/{id}/end-standing-text");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("new text to {id} asks you again");
+    Ok(())
+}
+
+/// The id of the participant named by id or name: the path routes take ids.
+async fn participant_id(cfg: &Config, who: &str) -> Result<String> {
     let value = call(
         cfg,
         reqwest::Method::GET,
@@ -585,16 +615,12 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let id = select_revoke_id(&participants, who)?;
-    let Some(id) = id else {
+    let Some(id) = select_revoke_id(&participants, who)? else {
         bail!(
             "no external participant with id or name {who:?}; list them with `tend external list`"
         );
     };
-    let path = format!("/api/external/participants/{id}/revoke");
-    call(cfg, reqwest::Method::POST, &path, None).await?;
-    println!("revoked {id}");
-    Ok(())
+    Ok(id)
 }
 
 /// Resolve the `tend external revoke <who>` argument to a single participant
@@ -693,13 +719,6 @@ async fn disengage(cfg: &Config, engagement: &str) -> Result<()> {
     Ok(())
 }
 
-async fn end_text_allowance(cfg: &Config, engagement: &str) -> Result<()> {
-    let path = format!("/api/external/engagements/{engagement}/end-text-allowance");
-    call(cfg, reqwest::Method::POST, &path, None).await?;
-    println!("ended the text allowance of {engagement}; the engagement stays open");
-    Ok(())
-}
-
 async fn engagements(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/engagements", None).await?;
     let engagements = value["engagements"].as_array().cloned().unwrap_or_default();
@@ -731,19 +750,15 @@ async fn engagements(cfg: &Config) -> Result<()> {
             e["work_id"].as_str().unwrap_or("?")
         );
         println!(
-            "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  {}{}",
+            "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  {}",
             e["id"].as_str().unwrap_or("?"),
             e["participant_id"].as_str().unwrap_or("?"),
             work,
             when(e["expires_at"].as_i64().unwrap_or_default()),
             e["input_level"].as_str().unwrap_or("?"),
             actions,
-            state,
-            text_allowance(&e)
+            state
         );
-    }
-    if value["text_allowances_unavailable"] == true {
-        println!("the text allowances could not be read");
     }
     Ok(())
 }
@@ -776,14 +791,32 @@ mod tests {
     }
 
     #[test]
-    fn a_send_under_the_text_allowance_says_so() {
-        let row = json!({"text_allowance": {"granted": 10, "remaining": 7}});
-        assert_eq!(unasked(&row), "  text allowance, not asked (7 of 10 left)");
+    fn a_row_says_when_nobody_was_asked_and_why_one_was() {
+        assert_eq!(
+            unasked(&json!({"unasked": true, "ask_findings": []})),
+            "  sent without asking"
+        );
+        assert_eq!(
+            unasked(&json!({"ask_findings": ["email", "phone_or_id_number"]})),
+            "  asked because of: email, phone or id number"
+        );
         assert_eq!(unasked(&json!({"state": "sent"})), "");
-        assert_eq!(text_allowance(&row), "  text allowance: 7 of 10 left");
-        let ended = json!({"text_allowance": {"granted": 10, "remaining": 0, "ended_at": 5}});
-        assert_eq!(text_allowance(&ended), "  text allowance ended");
-        assert_eq!(text_allowance(&json!({})), "");
+    }
+
+    #[test]
+    fn a_standing_setting_shows_only_while_it_lets_text_go() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let row = |enabled: bool, expires: &str| {
+            json!({"standing_text": {
+                "enabled": enabled, "expires_at": expires, "daily_limit": 10, "used_24h": 3,
+            }})
+        };
+        let shown = standing_text(&row(true, "1970-02-01T00:00:00Z"), now);
+        assert!(shown.contains("without asking until"), "{shown}");
+        assert!(shown.contains("(3 of 10 used in 24 hours)"), "{shown}");
+        assert_eq!(standing_text(&row(true, "1970-01-02T00:00:00Z"), now), "");
+        assert_eq!(standing_text(&row(false, "1970-02-01T00:00:00Z"), now), "");
+        assert_eq!(standing_text(&json!({"standing_text": null}), now), "");
     }
 
     #[test]

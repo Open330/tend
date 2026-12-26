@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-mod allowance;
+mod standing;
 
 const TOKEN: &str = "operator-token";
 const ORIGIN: &str = "https://tend.example";
@@ -275,7 +275,6 @@ impl Env {
                     recorded_by: "owner".into(),
                     credential,
                     attested: None,
-                    allow_text: None,
                 },
             )
             .await
@@ -3940,6 +3939,7 @@ async fn a_dispatch_retry_is_not_refused_by_a_lowered_cap() {
         work_store: env.state.work_store.clone(),
         local_node: Some("node-local".into()),
         audit: None,
+        private_names: super::unread::PrivateNames::default(),
     };
     let retry = relay.propose_from_agent(proposal()).await.unwrap();
     assert_eq!(
@@ -4763,7 +4763,6 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                     recorded_by: "device:phone".into(),
                     credential: ApprovalCredential::PairedDevice,
                     attested: None,
-                    allow_text: None,
                 }),
                 None,
                 None,
@@ -4787,7 +4786,6 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                 recorded_by: "device:phone".into(),
                 credential: ApprovalCredential::PairedDevice,
                 attested: None,
-                allow_text: None,
             }),
             true,
         )
@@ -5682,7 +5680,6 @@ async fn an_interrupted_legacy_dispatch_holds_its_budget_slot_after_the_upgrade(
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
                     attested: None,
-                    allow_text: None,
                 },
             )
             .await
@@ -6503,7 +6500,6 @@ async fn a_pending_budget_read_holds_the_engagements_later_sends_in_the_sweep() 
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
                     attested: None,
-                    allow_text: None,
                 },
             )
             .await
@@ -6639,7 +6635,6 @@ async fn a_store_failure_in_recovery_holds_the_engagements_later_sends() {
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
                 attested: None,
-                allow_text: None,
             },
         )
         .await
@@ -6737,7 +6732,6 @@ async fn approve_only(env: &Env, receipt: &Value) {
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
                 attested: None,
-                allow_text: None,
             },
         )
         .await

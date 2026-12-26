@@ -1964,7 +1964,6 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
             .and_then(serde_json::Value::as_object_mut)
         {
             approval.remove("attested");
-            approval.remove("allow_text");
         }
     }
 }
@@ -13102,7 +13101,6 @@ mod tests {
                             recorded_by: "owner".into(),
                             credential: ApprovalCredential::OperatorToken,
                             attested: None,
-                            allow_text: None,
                         },
                     )
                     .await

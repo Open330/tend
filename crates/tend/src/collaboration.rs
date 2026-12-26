@@ -1476,13 +1476,6 @@ pub struct OperatorApproval {
     /// decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attested: Option<Box<crate::owner_attestation::VerifiedOwner>>,
-    /// The owner's own choice on an external participant's first send: how
-    /// many later text-only sends on that engagement may go out without
-    /// asking again (`docs/EXTERNAL.md`). Kept here so it is recorded in the
-    /// same write as the approval; the outbound relay applies it, and only
-    /// from an operator session or token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_text: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

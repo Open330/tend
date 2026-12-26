@@ -458,7 +458,6 @@ pub fn approval_record(
         recorded_by: owner.device_label.clone(),
         credential: crate::collaboration::ApprovalCredential::PairedDevice,
         attested: Some(Box::new(owner)),
-        allow_text: None,
     };
     (approval, submission)
 }

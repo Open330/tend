@@ -4,6 +4,8 @@
 //! | --- | --- | --- |
 //! | `GET /api/external/participants` | operator | every participant, revoked ones included |
 //! | `POST /api/external/participants/{id}/revoke` | operator | revoke one participant and close its engagements |
+//! | `POST /api/external/participants/{id}/standing-text` | signed-in session only | let text questions go to one participant without asking, for some days and up to a number in 24 hours |
+//! | `POST /api/external/participants/{id}/end-standing-text` | operator | turn that off |
 //! | `POST /api/external/participants/link` | operator | give a paired device the external role (a participant linked to it) |
 //! | `GET /api/external/engagements` | operator | every engagement, closed ones included |
 //! | `POST /api/external/engagements` | operator | open one engagement for a participant on a Work |
@@ -17,6 +19,9 @@
 //! (never a token, never a request body).
 
 use super::{Action, Engagement, InputLevel};
+use crate::dashboard::external_work::store::{Standing, MAX_DAILY, MAX_DAYS};
+use crate::dashboard::external_work::unread::SignedInOwner;
+use crate::dashboard::external_work::Relay;
 use crate::dashboard::server::AppState;
 use axum::{
     body::Bytes,
@@ -73,6 +78,14 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             post(revoke_participant),
         )
         .route(
+            "/api/external/participants/{id}/standing-text",
+            post(set_standing_text).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/external/participants/{id}/end-standing-text",
+            post(end_standing_text),
+        )
+        .route(
             "/api/external/participants/link",
             post(link_device).layer(DefaultBodyLimit::max(4 * 1024)),
         )
@@ -100,12 +113,34 @@ fn local_node(state: &AppState) -> Option<String> {
         .map(|node| node.to_string())
 }
 
-async fn list_participants(State(state): State<AppState>) -> Response {
+fn now_unix() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// A participant's standing text setting, as the owner's list has it.
+fn standing_json(standing: &Standing) -> std::io::Result<serde_json::Value> {
+    let expires_at = time::OffsetDateTime::from_unix_timestamp(standing.expires_at)
+        .map_err(std::io::Error::other)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(std::io::Error::other)?;
+    Ok(json!({
+        "enabled": standing.enabled,
+        "expires_at": expires_at,
+        "daily_limit": standing.daily_limit,
+        "used_24h": standing.used_24h,
+    }))
+}
+
+async fn list_participants(State(state): State<AppState>, headers: HeaderMap) -> Response {
     // Participants first, then devices: a device linked in between is then
     // seen as paired, never falsely as removed.
     let participants = state.external.participants();
     let paired: Vec<String> = state.devices.list().into_iter().map(|d| d.id).collect();
-    let participants: Vec<serde_json::Value> = participants
+    let at = now_unix();
+    // One setting that cannot be read hides them all, and the list says so:
+    // never "off" for one that may be on.
+    let mut unavailable = false;
+    let mut participants: Vec<serde_json::Value> = participants
         .into_iter()
         .map(|p| {
             let device_paired = p.device.as_ref().map(|d| paired.contains(d));
@@ -113,39 +148,148 @@ async fn list_participants(State(state): State<AppState>) -> Response {
             if let Some(paired) = device_paired {
                 value["device_paired"] = json!(paired);
             }
+            // A revoked participant's setting lets nothing go.
+            let standing = if p.revoked_at.is_some() {
+                Ok(None)
+            } else {
+                state
+                    .outbound
+                    .standing(&p.id, at)
+                    .and_then(|standing| standing.as_ref().map(standing_json).transpose())
+            };
+            value["standing_text"] = json!(standing.unwrap_or_else(|_| {
+                unavailable = true;
+                None
+            }));
             value
         })
         .collect();
-    Json(json!({ "participants": participants })).into_response()
+    if unavailable {
+        for participant in &mut participants {
+            participant["standing_text"] = serde_json::Value::Null;
+        }
+    }
+    Json(json!({
+        "participants": participants,
+        "standing_text_unavailable": unavailable,
+        "can_enable_standing_text": SignedInOwner::of(&state, &headers).is_some(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandingBody {
+    /// Days from now it lasts.
+    days: u32,
+    /// The most texts in any 24 hours.
+    daily_limit: u32,
+}
+
+/// Turn a participant's standing text setting on, or change it. Only from a
+/// browser session the owner signed in to: an agent on this computer can read
+/// the dashboard token, so the token does not do.
+async fn set_standing_text(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(owner) = SignedInOwner::of(&state, &headers) else {
+        audit(
+            &state,
+            json!({
+                "by": created_by(&state, &headers),
+                "action": "external_standing_text_refused", "id": id, "status": 403,
+            }),
+        )
+        .await;
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the owner, signed in to the dashboard in a browser, turns this on; the dashboard token does not",
+        );
+    };
+    let range = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            &format!("expected {{\"days\": 1-{MAX_DAYS}, \"daily_limit\": 1-{MAX_DAILY}}}"),
+        )
+    };
+    let Ok(body) = serde_json::from_slice::<StandingBody>(&body) else {
+        return range();
+    };
+    if !(1..=MAX_DAYS).contains(&body.days) || !(1..=MAX_DAILY).contains(&body.daily_limit) {
+        return range();
+    }
+    let live = state
+        .external
+        .participants()
+        .iter()
+        .any(|p| p.id == id && p.revoked_at.is_none());
+    if !live {
+        return error(StatusCode::NOT_FOUND, "no such live external participant");
+    }
+    let set = state
+        .outbound
+        .set_standing(&owner, &id, body.days, body.daily_limit, now_unix())
+        .and_then(|standing| standing_json(&standing));
+    match set {
+        Ok(standing) => {
+            audit(
+                &state,
+                json!({
+                    "by": created_by(&state, &headers),
+                    "action": "external_standing_text_set", "id": id,
+                    "days": body.days, "daily_limit": body.daily_limit, "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({ "standing_text": standing })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the standing text setting was not stored");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the outbound store is unavailable; nothing was changed",
+            )
+        }
+    }
+}
+
+/// Turn it off, for anyone the write layer admits (the token included): it
+/// only ever makes Tend ask more. Safe to repeat.
+async fn end_standing_text(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.external.participants().iter().any(|p| p.id == id) {
+        return error(StatusCode::NOT_FOUND, "no such external participant");
+    }
+    match Relay::from_state(&state).end_standing_text(&id).await {
+        Ok(()) => {
+            audit(
+                &state,
+                json!({
+                    "by": created_by(&state, &headers),
+                    "action": "external_standing_text_ended", "id": id, "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({ "ended": id })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the standing text setting could not be turned off");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the outbound store is unavailable; it is not turned off (retry, or revoke the participant)",
+            )
+        }
+    }
 }
 
 async fn list_engagements(State(state): State<AppState>) -> Response {
-    // Each with its text allowance, if the owner gave it one. When those
-    // cannot be read the list says so rather than showing none.
-    let allowances = state.outbound.allowances();
-    let at = time::OffsetDateTime::now_utc().unix_timestamp();
-    let engagements: Vec<serde_json::Value> = state
-        .external
-        .engagements()
-        .into_iter()
-        .map(|engagement| {
-            let allowance = allowances.as_ref().ok().and_then(|a| a.get(&engagement.id));
-            let closed = engagement.revoked_at.is_some() || engagement.expires_at <= at;
-            let mut value = json!(engagement);
-            if let Some(allowance) = allowance {
-                value["text_allowance"] = json!(allowance);
-                if closed {
-                    value["text_allowance"]["remaining"] = json!(0);
-                }
-            }
-            value
-        })
-        .collect();
-    let mut answer = json!({ "engagements": engagements });
-    if allowances.is_err() {
-        answer["text_allowances_unavailable"] = json!(true);
-    }
-    Json(answer).into_response()
+    Json(json!({ "engagements": state.external.engagements() })).into_response()
 }
 
 async fn revoke_participant(
