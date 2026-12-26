@@ -79,6 +79,10 @@ pattern!(
 );
 pattern!(DIGIT_RUN, r"\+?\p{Nd}[\p{Nd}\s().+/·-]{6,}\p{Nd}");
 pattern!(
+    SHORT_PHONE,
+    r"(?:^|\P{Nd})\p{Nd}{3}[-. ]\p{Nd}{4}(?:\P{Nd}|$)"
+);
+pattern!(
     DATE,
     r"^\s*(?:19|20)\d\d([-./])\d\d?([-./])\d\d?(?:\s+\d\d?)?\s*$"
 );
@@ -92,7 +96,7 @@ pattern!(
 );
 pattern!(
     LINK,
-    r"(?i)\b[a-z][a-z0-9+.-]*:/{1,2}\S|\bwww\.|\b(?:mailto|tel|data|file):\S|\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?/\S|\b[\p{L}\p{N}-]+\.(?:com|net|org|io|dev|ai|app|kr|co|me|cloud|sh|xyz|site|page|gg|jp|us|uk|eu|info)\b"
+    r"(?i)\b[a-z][a-z0-9+.-]*:/{1,2}\S|\bwww\.|\b(?:mailto|tel|data|file):\S|\b[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?/\S|\b[\p{L}\p{N}-]+\.(?:com|net|org|io|dev|ai|app|kr|co|me|cloud|sh|xyz|site|page|gg|jp|us|uk|eu|info|biz|wiki|tech|store|online|blog|link|live|cc|tv|ly|de|fr|cn|tw|ca|gov|edu|한국)\b"
 );
 pattern!(
     CODE,
@@ -106,6 +110,13 @@ pattern!(
 pattern!(
     MIXED_SCRIPT,
     r"\p{Latin}[\p{Cyrillic}\p{Greek}\p{Armenian}\p{Cherokee}]|[\p{Cyrillic}\p{Greek}\p{Armenian}\p{Cherokee}]\p{Latin}"
+);
+// Letters spelled in pieces (Hangul jamo, combining accents), or carrying a
+// variation selector: they look like the whole letter and match nothing here.
+// The selector after a symbol is an ordinary emoji.
+pattern!(
+    IN_PIECES,
+    r"[\u{1100}-\u{11ff}\u{a960}-\u{a97f}\u{d7b0}-\u{d7ff}\u{300}-\u{36f}\u{fe00}-\u{fe0e}]|[\p{L}\p{N}\p{P}]\u{fe0f}"
 );
 
 /// Read full-width ASCII and look-alike punctuation as what they look like.
@@ -162,7 +173,7 @@ pub fn check(text: &str, private_names: &[String]) -> BTreeSet<Finding> {
         found.insert(Finding::TooLong);
         return found;
     }
-    if text.chars().any(hidden) || MIXED_SCRIPT.is_match(text) {
+    if text.chars().any(hidden) || MIXED_SCRIPT.is_match(text) || IN_PIECES.is_match(text) {
         found.insert(Finding::HiddenCharacters);
     }
     let text = folded(text);
@@ -188,7 +199,7 @@ pub fn check(text: &str, private_names: &[String]) -> BTreeSet<Finding> {
     let numbers = DIGIT_RUN.find_iter(text).any(|run| {
         run.as_str().chars().filter(|c| c.is_numeric()).count() >= 8 && !DATE.is_match(run.as_str())
     });
-    if numbers {
+    if numbers || SHORT_PHONE.is_match(text) {
         found.insert(Finding::PhoneOrIdNumber);
     }
     // A long run with a digit in it, or longer than any word.
@@ -230,6 +241,7 @@ mod tests {
             "Should a token bucket or a leaky bucket limit this? Is password-less login simpler?",
             "Ask @reviewer whether the timeout (30s) suits a kimono shop 😀",
             "10:30부터 11:45까지 3번 시도했습니다.",
+            "이 경고 ⚠️ 가 ❤️ 보다 눈에 띄나요?",
         ] {
             assert_eq!(kinds(text), [], "{text}");
         }
@@ -258,6 +270,7 @@ mod tests {
             ("call (02) 1234.5678", PhoneOrIdNumber),
             ("call 010–1234–5678", PhoneOrIdNumber),
             ("900101-1234567", PhoneOrIdNumber),
+            ("call 555-1234", PhoneOrIdNumber),
             ("4111 1111 1111 1111", PhoneOrIdNumber),
             ("010 2026-12-27", PhoneOrIdNumber),
             ("see /Users/someone/notes", LocalPath),
@@ -276,6 +289,7 @@ mod tests {
             ("docs at example.com", Link),
             ("example.wiki/private-page", Link),
             ("wiki.example.한국/page", Link),
+            ("notes on example.wiki", Link),
             ("```\nlet x = 1;\n```", CodeExcerpt),
             ("@@ -1,2 +1,3 @@", CodeExcerpt),
             ("4059b1858f6f3ce768486c61e8a86f130c05b94a", OpaqueValue),
@@ -286,6 +300,10 @@ mod tests {
             ("abc\u{202e}def", HiddenCharacters),
             ("p\u{430}ssword", HiddenCharacters),
             ("tag \u{e0041}", HiddenCharacters),
+            ("\u{1107}\u{1175}\u{1106}\u{1175}\u{11af}", HiddenCharacters),
+            ("jose\u{301}", HiddenCharacters),
+            ("p\u{fe0f}assword", HiddenCharacters),
+            ("p\u{fe00}assword", HiddenCharacters),
             ("ask Alice about it", PrivateName),
             ("on ALICE-MINI", PrivateName),
             ("Kim님께 물어보세요", PrivateName),
