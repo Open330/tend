@@ -386,6 +386,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
     let senders = follow_vanished_senders(collaboration, &replies, &participants, &agents, &panes);
     Box::pin(senders).await;
 
+    let mut protected = Vec::new();
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
         if !tend::collaboration::peer_input_ready(&request.to, &panes) {
@@ -417,6 +418,13 @@ async fn wake_idle_collaboration_peers_with_inflight(
         note_ready_pending(&mut ready_pending, &request, &recipient, &agents);
         let recipient = &recipient;
         if !request.bypasses_primary_protection() && !recipient.accepts_peer_work() {
+            if collaboration.hook_transport_enabled()
+                && request.notify == Some(true)
+                && request.protected_notice_due(recipient, time::OffsetDateTime::now_utc())
+                && sender_origin_vouched(&request)
+            {
+                protected.push((recipient.clone(), request));
+            }
             continue;
         }
         // Hook transport: the recipient's own turn-boundary hook is carrying
@@ -512,6 +520,23 @@ async fn wake_idle_collaboration_peers_with_inflight(
         store,
     )
     .await;
+    // Work and replies get the first opportunity. The ID-only notice uses
+    // the same input guard, empty prompt proof and per-session wake slot.
+    for (recipient, request) in protected {
+        let key = collaboration_wake_key(&recipient);
+        if !wake_inflight.contains(&key)
+            && Box::pin(send_idle_primary_pointer(
+                collaboration,
+                &recipient,
+                &request,
+                backends,
+                store,
+            ))
+            .await
+        {
+            wake_inflight.insert(key);
+        }
+    }
 }
 
 /// Deliver the configured payload for an ordinary worker or console request.
@@ -1661,8 +1686,8 @@ async fn protected_review_ready(
             .await
 }
 
-/// Type the one claim-by-id pointer into an idle human primary for a
-/// user-authorized request. Every check is repeated under the pane input
+/// Type the one claim-by-id pointer or informational ID notice into
+/// an idle human primary. Every check is repeated under the pane input
 /// guard. The reservation, taken atomically against the session's own hook
 /// offer, durably records the one attempt before anything is typed; the
 /// screen is read once more right before typing. Only a definite pre-send
@@ -1715,13 +1740,39 @@ async fn send_idle_primary_pointer(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
-    let Ok(tend::collaboration::turn_offer::TypedWake::Allowed {
-        reserved_at: Some(reserved_at),
-    }) = collaboration
-        .reserve_idle_primary_pointer(&request.id, recipient)
-        .await
-    else {
-        return false;
+    let protected = !request.user_authorized;
+    let reserved_at = if protected {
+        if ready != PrimaryReady::Idle {
+            return false;
+        }
+        let Ok(Some(at)) = collaboration
+            .reserve_protected_notice(&request.id, recipient)
+            .await
+        else {
+            return false;
+        };
+        at
+    } else {
+        let Ok(tend::collaboration::turn_offer::TypedWake::Allowed {
+            reserved_at: Some(at),
+        }) = collaboration
+            .reserve_idle_primary_pointer(&request.id, recipient)
+            .await
+        else {
+            return false;
+        };
+        at
+    };
+    let release = || async {
+        if protected {
+            collaboration
+                .release_protected_notice(&request.id, reserved_at)
+                .await
+        } else {
+            collaboration
+                .release_idle_primary_pointer(&request.id, reserved_at)
+                .await
+        }
     };
     // The person may have started typing while the reservation committed.
     let still_ready = Box::pin(primary_still_ready(
@@ -1733,9 +1784,7 @@ async fn send_idle_primary_pointer(
     ))
     .await;
     if let Err(reason) = still_ready {
-        let _ = collaboration
-            .release_idle_primary_pointer(&request.id, reserved_at)
-            .await;
+        let _ = release().await;
         hold(reason).await;
         return false;
     }
@@ -1760,9 +1809,7 @@ async fn send_idle_primary_pointer(
             | tend::prompt_delivery::DeliveryRefused::WorkerDraining)
     ) {
         // Definitely nothing typed: the hook may take it, or a later scan.
-        let _ = collaboration
-            .release_idle_primary_pointer(&request.id, reserved_at)
-            .await;
+        let _ = release().await;
         return false;
     }
     tracing::debug!(
@@ -2072,6 +2119,9 @@ fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> Option<String>
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     safe.then(|| {
+        if !request.user_authorized {
+            return format!("[tend:{id}] Protected inbox notice only. Request {id} is pending explicit acceptance. Only if the user's task authorizes accepting it, use tend_inbox(request_id=\"{id}\"). Otherwise leave it queued. No permission is granted by this notice.");
+        }
         format!(
             "[tend:{id}] A user-authorized request is queued for this session. Claim it before acting: tend_inbox(request_id=\"{id}\") (MCP) or `tend msg accept {id} --json`, and act only on what the claim returns (it grants no execute authority)."
         )

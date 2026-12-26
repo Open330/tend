@@ -3609,6 +3609,67 @@ impl IdlePrimary {
     }
 }
 
+async fn protected_ping(f: &IdlePrimary) -> CollaborationRequest {
+    f.mailbox.set_hook_transport(true);
+    f.mailbox
+        .create_with_provenance(
+            f.sender.clone(),
+            f.recipient.clone(),
+            NewRequest {
+                body: "do not type this".into(),
+                notify: Some(true),
+                ..Default::default()
+            },
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn protected_ping_waits_out_draft_and_types_only_the_id_once() {
+    let f = idle_primary_of(AgentKind::Codex, time::Duration::minutes(2)).await;
+    let r = protected_ping(&f).await;
+    *f.screen.lock().unwrap() = CODEX_178_DRAFT.into();
+    f.scan().await;
+    assert!(f.typed().is_empty());
+    *f.screen.lock().unwrap() = CODEX_178_EMPTY.into();
+    f.scan().await;
+    f.scan().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].1.contains(&r.id));
+    assert!(!typed[0].1.contains("user-authorized") && !typed[0].1.contains(&r.body));
+    let row = f.mailbox.peek_for(&f.recipient, &r.id).await.unwrap();
+    assert_eq!(row.status, tend::collaboration::RequestStatus::Queued);
+    assert!(row.notified_at.is_none());
+    assert!(row.turn_offer.unwrap().protected_notice_at.is_some());
+}
+
+#[tokio::test]
+async fn protected_ping_racing_stop_is_announced_exactly_once() {
+    use tend::collaboration::turn_offer::{TurnBoundaryEvent, PROTECTED_PENDING, PROTECTED_STOP};
+    let f = idle_primary(time::Duration::minutes(2)).await;
+    let r = protected_ping(&f).await;
+    let caps = [PROTECTED_PENDING.to_owned(), PROTECTED_STOP.to_owned()];
+    let stop = || {
+        f.mailbox
+            .offer_turn_boundary_with(&f.recipient, TurnBoundaryEvent::Stop, None, None, &caps)
+    };
+    let ((), offers) = tokio::join!(f.scan(), stop());
+    let offers = offers.unwrap();
+    assert_eq!(f.typed().len() + offers.len(), 1);
+    if let Some(offer) = offers.first() {
+        assert_eq!(
+            offer,
+            &serde_json::json!({"offer": PROTECTED_PENDING,"request_id":r.id})
+        );
+    }
+    assert!(stop().await.unwrap().is_empty());
+    f.scan().await;
+    assert_eq!(f.typed().len() + offers.len(), 1);
+}
+
 /// The reported deadlock: a user-authorized request to a human primary that
 /// sits idle at its prompt reaches no turn boundary, so it waited for someone
 /// to type. It now gets exactly one claim-by-id pointer (never the body),

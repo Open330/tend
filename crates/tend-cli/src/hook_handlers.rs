@@ -680,7 +680,7 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
             serde_json::Value::Array(offers)
         ));
     }
-    if event == "user_prompt_submit" && !pending.is_empty() {
+    if !pending.is_empty() {
         let ids: Vec<_> = pending
             .iter()
             .filter_map(|item| item["request_id"].as_str())
@@ -712,9 +712,11 @@ mod turn_boundary_tests {
     use super::{copilot_stop_output, opencode_prompt_output, turn_boundary_output};
 
     #[test]
-    fn protected_notice_never_continues_a_turn_or_becomes_a_claim_offer() {
+    fn protected_notice_is_separate_from_claims_at_stop_and_prompt() {
         let notice = serde_json::json!({"offer":"protected_pending","request_id":"req_wait","body":"unseen"});
-        assert!(turn_boundary_output("stop", std::slice::from_ref(&notice)).is_none());
+        let stop = turn_boundary_output("stop", std::slice::from_ref(&notice)).unwrap();
+        assert!(stop.contains("pending explicit acceptance (req_wait)"));
+        assert!(!stop.contains("unseen") && !stop.contains("first claim"));
         let prompt = turn_boundary_output(
             "user_prompt_submit",
             &[

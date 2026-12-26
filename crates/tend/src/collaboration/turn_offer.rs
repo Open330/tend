@@ -49,8 +49,10 @@ pub const PROGRESS_QUIET: time::Duration = time::Duration::minutes(30);
 /// Offer kind telling a sender its reply is ready. Older hooks render every
 /// unknown offer as work to claim, so it is sent only to hooks that list it.
 pub const REPLY_READY_OFFER: &str = "reply_ready";
-/// ID-only heads-up on a submitted prompt. Never render as work to claim.
+/// ID-only heads-up on a submitted prompt or a supported Stop hook. Never render as work to claim.
 pub const PROTECTED_PENDING: &str = "protected_pending";
+/// Earlier hooks only render these IDs at prompt submission.
+pub const PROTECTED_STOP: &str = "protected_pending_at_stop";
 /// Stop continuations reminding a recipient to reply to one claimed request.
 pub const MAX_REPLY_REMINDERS: u32 = MAX_STOP_OFFERS;
 /// Server-side clamps on what one hook response may carry. The byte budget
@@ -356,6 +358,32 @@ impl TurnOffer {
     }
 }
 
+impl super::CollaborationRequest {
+    /// The protected inbox can announce a daemon-generated ID, never the body.
+    /// It must still belong to this particular registered primary.
+    pub fn protected_notice_due(&self, caller: &Participant, now: OffsetDateTime) -> bool {
+        !caller.accepts_peer_work()
+            && !caller.is_external()
+            && !caller.draining
+            && self.status == RequestStatus::Queued
+            && !self.to.agent_session_id.is_empty()
+            && !super::is_pending_session(&self.to.agent_session_id)
+            && self.to.same_session(caller)
+            && !self.bypasses_primary_protection()
+            && !self.from.is_external()
+            && self.protected_review.is_none()
+            && self.should_notify()
+            && self.notified_at.is_none()
+            && self.wake_delivery.is_none()
+            && self.wake_retry.is_none()
+            && self.turn_offer.as_ref().is_none_or(|o| {
+                o.protected_notice_at.is_none()
+                    && !o.typed_wake_recent(now)
+                    && !o.offered_recently(now)
+            })
+    }
+}
+
 impl CollaborationStore {
     /// Whether a Stop hook may continue a turn with an offer. False when
     /// collaboration wakes are disabled (`wake = "never"`).
@@ -409,6 +437,57 @@ impl CollaborationStore {
         Ok(TypedWake::Allowed {
             reserved_at: Some(now),
         })
+    }
+
+    /// Serialize the ID-only notice with prompt and Stop hooks. Recording it
+    /// separately keeps the request eligible if the person later enables work.
+    pub async fn reserve_protected_notice(
+        &self,
+        id: &str,
+        recipient: &Participant,
+    ) -> Result<Option<OffsetDateTime>, CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        if !self.hook_transport_enabled() || !self.turn_continuation.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests
+                .get(id)
+                .filter(|r| r.notify == Some(true) && r.protected_notice_due(recipient, now))
+            else {
+                return Ok(None);
+            };
+            request.clone()
+        };
+        row.turn_offer
+            .get_or_insert_with(TurnOffer::default)
+            .protected_notice_at = Some(now);
+        self.commit_request_rows(&[row]).await?;
+        Ok(Some(now))
+    }
+
+    /// Only a definite refusal before typing may return this notice to the queue.
+    pub async fn release_protected_notice(
+        &self,
+        id: &str,
+        reserved_at: OffsetDateTime,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let mut row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(id).filter(|r| {
+                r.turn_offer.as_ref().and_then(|o| o.protected_notice_at) == Some(reserved_at)
+            }) else {
+                return Ok(());
+            };
+            request.clone()
+        };
+        if let Some(offer) = row.turn_offer.as_mut() {
+            offer.protected_notice_at = None;
+        }
+        self.commit_request_rows(&[row]).await
     }
 
     /// Reserve the one typed pointer an idle human primary may get for a
@@ -565,8 +644,9 @@ impl CollaborationStore {
     /// Select, record and return offers for `caller` at a turn boundary.
     ///
     /// Offer eligible queued requests to the addressed session, oldest
-    /// first, within a count and serialized-byte budget. A Stop offer also honours quiet requests and the wake policy;
-    /// a prompt the user submitted may carry quiet ones. A single request
+    /// first, within a count and serialized-byte budget. A Stop offer also
+    /// honours quiet requests and the wake policy.
+    /// A prompt the user submitted may carry quiet ones. A single request
     /// larger than the budget is offered as a compact id so it cannot block
     /// the queue behind it; a worker's request that no longer fits in full
     /// behind earlier offers goes out the same way when its id still fits.
@@ -686,11 +766,11 @@ impl CollaborationStore {
             self.offer_ready_replies(caller, event, now, budget, &mut offers, &mut rows)
                 .await;
         }
-        // A protected queue must never displace work, continue a turn, or
-        // expose sender-controlled text. Old hooks treat unknown kinds as
-        // instructions, so only a capable prompt hook can receive these IDs.
+        // Only an explicit notification may continue a turn. A hook that
+        // only renders IDs on prompt submission would silently drop it.
+        let at_stop = event == TurnBoundaryEvent::Stop;
         if hook_transport
-            && event == TurnBoundaryEvent::PromptSubmit
+            && (!at_stop || supports.iter().any(|kind| kind == PROTECTED_STOP))
             && !caller.accepts_peer_work()
             && !caller.is_external()
             && !caller.draining
@@ -699,6 +779,7 @@ impl CollaborationStore {
         {
             self.add_protected_notices(
                 caller,
+                at_stop,
                 now,
                 (max_requests, max_bytes),
                 &mut offers,
@@ -716,6 +797,7 @@ impl CollaborationStore {
     async fn add_protected_notices(
         &self,
         caller: &Participant,
+        at_stop: bool,
         now: OffsetDateTime,
         (max_requests, max_bytes): (usize, usize),
         offers: &mut Vec<Value>,
@@ -725,24 +807,7 @@ impl CollaborationStore {
         let requests = self.requests.read().await;
         let mut pending: Vec<_> = requests
             .values()
-            .filter(|r| {
-                r.status == RequestStatus::Queued
-                    && !r.to.agent_session_id.is_empty()
-                    && !super::is_pending_session(&r.to.agent_session_id)
-                    && r.to.same_session(caller)
-                    && !r.bypasses_primary_protection()
-                    && !r.from.is_external()
-                    && r.protected_review.is_none()
-                    && r.should_notify()
-                    && r.notified_at.is_none()
-                    && r.wake_delivery.is_none()
-                    && r.wake_retry.is_none()
-                    && r.turn_offer.as_ref().is_none_or(|o| {
-                        o.protected_notice_at.is_none()
-                            && !o.typed_wake_recent(now)
-                            && !o.offered_recently(now)
-                    })
-            })
+            .filter(|r| r.protected_notice_due(caller, now) && (!at_stop || r.notify == Some(true)))
             .collect();
         pending.sort_by_key(|r| (r.created_at, &r.id));
         for request in pending.into_iter().take(max_requests - offers.len()) {
@@ -1605,6 +1670,68 @@ mod tests {
             RequestStatus::Queued
         );
         store.claim_by_id(&primary(), &id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_protected_notice_respects_stop_support_wake_policy_and_reservation() {
+        let store = store();
+        store.set_hook_transport(true);
+        let recipient = primary();
+        let r = store
+            .create(
+                sender(),
+                recipient.clone(),
+                NewRequest {
+                    body: "private".into(),
+                    notify: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let caps = [PROTECTED_PENDING.to_owned(), PROTECTED_STOP.to_owned()];
+        let stop = || {
+            store.offer_turn_boundary_with(&recipient, TurnBoundaryEvent::Stop, None, None, &caps)
+        };
+        // Hooks from before Stop support would drop the notice.
+        assert!(store
+            .offer_turn_boundary_with(&recipient, TurnBoundaryEvent::Stop, None, None, &caps[..1])
+            .await
+            .unwrap()
+            .is_empty());
+        store.set_turn_continuation(false);
+        assert!(stop().await.unwrap().is_empty());
+        assert!(store
+            .reserve_protected_notice(&r.id, &recipient)
+            .await
+            .unwrap()
+            .is_none());
+        store.set_turn_continuation(true);
+        let at = store
+            .reserve_protected_notice(&r.id, &recipient)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .release_protected_notice(&r.id, at - OFFER_BACKOFF)
+            .await
+            .unwrap();
+        assert!(stop().await.unwrap().is_empty());
+        store.release_protected_notice(&r.id, at).await.unwrap();
+        assert_eq!(
+            stop().await.unwrap(),
+            vec![json!({"offer":PROTECTED_PENDING,"request_id":r.id})]
+        );
+        assert!(stop().await.unwrap().is_empty());
+        assert!(store
+            .reserve_protected_notice(&r.id, &recipient)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.peek_for(&recipient, &r.id).await.unwrap().status,
+            RequestStatus::Queued
+        );
     }
 
     #[tokio::test]
