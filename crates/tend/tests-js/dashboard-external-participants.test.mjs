@@ -164,7 +164,7 @@ test("the page names every kind the text check finds and says its limits in its 
 test("the standing setting is not said to stop, hold or guarantee more than it does", () => {
   const en = stringsFor("en").externalStanding, ko = stringsFor("ko").externalStanding;
   assert.match(en.turnedOff, /identical to a request you approved/);
-  assert.match(ko.turnedOff, /전에 승인한 요청과 내용이 똑같으면/);
+  assert.match(ko.turnedOff, /전에 승인한 요청과 내용이 똑같은 텍스트만 있는 질문/);
   assert.match(en.covers, /before you see it, and cannot be taken back/);
   assert.match(ko.covers, /내가 보기 전에 나가고, 나간 글은 되돌릴 수 없습니다/);
   assert.match(ko.limits, /알아내지 못합니다/);
