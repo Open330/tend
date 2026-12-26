@@ -76,9 +76,11 @@ fn history(seen: &[(&str, time::Duration)]) -> SessionHistory {
             },
         ))
     };
-    let mut entries = vec![entry("someone", time::Duration::days(365))];
+    let mut entries: Vec<_> = (0..=365)
+        .map(|day| entry("someone", time::Duration::days(day)))
+        .collect();
     entries.extend(seen.iter().map(|(session, ago)| entry(session, *ago)));
-    SessionHistory::from_entries(entries).unwrap()
+    SessionHistory::from_entries(entries, now).unwrap()
 }
 
 /// `main` lives in `%9`; the pane the sender had, `%8`, is gone.
@@ -554,6 +556,43 @@ async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
             .unwrap();
         assert_eq!(present(&seen), expected);
     }
+}
+
+/// Time in which nothing was recorded is not time in which nothing happened.
+#[test]
+fn a_record_reaches_back_only_to_its_last_long_gap() {
+    let now = OffsetDateTime::now_utc();
+    let since = |days: &[i64]| {
+        let entries = days
+            .iter()
+            .map(|day| {
+                crate::activity::ActivityEntry::StateTransition(
+                    crate::activity::StateTransitionEntry::new(
+                        crate::activity::StateTransitionInput {
+                            at: now - time::Duration::days(*day),
+                            kind: AgentKind::ClaudeCode,
+                            session_id: "someone".into(),
+                            pane: None,
+                            session_name: None,
+                            cwd: None,
+                            from: crate::AgentState::Working,
+                            to: crate::AgentState::Idle,
+                            state_entered_at: None,
+                        },
+                    ),
+                )
+            })
+            .collect();
+        let history = SessionHistory::from_entries(entries, now).unwrap();
+        (now - history.since).whole_days()
+    };
+    // Written out of order, with rests of up to three days.
+    assert_eq!(since(&[12, 0, 9, 3, 6]), 12);
+    // Off from the tenth day back to the second.
+    assert_eq!(since(&[30, 12, 10, 2, 1]), 2);
+    // Off since the fifth day, or never on.
+    assert_eq!(since(&[9, 7, 5]), 0);
+    assert_eq!(since(&[]), 0);
 }
 
 /// The registry forgets a session once its pane is gone, so what it did

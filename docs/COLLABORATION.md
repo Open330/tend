@@ -994,8 +994,9 @@ kept on the row without reopening it.
 Kept, and counted by reason: a request with a person's decision, or sent or
 authorized by a person; assigned work; one with open follow-on work; a sender
 that is there or did something within the same age; and a sender tend cannot
-judge. That includes every sender while `[activity]` is off or its record is
-shorter than the age, and one whose slot several sessions hold. One
+judge. That includes every sender while `[activity]` is off, its record is
+shorter than the age or has a gap of over three days within it, and one whose
+slot several sessions hold. One
 unnamed agent process of the sender's kind (`claude --continue`, a fresh start
 before its first prompt) is enough for "cannot judge", since it could be the
 sender: give it a prompt or close it, then preview again. The command runs on

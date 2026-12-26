@@ -28,7 +28,11 @@ pub(crate) fn sanitize_terminal(text: &str) -> String {
                 }
             }
             // Line separators and direction overrides reorder what is read.
-            c @ ('\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {
+            c @ ('\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}') => {
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
             c => out.push(c),
@@ -814,6 +818,14 @@ mod tests {
     use super::*;
     use tend::collaboration::{CollaborationReply, CollaborationUpdate};
     use time::OffsetDateTime;
+
+    #[test]
+    fn characters_that_reorder_a_line_are_shown_not_applied() {
+        assert_eq!(
+            sanitize_terminal("a\u{202e}b\u{2066}c\u{061c}d\u{2028}한글"),
+            "a\\u{202e}b\\u{2066}c\\u{61c}d\\u{2028}한글"
+        );
+    }
 
     #[test]
     fn launch_closure_reaches_outcome_and_exact_diagnostics_without_resend() {

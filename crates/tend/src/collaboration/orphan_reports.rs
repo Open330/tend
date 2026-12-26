@@ -185,9 +185,14 @@ fn decided_above(
     false
 }
 
+/// A longer stretch without a single transition on the host is read as a
+/// time nothing was recorded (`[activity]` off, a full disk), not as rest. A
+/// weekend away stays below it.
+const MAX_RECORD_GAP: time::Duration = time::Duration::days(3);
+
 /// When each session last reported anything, for as long back as the
-/// record reaches. The registry forgets a session soon after its pane is
-/// gone; the activity ledger keeps it.
+/// record reaches without a gap. The registry forgets a session soon after
+/// its pane is gone; the activity ledger keeps it.
 #[derive(Debug, Clone)]
 pub struct SessionHistory {
     since: OffsetDateTime,
@@ -197,25 +202,36 @@ pub struct SessionHistory {
 impl SessionHistory {
     /// From the activity ledger at `path`; `None` when there is none.
     pub async fn read(path: &std::path::Path) -> Option<Self> {
-        Self::from_entries(crate::activity::load(path).await.ok()?)
+        Self::from_entries(
+            crate::activity::load(path).await.ok()?,
+            OffsetDateTime::now_utc(),
+        )
     }
 
-    fn from_entries(entries: Vec<crate::activity::ActivityEntry>) -> Option<Self> {
+    fn from_entries(
+        entries: Vec<crate::activity::ActivityEntry>,
+        now: OffsetDateTime,
+    ) -> Option<Self> {
         let mut last: HashMap<String, OffsetDateTime> = HashMap::new();
-        let mut since = None;
+        let mut recorded = Vec::new();
         for entry in entries {
-            let at = entry.at();
-            since = Some(since.map_or(at, |since: OffsetDateTime| since.min(at)));
             if let crate::activity::ActivityEntry::StateTransition(entry) = entry {
+                let at = entry.at;
+                recorded.push(at);
                 last.entry(entry.session_id)
                     .and_modify(|seen| *seen = (*seen).max(at))
                     .or_insert(at);
             }
         }
-        Some(Self {
-            since: since?,
-            last,
-        })
+        recorded.sort_unstable_by(|a, b| b.cmp(a));
+        let mut since = now;
+        for at in recorded {
+            if since - at > MAX_RECORD_GAP {
+                break;
+            }
+            since = since.min(at);
+        }
+        Some(Self { since, last })
     }
 }
 
