@@ -49,6 +49,8 @@ pub const PROGRESS_QUIET: time::Duration = time::Duration::minutes(30);
 /// Offer kind telling a sender its reply is ready. Older hooks render every
 /// unknown offer as work to claim, so it is sent only to hooks that list it.
 pub const REPLY_READY_OFFER: &str = "reply_ready";
+/// ID-only heads-up on a submitted prompt. Never render as work to claim.
+pub const PROTECTED_PENDING: &str = "protected_pending";
 /// Stop continuations reminding a recipient to reply to one claimed request.
 pub const MAX_REPLY_REMINDERS: u32 = MAX_STOP_OFFERS;
 /// Server-side clamps on what one hook response may carry. The byte budget
@@ -75,6 +77,13 @@ pub enum TurnBoundaryEvent {
 /// backoff. Attempts prove nothing about delivery.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnOffer {
+    /// A passive notice is neither an offer nor evidence of a typed wake.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub protected_notice_at: Option<OffsetDateTime>,
     /// Earliest retained offer. The per-event fields below still drive backoff.
     #[serde(
         default,
@@ -555,9 +564,8 @@ impl CollaborationStore {
 
     /// Select, record and return offers for `caller` at a turn boundary.
     ///
-    /// Only queued, user-authorized agent requests addressed to exactly this
-    /// session qualify, oldest first, within a count and serialized-byte
-    /// budget. A Stop offer also honours quiet requests and the wake policy;
+    /// Offer eligible queued requests to the addressed session, oldest
+    /// first, within a count and serialized-byte budget. A Stop offer also honours quiet requests and the wake policy;
     /// a prompt the user submitted may carry quiet ones. A single request
     /// larger than the budget is offered as a compact id so it cannot block
     /// the queue behind it; a worker's request that no longer fits in full
@@ -678,11 +686,78 @@ impl CollaborationStore {
             self.offer_ready_replies(caller, event, now, budget, &mut offers, &mut rows)
                 .await;
         }
+        // A protected queue must never displace work, continue a turn, or
+        // expose sender-controlled text. Old hooks treat unknown kinds as
+        // instructions, so only a capable prompt hook can receive these IDs.
+        if hook_transport
+            && event == TurnBoundaryEvent::PromptSubmit
+            && !caller.accepts_peer_work()
+            && !caller.is_external()
+            && !caller.draining
+            && supports.iter().any(|kind| kind == PROTECTED_PENDING)
+            && offers.len() < max_requests
+        {
+            self.add_protected_notices(
+                caller,
+                now,
+                (max_requests, max_bytes),
+                &mut offers,
+                &mut rows,
+            )
+            .await;
+        }
         if !rows.is_empty() {
             self.commit_request_rows(&rows).await?;
             self.publish_change();
         }
         Ok(offers)
+    }
+
+    async fn add_protected_notices(
+        &self,
+        caller: &Participant,
+        now: OffsetDateTime,
+        (max_requests, max_bytes): (usize, usize),
+        offers: &mut Vec<Value>,
+        rows: &mut Vec<super::CollaborationRequest>,
+    ) {
+        let mut used: usize = offers.iter().map(|v| v.to_string().len()).sum();
+        let requests = self.requests.read().await;
+        let mut pending: Vec<_> = requests
+            .values()
+            .filter(|r| {
+                r.status == RequestStatus::Queued
+                    && !r.to.agent_session_id.is_empty()
+                    && !super::is_pending_session(&r.to.agent_session_id)
+                    && r.to.same_session(caller)
+                    && !r.bypasses_primary_protection()
+                    && !r.from.is_external()
+                    && r.protected_review.is_none()
+                    && r.should_notify()
+                    && r.notified_at.is_none()
+                    && r.wake_delivery.is_none()
+                    && r.wake_retry.is_none()
+                    && r.turn_offer.as_ref().is_none_or(|o| {
+                        o.protected_notice_at.is_none()
+                            && !o.typed_wake_recent(now)
+                            && !o.offered_recently(now)
+                    })
+            })
+            .collect();
+        pending.sort_by_key(|r| (r.created_at, &r.id));
+        for request in pending.into_iter().take(max_requests - offers.len()) {
+            let notice = json!({"offer": PROTECTED_PENDING, "request_id": request.id});
+            used += notice.to_string().len();
+            if used > max_bytes {
+                break;
+            }
+            let mut row = request.clone();
+            row.turn_offer
+                .get_or_insert_with(TurnOffer::default)
+                .protected_notice_at = Some(now);
+            rows.push(row);
+            offers.push(notice);
+        }
     }
 
     /// Queued requests `caller` may be offered at this boundary.
@@ -701,10 +776,14 @@ impl CollaborationStore {
                     && addresses(&request.to, caller)
                     // Judged against the session as it is now.
                     && (request.awaits_turn_boundary(caller)
-                        // Hook transport: a worker takes its queued
-                        // requests at its own turn boundary too.
+                        // Console (including Fleet) requests are already eligible for
+                        // direct delivery. A busy primary may never reach idle.
                         || (hook_transport
-                            && caller.accepts_peer_work()
+                            && (caller.accepts_peer_work()
+                                || (request.from.console && !caller.console
+                                    && !caller.is_external() && !caller.draining
+                                    && request.notify != Some(false)
+                                    && request.protected_review.is_none()))
                             && request.wake_delivery.is_none())
                         // A wake that was typed but never submitted also
                         // rides along with whatever prompt is submitted
@@ -1497,6 +1576,88 @@ mod tests {
             let row = store.peek_for(&worker(), id).await.unwrap();
             assert!(row.turn_offer.is_none(), "a cut offer is not recorded");
         }
+    }
+
+    #[tokio::test]
+    async fn console_to_busy_primary_uses_hook_without_double_delivery() {
+        let store = store();
+        let id = store
+            .create(
+                Participant::console(primary().room.clone()),
+                primary(),
+                NewRequest {
+                    body: "fleet".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        assert!(stop(&store, &primary()).await.is_empty());
+        store.set_hook_transport(true);
+        assert_eq!(ids(&stop(&store, &primary()).await), vec![id.clone()]);
+        assert_eq!(
+            store.reserve_typed_wake(&id).await.unwrap(),
+            TypedWake::Refused
+        );
+        assert_eq!(
+            store.peek_for(&primary(), &id).await.unwrap().status,
+            RequestStatus::Queued
+        );
+        store.claim_by_id(&primary(), &id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protected_primary_gets_one_passive_id_only_on_a_capable_prompt() {
+        let store = store();
+        store.set_hook_transport(true);
+        let id = send(&store, "private body", false).await;
+        store
+            .create(
+                sender(),
+                primary(),
+                NewRequest {
+                    body: "quiet".into(),
+                    notify: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let caps = [PROTECTED_PENDING.to_owned()];
+        let prompt = TurnBoundaryEvent::PromptSubmit;
+        for (caller, event, supports) in [
+            (primary(), TurnBoundaryEvent::Stop, &caps[..]),
+            (participant("other", "%1"), prompt, &caps[..]),
+            (primary(), prompt, &[][..]),
+        ] {
+            assert!(store
+                .offer_turn_boundary_with(&caller, event, None, None, supports)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let offers = store
+            .offer_turn_boundary_with(&primary(), prompt, None, None, &caps)
+            .await
+            .unwrap();
+        assert_eq!(
+            offers,
+            vec![json!({"offer": "protected_pending", "request_id": id})]
+        );
+        let row = store.peek_for(&primary(), &id).await.unwrap();
+        assert_eq!(row.status, RequestStatus::Queued);
+        assert!(row.turn_offer.unwrap().latest_offer_at().is_none());
+        assert!(store
+            .offer_turn_boundary_with(&primary(), prompt, None, None, &caps)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .prepare_direct_wake(&primary(), &id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

@@ -36,6 +36,16 @@ pane·alias 직접 지정 메시지는 primary에서 대기합니다. 작업을 
 `tend msg accept REQUEST --json` 또는 `tend_inbox(request_id=REQUEST)`로 하나만
 명시적으로 수락합니다. 이미 수락한 작업의 소유권은 유지합니다.
 
+`hook_transport = "primary"`이면 명시적 수락이 필요한 요청도 다음 프롬프트를
+제출할 때 호환되는 훅이 ID만 알려 줍니다. 처리 가능한 요청과 답장을 먼저 담고
+남은 공간에 한 번 표시를 시도합니다. 본문을 전달하거나 새 턴을 시작하지 않으며
+수락 권한도 바뀌지 않습니다. 조용한 요청과 별도 전달 정책이 있는 리뷰는 제외합니다.
+
+Fleet을 거쳐 온 요청을 포함한 콘솔 요청은 primary가 작업 중이어도 턴 종료나
+프롬프트 제출 시 훅에서 제안합니다. 기본 설정의 단방향 공지는 프롬프트 제출까지
+기다립니다. 콘솔에서 primary로 보낼 때 `notify=false`를 명시하면 직접 조회해야 합니다.
+제안한 요청도 수신자가 수락하기 전까지 대기 상태입니다.
+
 사용자가 에이전트에게 primary로 보내라고 지시했다면, 에이전트는 `tend msg send`나
 `tend peer`에 `--user-authorized`를 붙입니다(MCP는 `user_authorized=true`). 그러면
 primary는 수락 단계 없이 요청을 받고, 지정한 primary가 worker로 바뀌지도 않습니다.

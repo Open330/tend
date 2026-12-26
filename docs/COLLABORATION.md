@@ -239,6 +239,17 @@ is required. Those requests and low-level exact-pane/alias messages remain
 queued on the primary. Accept one deliberately with `tend msg accept REQUEST --json` or
 `tend_inbox(request_id=REQUEST)`. Already claimed work stays with its owner.
 
+With `hook_transport = "primary"`, a compatible prompt hook can show the ID
+of a protected request that needs explicit acceptance. Tend attempts this once
+on a subsequent prompt, after eligible work and replies. The notice excludes
+the body, starts no turn and grants no permission. Quiet requests and reviews
+with a dedicated delivery policy keep their existing behavior.
+
+Console requests, including those relayed by Fleet, can reach a busy primary
+at Stop or prompt submission through the same hook transport. A quiet notice
+waits for a prompt. Explicit `notify=false` keeps console requests to a primary
+pull-only. An offer leaves the request queued until the recipient claims it.
+
 When the user tells an agent to deliver to a primary, the agent adds
 `--user-authorized` to `tend msg send` or `tend peer` (MCP
 `user_authorized=true`). The primary then takes the request without anyone

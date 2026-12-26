@@ -76,6 +76,47 @@ async fn a_paneless_hook_is_offered_user_authorized_work_and_the_model_claims_it
     assert_eq!(claimed[0].status, collaboration::RequestStatus::Claimed);
     assert_eq!(claimed[0].body, "plan the playbook import");
 
+    // A protected request goes through the same socket, but only its ID
+    // reaches a capable prompt hook. A different live session gets nothing.
+    mailbox.set_hook_transport(true);
+    let held = client
+        .collaboration_send(
+            &sender,
+            "%2",
+            &collaboration::NewRequest {
+                body: "private task".into(),
+                notify: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let other = CollaborationOrigin {
+        agent_session_id: Some("sender".into()),
+        ..hook.clone()
+    };
+    assert!(client
+        .collaboration_turn_boundary_offer(&other, TurnBoundaryEvent::PromptSubmit)
+        .await
+        .unwrap()
+        .is_empty());
+    let notices = client
+        .collaboration_turn_boundary_offer(&hook, TurnBoundaryEvent::PromptSubmit)
+        .await
+        .unwrap();
+    assert_eq!(
+        notices,
+        vec![serde_json::json!({"offer":"protected_pending", "request_id":held.id})]
+    );
+    assert_eq!(
+        client
+            .collaboration_peek(&sender, &held.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Queued
+    );
+
     let unbound = CollaborationOrigin {
         agent_session_id: Some("no-such-session".into()),
         ..hook
