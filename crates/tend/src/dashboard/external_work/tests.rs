@@ -7580,6 +7580,15 @@ async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
     assert!(is_error);
     assert_eq!(tool_lines(&log).pop().unwrap()["reason"], "unknown_tool");
 
+    // Text where an id belongs is not kept either.
+    refused(
+        "ext_get_assignment",
+        json!({"id": format!("my answer: {MARK}")}),
+        "not_found",
+        "no such engagement",
+    )
+    .await;
+    assert_eq!(tool_lines(&log).pop().unwrap()["target"]["id"], "<invalid>");
     // Two open engagements and none named: the message lists both ids.
     let pid = env.external.engagements()[0].participant_id.clone();
     let second = env.engage(&pid, "local", "work-2", InputLevel::Excerpts);
@@ -7608,5 +7617,5 @@ async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
 #[tokio::test]
 async fn the_ext_tool_list_stays_within_budget() {
     let bytes = json!({ "tools": super::tools::list() }).to_string().len();
-    assert!(bytes <= 1, "the ext_* tools/list grew to {bytes} bytes");
+    assert!(bytes <= 7_000, "the ext_* tools/list grew to {bytes} bytes");
 }

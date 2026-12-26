@@ -1129,18 +1129,22 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
 }
 
 /// The identifiers a call names, for its audit line: only these keys,
-/// bounded, never a body.
+/// bounded, never a body. A client can put anything under them, so a string
+/// is kept only where an id belongs and only when it looks like one.
 fn target(args: &Value) -> Value {
+    let id_like = |text: &str| {
+        text.len() <= 200
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b))
+    };
     let mut out = serde_json::Map::new();
     for key in ["id", "engagement", "attempt", "key", "generation", "after"] {
         let Some(value) = args.get(key) else { continue };
+        let number = matches!(key, "generation" | "after");
         let shown = match value {
-            Value::String(text)
-                if text.chars().count() <= 200 && !text.chars().any(char::is_control) =>
-            {
-                json!(text)
-            }
-            Value::Number(n) => json!(n),
+            Value::String(text) if !number && id_like(text) => json!(text),
+            Value::Number(n) if number => json!(n),
             _ => json!("<invalid>"),
         };
         out.insert(key.to_owned(), shown);
