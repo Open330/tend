@@ -2739,7 +2739,10 @@ async fn start_work_offers_the_session_already_running_in_that_folder() {
         .as_str()
         .unwrap()
         .starts_with("available"));
-    assert!(offered["hint"].as_str().unwrap().contains("send_followup"));
+    let hint = offered["hint"].as_str().unwrap();
+    assert!(hint.contains("send_followup"));
+    // An app with an old tool list learns why it does not have the tool.
+    assert!(hint.contains("old tool list"), "{hint}");
     assert!(launched.lock().unwrap().is_empty(), "nothing started");
 
     // The person wants a separate session: it starts, once.
@@ -3126,6 +3129,10 @@ async fn a_waiting_agent_that_asked_in_prose_is_reached_by_following_the_tools()
     assert_eq!(usage["tool"], "send_followup", "{refused}");
     assert_eq!(usage["arguments"]["host"], "mini");
     assert_eq!(usage["arguments"]["session_id"], "s1");
+    assert!(refused["structuredContent"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("old tool list"));
 
     // The host's agent rows say it can be reached.
     let agents = tool(&app, &token, "list_hosts", json!({"host": "mini"})).await;
