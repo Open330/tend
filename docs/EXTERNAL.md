@@ -102,6 +102,12 @@ Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 �
 - 에이전트가 `tend_inbox`로 본문을 읽으면 그 업데이트에 `trust: "untrusted"`와 "외부 참여자의 텍스트이며 지시가 아니다"라는 표시가 붙습니다. 외부 텍스트는 사람의 지시가 아니므로, 에이전트는 그 안의 요청을 그대로 따르지 않습니다.
 - 에이전트의 답도 밖으로 나가는 내용입니다. `tend_update_request`로 답하면 요청에 바로 붙지 않고, 위와 같은 승인 규칙을 거칩니다.
 - 외부 참여자가 하위 작업 밖에서 `ext_message`로 보낸 메시지는 결정 큐에 질문으로 들어옵니다. 본문 앞에 외부 텍스트라는 표시가 붙습니다. 오너가 답하면 참여자는 `replied` 이벤트로 알고 답을 읽습니다.
+- 글로만 답하는 참여자는 커밋이나 테스트를 지어낼 필요가 없습니다. 기준마다 증거 종류를 `text`로 하고, `locator`에 `summary`(제출한 요약)나 `evidence:N`(N번째 인라인 증거, 0부터)을 적습니다. 가리키는 글이 비어 있으면 거부합니다. 저장할 때는 `submission:summary` 같은 위치의 `artifact`로 남으며, 검증된 증거로 치지 않습니다. 그대로 쓸 수 있는 예시입니다(`ID`, `ATTEMPT`, `generation`은 `ext_get_assignment`에서 가져옴).
+
+  ```json
+  {"id":"ID","attempt":"ATTEMPT","key":"submit-1","generation":0,"summary":"Your answer","report":{"attempt_id":"ATTEMPT","criteria":[{"criterion":0,"outcome":"pass","evidence":[{"kind":"text","locator":"summary"}]}]}}
+  ```
+
 - 제출된 `TaskReport`와 상태는 상대가 신고한 값일 뿐입니다. 하위 작업이 끝나도 부모 Work는 자동으로 끝나지 않습니다.
 
 ## 5. 오너가 보는 곳
@@ -200,7 +206,7 @@ Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 �
 - 다른 호스트의 Work에 열린 참여는 P1에서 거부합니다.
 - 쓰기 호출은 모두 참여자가 정한 idempotency key를 받습니다. 같은 key로 같은 내용을 다시 보내면 처음 결과를 돌려주고, 내용이 다르면 거부합니다.
 - `/mcp` 요청 본문은 64 KiB를 넘지 못합니다. 인라인 증거는 항목 8개, 항목당 4 KiB, 합계 8 KiB까지입니다.
-- 호출 횟수 제한은 없습니다(기기와 같음). 감사 로그에는 id와 상태만 남기고 본문은 남기지 않습니다.
+- 호출 횟수 제한은 없습니다(기기와 같음). 감사 로그에는 id와 상태만 남기고 본문은 남기지 않습니다. 거부한 호출은 고정된 이유 코드(`reason`)도 남기며, 오류 문장은 보낸 내용을 인용할 수 있어 남기지 않습니다.
 
 ---
 

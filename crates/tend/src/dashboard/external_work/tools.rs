@@ -17,8 +17,9 @@
 //!
 //! Mutations take a key: a retry with the same key and payload returns the
 //! first result, the same key with another payload is a conflict
-//! ([`External::remember_mutation`]). Every call is one audit line with ids
-//! and status, never a body.
+//! ([`External::remember_mutation`]). Every call is one audit line with ids,
+//! status and, for a refused call, a fixed reason code: never a body, and
+//! never the refusal's message (it may quote the caller's text).
 use super::super::external::{Action, Engagement, EngagementError, ExternalPrincipal, Mutation};
 use super::{endpoint, is_local, relay_console, Payload, Relay};
 use crate::collaboration::{CollaborationRequest, Participant, RequestStatus, TaskReport};
@@ -34,6 +35,29 @@ const MAX_EVIDENCE_TOTAL: usize = 8 * 1024;
 /// A submission's summary.
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
 const MAX_KEY_CHARS: usize = 128;
+/// What a stored locator starts with when the evidence is the submission's own
+/// text. Reserved: a caller writes it as kind `text` (see [`own_text`]).
+const OWN_TEXT_PREFIX: &str = "submission:";
+
+/// The report of a text-only answer, as the documentation shows it.
+macro_rules! text_report {
+    () => {
+        r#"{"attempt_id":"ATTEMPT","criteria":[{"criterion":0,"outcome":"pass","evidence":[{"kind":"text","locator":"summary"}]}]}"#
+    };
+}
+/// A whole text-only `ext_submit`: in the tool's description and the docs. A
+/// test submits exactly this, with only `ID` and `ATTEMPT` filled in.
+macro_rules! text_submit {
+    () => {
+        concat!(
+            r#"{"id":"ID","attempt":"ATTEMPT","key":"submit-1","generation":0,"summary":"Your answer","report":"#,
+            text_report!(),
+            "}"
+        )
+    };
+}
+#[cfg(test)]
+pub(super) const TEXT_SUBMIT_EXAMPLE: &str = text_submit!();
 
 struct Tool {
     name: &'static str,
@@ -46,6 +70,23 @@ struct Tool {
 fn key_schema() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS,
         "description": "Your idempotency key: a retry with the same key and arguments returns the first result; reusing it with other arguments is refused." })
+}
+
+/// [`TaskReport`]'s schema with the one evidence kind only `ext_submit` takes.
+fn report_schema() -> Value {
+    let mut schema = crate::collaboration::task_report_schema();
+    for list in [
+        "/properties/evidence",
+        "/properties/criteria/items/properties/evidence",
+    ] {
+        if let Some(kinds) = schema
+            .pointer_mut(&format!("{list}/items/properties/kind/enum"))
+            .and_then(Value::as_array_mut)
+        {
+            kinds.insert(0, json!("text"));
+        }
+    }
+    schema
 }
 
 const TOOLS: &[Tool] = &[
@@ -93,14 +134,19 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "ext_submit",
         title: "Submit a result",
-        description: "Your result for an attempt: a status, a short summary, a TaskReport (each acceptance criterion's outcome and evidence) and optional inline evidence (short text log excerpts, at most 8 of 4 KiB, 8 KiB in all). A completed result needs every criterion passed with evidence. Uploads (patches, files) are not available yet.",
+        description: concat!(
+            "Your result for an attempt you claimed: a status, a short summary, a report (each acceptance criterion's outcome and evidence) and optional inline evidence (short text excerpts, at most 8 of 4 KiB, 8 KiB in all). A completed result needs every criterion passed with evidence. If the attempt has a basis_revision, copy it into report.basis_revision. Uploads are not available yet. ",
+            "Locator by kind: text (your answer itself is the result) `summary` or `evidence:N`, the Nth inline entry from 0; commit the full commit id; artifact a URL or path; test_run the command or run URL; agent_event the event id. ",
+            "Text-only example: ",
+            text_submit!(),
+        ),
         read_only: false,
         schema: || json!({ "type": "object", "required": ["id", "attempt", "key", "generation", "report"], "properties": {
             "id": { "type": "string" }, "attempt": { "type": "string" }, "key": key_schema(),
             "generation": { "type": "integer", "minimum": 0, "description": "The generation you worked against (from ext_get_assignment). A stale generation is refused — read again first." },
             "status": { "enum": ["completed", "failed", "blocked"], "default": "completed" },
             "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES },
-            "report": crate::collaboration::task_report_schema(),
+            "report": report_schema(),
             "evidence": { "type": "array", "maxItems": MAX_EVIDENCE_ITEMS, "items": { "type": "object",
                 "required": ["label", "text"], "additionalProperties": false, "properties": {
                     "label": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -164,10 +210,23 @@ pub(in crate::dashboard) fn list() -> Vec<Value> {
         .collect()
 }
 
-type Outcome = Result<Value, (StatusCode, String)>;
+/// A refused call. `message` goes to the caller only and may quote what it
+/// sent; `reason` is what the audit line keeps, and being `&'static str` it
+/// is always one of the literals in this file.
+struct Refusal {
+    status: StatusCode,
+    reason: &'static str,
+    message: String,
+}
 
-fn refuse(status: StatusCode, message: impl Into<String>) -> (StatusCode, String) {
-    (status, message.into())
+type Outcome = Result<Value, Refusal>;
+
+fn refuse(status: StatusCode, reason: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        status,
+        reason,
+        message: message.into(),
+    }
 }
 
 fn envelope(content: &Value, error: bool) -> Value {
@@ -178,39 +237,51 @@ fn envelope(content: &Value, error: bool) -> Value {
     })
 }
 
-fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, (StatusCode, String)> {
+fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, Refusal> {
     args.get(name)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, format!("{name} is required")))
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "argument_missing",
+                format!("{name} is required (a nonempty string)"),
+            )
+        })
 }
 
-fn key(args: &Value) -> Result<&str, (StatusCode, String)> {
+fn key(args: &Value) -> Result<&str, Refusal> {
     let key = arg(args, "key")?;
     if key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control) {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
+            "key_invalid",
             "key must be 1 to 128 characters without control characters",
         ));
     }
     Ok(key)
 }
 
-fn engagement_error(error: &EngagementError) -> (StatusCode, String) {
+fn engagement_error(error: &EngagementError) -> Refusal {
     match error {
-        EngagementError::Unknown => {
-            refuse(StatusCode::NOT_FOUND, "no such engagement or assignment")
-        }
+        EngagementError::Unknown => refuse(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such engagement or assignment",
+        ),
         EngagementError::Closed => refuse(
             StatusCode::UNAUTHORIZED,
+            "engagement_closed",
             "the engagement is revoked or expired",
         ),
         EngagementError::ActionNotAllowed => refuse(
             StatusCode::FORBIDDEN,
+            "action_not_allowed",
             "the engagement does not allow this action",
         ),
         EngagementError::Unreadable => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
+            "engagement_unreadable",
             "the engagement's permissions cannot be read now; try again later",
         ),
     }
@@ -230,7 +301,7 @@ fn engagement(
     principal: &ExternalPrincipal,
     engagement_id: &str,
     actions: &[Action],
-) -> Result<Engagement, (StatusCode, String)> {
+) -> Result<Engagement, Refusal> {
     // The engagement's pinned Work, to assert to the gate. A missing one is
     // indistinguishable from any other unknown engagement, so it leaks
     // nothing (the gate would return Unknown anyway).
@@ -257,6 +328,7 @@ fn engagement(
                 if !is_local(&engagement.host_node, relay.local_node.as_deref()) {
                     return Err(refuse(
                         StatusCode::FORBIDDEN,
+                        "other_host",
                         format!(
                             "this engagement's Work is on host {}; this server serves only its own host's Work (P1)",
                             engagement.host_node
@@ -283,14 +355,21 @@ async fn locate(
     principal: &ExternalPrincipal,
     request_id: &str,
     actions: &[Action],
-) -> Result<(super::store::Row, Engagement, CollaborationRequest), (StatusCode, String)> {
-    let missing = || refuse(StatusCode::NOT_FOUND, "no such engagement or assignment");
+) -> Result<(super::store::Row, Engagement, CollaborationRequest), Refusal> {
+    let missing = || {
+        refuse(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such engagement or assignment",
+        )
+    };
     let row = relay
         .store
         .by_request(request_id)
         .map_err(|_| {
             refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
                 "the outbound store is unavailable",
             )
         })?
@@ -315,6 +394,7 @@ async fn locate(
     {
         return Err(refuse(
             StatusCode::FORBIDDEN,
+            "other_work",
             "that request is not on this engagement's Work",
         ));
     }
@@ -445,14 +525,17 @@ where
         }
         Mutation::InFlight => Err(refuse(
             StatusCode::CONFLICT,
+            "key_in_flight",
             "an earlier call with this key is still running; retry shortly",
         )),
         Mutation::Conflict => Err(refuse(
             StatusCode::CONFLICT,
+            "key_conflict",
             "that key was already used with other arguments",
         )),
         Mutation::Rejected => Err(refuse(
             StatusCode::BAD_REQUEST,
+            "key_rejected",
             "the idempotency key is too long, or this engagement has too many keys",
         )),
         Mutation::Closed => Err(refuse(
@@ -460,6 +543,7 @@ where
             // the key reservation: A refuses to reserve or resurrect a key for a
             // dead engagement, so this slow call stops here rather than running.
             StatusCode::UNAUTHORIZED,
+            "engagement_closed",
             "the engagement is revoked or expired",
         )),
         Mutation::Fresh(reservation) => {
@@ -485,15 +569,206 @@ where
     }
 }
 
-fn mailbox_error(error: &crate::collaboration::CollaborationError) -> (StatusCode, String) {
+fn mailbox_error(error: &crate::collaboration::CollaborationError) -> Refusal {
     use crate::collaboration::CollaborationError as E;
-    let status = match error {
-        E::NotFound(_) | E::NotParticipant(_) => StatusCode::NOT_FOUND,
-        E::Changed { .. } | E::AlreadyTerminal(_) => StatusCode::CONFLICT,
-        E::MessageTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-        _ => StatusCode::BAD_REQUEST,
+    let (status, reason) = match error {
+        E::NotFound(_) | E::NotParticipant(_) => (StatusCode::NOT_FOUND, "not_found"),
+        E::Changed { .. } => (StatusCode::CONFLICT, "stale_generation"),
+        E::AlreadyTerminal(_) => (StatusCode::CONFLICT, "already_finished"),
+        E::MessageTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "message_too_large"),
+        E::InvalidTaskContract(_) => (StatusCode::BAD_REQUEST, "report_invalid"),
+        E::EmptyMessage => (StatusCode::BAD_REQUEST, "message_empty"),
+        E::UpdateKeyConflict { .. } => (StatusCode::BAD_REQUEST, "key_conflict"),
+        E::HistoryFull => (StatusCode::BAD_REQUEST, "too_many_questions"),
+        E::EndpointClosed(_) | E::EndpointExpired(_) => {
+            (StatusCode::BAD_REQUEST, "engagement_closed")
+        }
+        E::Disabled => (StatusCode::BAD_REQUEST, "mailbox_disabled"),
+        _ => (StatusCode::BAD_REQUEST, "mailbox_refused"),
     };
-    refuse(status, error.to_string())
+    let message = match error {
+        E::Changed { .. } => {
+            format!("{error}; read it again with ext_get_assignment, then {NEW_KEY}")
+        }
+        E::InvalidTaskContract(_) | E::MessageTooLarge(_) | E::EmptyMessage => {
+            format!("{error}; {NEW_KEY}")
+        }
+        _ => error.to_string(),
+    };
+    refuse(status, reason, message)
+}
+
+/// The refused call holds its key for a while ([`keyed`]), so the corrected
+/// one would conflict under the same key.
+const NEW_KEY: &str = "send the corrected call with a new key";
+
+/// Why the mailbox refused this report, as what to change. It only words a
+/// refusal the mailbox already made (its checks stay the authority); `None`
+/// for one it cannot name.
+fn report_refusal(
+    request: &CollaborationRequest,
+    attempt: &str,
+    status: RequestStatus,
+    report: &TaskReport,
+) -> Option<Refusal> {
+    let contract = request.task_contract.as_ref()?;
+    let current = request.attempt.as_ref()?;
+    let last = contract.acceptance_criteria.len().checked_sub(1)?;
+    // A finished request files a late report under looser rules.
+    let completed = status == RequestStatus::Completed && !request.status.is_terminal();
+    let same_revision = match (&report.basis_revision, &contract.basis_revision) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let (reason, fix) = if attempt != current.id || report.attempt_id != current.id {
+        (
+            "attempt_mismatch",
+            "attempt and report.attempt_id must both be the attempt.id that ext_get_assignment returns".to_owned(),
+        )
+    } else if completed && request.status != RequestStatus::Claimed {
+        (
+            "not_claimed",
+            "claim this assignment with ext_claim before a completed result".to_owned(),
+        )
+    } else if !same_revision {
+        (
+            "basis_revision_mismatch",
+            if contract.basis_revision.is_some() {
+                "set report.basis_revision to the attempt.basis_revision that ext_get_assignment returns"
+            } else {
+                "leave out report.basis_revision: this assignment has none"
+            }
+            .to_owned(),
+        )
+    } else if report
+        .criteria
+        .iter()
+        .any(|c| c.criterion > last || !seen.insert(c.criterion))
+    {
+        (
+            "criterion_invalid",
+            format!("report.criteria[].criterion is the criterion's index, 0 to {last}, each at most once"),
+        )
+    } else if completed
+        && report
+            .criteria
+            .iter()
+            .any(|c| c.outcome != crate::collaboration::CriterionOutcome::Pass)
+    {
+        (
+            "criterion_not_passed",
+            "a completed result needs outcome pass for every criterion; otherwise submit status failed or blocked".to_owned(),
+        )
+    } else if let Some(bare) = report
+        .criteria
+        .iter()
+        .find(|c| completed && c.evidence.is_empty() && report.evidence.is_empty())
+    {
+        (
+            "evidence_missing",
+            format!(
+                r#"criterion {} has no evidence; if your summary is the answer, give it {{"kind":"text","locator":"summary"}}"#,
+                bare.criterion
+            ),
+        )
+    } else if completed && seen.len() <= last {
+        (
+            "criterion_missing",
+            format!("a completed result reports every criterion, 0 to {last}"),
+        )
+    } else {
+        return None;
+    };
+    Some(refuse(
+        StatusCode::BAD_REQUEST,
+        reason,
+        format!("{fix}; {NEW_KEY}"),
+    ))
+}
+
+/// Refuse a report entry that is not a JSON object. serde also reads a
+/// struct from an array of its fields in order, which would pass every check
+/// here that looks a field up by name.
+fn named_fields(entry: &Value) -> Result<(), Refusal> {
+    if entry.is_object() {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::BAD_REQUEST,
+        "report_entry_not_object",
+        concat!(
+            "every entry of report.criteria and of an evidence list must be a JSON object with named fields, as in ",
+            text_report!()
+        ),
+    ))
+}
+
+/// Turn each evidence entry of kind `text` (the submission's own text) into
+/// the reference the mailbox stores: an `artifact` whose locator is
+/// `submission:summary` or `submission:evidence:N`.
+///
+/// `text` is not an `EvidenceKind`: reports are stored and cross to other
+/// versions, and one that does not know a kind fails to read the whole
+/// request. So the kind exists only here, local agents cannot use it, and
+/// every stored report keeps the known kinds. It says where the claimed
+/// result is, nothing more: like all evidence it is not verified.
+fn own_text(report: &mut Value, summary: &str, inline: &[Value]) -> Result<(), Refusal> {
+    fn resolve(list: Option<&mut Value>, summary: &str, inline: &[Value]) -> Result<(), Refusal> {
+        for item in list.and_then(Value::as_array_mut).into_iter().flatten() {
+            named_fields(item)?;
+            let locator = item.get("locator").and_then(Value::as_str).unwrap_or("");
+            if item.get("kind").and_then(Value::as_str) != Some("text") {
+                if locator.trim_start().starts_with(OWN_TEXT_PREFIX) {
+                    return Err(refuse(
+                        StatusCode::BAD_REQUEST,
+                        "evidence_locator_reserved",
+                        "a locator cannot start with `submission:`; to point at this submission's own text use kind `text` with locator `summary` or `evidence:N`",
+                    ));
+                }
+                continue;
+            }
+            let present = match locator.strip_prefix("evidence:") {
+                Some(n) => n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|parsed| parsed.to_string() == n)
+                    .and_then(|n| inline.get(n)?.get("text")?.as_str())
+                    .is_some_and(|text| !text.trim().is_empty()),
+                None => locator == "summary" && !summary.is_empty(),
+            };
+            if !present {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    "text_evidence_unresolved",
+                    "evidence of kind `text` needs locator `summary` with a nonempty summary, or `evidence:N` naming one of this call's inline evidence entries, from 0",
+                ));
+            }
+            if item.get("sha256").is_some() {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    "text_evidence_sha256",
+                    "leave out sha256 for evidence of kind `text`",
+                ));
+            }
+            let stored = format!("{OWN_TEXT_PREFIX}{locator}");
+            item["kind"] = json!("artifact");
+            item["locator"] = json!(stored);
+        }
+        Ok(())
+    }
+    resolve(report.get_mut("evidence"), summary, inline)?;
+    for criterion in report
+        .get_mut("criteria")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        named_fields(criterion)?;
+        resolve(criterion.get_mut("evidence"), summary, inline)?;
+    }
+    Ok(())
 }
 
 fn brief(request: &CollaborationRequest) -> Value {
@@ -525,7 +800,11 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 .as_ref()
                 .map(|a| a.id.clone())
                 .ok_or_else(|| {
-                    refuse(StatusCode::CONFLICT, "this request has no attempt to claim")
+                    refuse(
+                        StatusCode::CONFLICT,
+                        "no_attempt",
+                        "this request has no attempt to claim",
+                    )
                 })?;
             let me: Participant = endpoint(&engagement);
             keyed(
@@ -554,7 +833,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             let generation = args
                 .get("generation")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "generation is required"))?;
+                .ok_or_else(|| {
+                    refuse(
+                        StatusCode::BAD_REQUEST,
+                        "generation_missing",
+                        "generation is required (a number, from ext_get_assignment)",
+                    )
+                })?;
             // The requester nudge is declared, never inferred from prose: only
             // an explicit `question: true` arms the metadata wake for a blocked
             // question. A progress update (default) never wakes anyone.
@@ -615,12 +900,16 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                         .record_message(&engagement, &principal.name, body, &key_id)
                         .await
                         .map(|request| json!({ "id": request.id, "status": request.status }))
-                        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e))
+                        .map_err(|e| refuse(StatusCode::BAD_REQUEST, "message_refused", e))
                 },
             )
             .await
         }
-        _ => Err(refuse(StatusCode::NOT_FOUND, "unknown tool")),
+        _ => Err(refuse(
+            StatusCode::NOT_FOUND,
+            "unknown_tool",
+            "unknown tool",
+        )),
     }
 }
 
@@ -651,13 +940,18 @@ async fn events(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
                 [] => {
                     return Err(refuse(
                         StatusCode::CONFLICT,
+                        "no_open_engagement",
                         "you are connected, but have no open engagement: the owner has not given you work yet. Nothing is wrong with your sign-in; the owner opens one in Tend, or an agent there asks for you by @name",
                     ))
                 }
                 many => {
                     return Err(refuse(
                         StatusCode::BAD_REQUEST,
-                        format!("name the engagement: one of {}", many.join(", ")),
+                        "engagement_ambiguous",
+                        format!(
+                            "you have several open engagements: name the engagement in `engagement`, one of {}",
+                            many.join(", ")
+                        ),
                     ))
                 }
             }
@@ -710,17 +1004,11 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         _ => {
             return Err(refuse(
                 StatusCode::BAD_REQUEST,
+                "status_invalid",
                 "status is completed, failed or blocked",
             ))
         }
     };
-    let report = args
-        .get("report")
-        .cloned()
-        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "report is required"))
-        .and_then(|report| {
-            TaskReport::from_input(report).map_err(|e| refuse(StatusCode::BAD_REQUEST, e))
-        })?;
     let summary = args
         .get("summary")
         .and_then(Value::as_str)
@@ -729,6 +1017,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     if summary.len() > MAX_SUMMARY_BYTES {
         return Err(refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
+            "summary_too_large",
             format!("summary is longer than {MAX_SUMMARY_BYTES} bytes"),
         ));
     }
@@ -740,6 +1029,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     if evidence.len() > MAX_EVIDENCE_ITEMS {
         return Err(refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
+            "inline_evidence_too_large",
             format!("at most {MAX_EVIDENCE_ITEMS} inline evidence entries"),
         ));
     }
@@ -763,6 +1053,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         {
             return Err(refuse(
                 StatusCode::BAD_REQUEST,
+                "inline_evidence_invalid",
                 format!(
                     "evidence entries need a label (≤128) and text (≤{MAX_EVIDENCE_BYTES} bytes)"
                 ),
@@ -772,12 +1063,35 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         if total > MAX_EVIDENCE_TOTAL {
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
+                "inline_evidence_too_large",
                 format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all"),
             ));
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n{text}");
     }
-    let (_, engagement, _request) = locate(relay, principal, id, &[Action::TextResult]).await?;
+    let mut report = args
+        .get("report")
+        .filter(|report| report.is_object())
+        .cloned()
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "report_missing",
+                concat!("report is required, as a JSON object like ", text_report!()),
+            )
+        })?;
+    own_text(&mut report, summary, &evidence)?;
+    let report = TaskReport::from_input(report).map_err(|e| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "report_shape",
+            format!(
+                "report is not a valid report: {e}. It looks like {}",
+                text_report!()
+            ),
+        )
+    })?;
+    let (_, engagement, request) = locate(relay, principal, id, &[Action::TextResult]).await?;
     // The generation is required and taken as given: the participant must say
     // which generation it worked against, so a report prepared before an
     // intervening answer is fenced out by external_submit rather than silently
@@ -788,6 +1102,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         .ok_or_else(|| {
             refuse(
                 StatusCode::BAD_REQUEST,
+                "generation_missing",
                 "generation is required (the one you worked against, from ext_get_assignment)",
             )
         })?;
@@ -813,68 +1128,145 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
                 generation,
                 status,
                 body,
-                report,
+                report.clone(),
                 super::engagement_deadline(&engagement),
             ))
             .await
             .map(|request| brief(&request))
-            .map_err(|e| mailbox_error(&e))
+            .map_err(|e| {
+                matches!(
+                    e,
+                    crate::collaboration::CollaborationError::InvalidTaskContract(_)
+                )
+                .then(|| report_refusal(&request, attempt, status, &report))
+                .flatten()
+                .unwrap_or_else(|| mailbox_error(&e))
+            })
         },
     )
     .await
 }
 
-/// The identifiers a call names, for its audit line: only these keys,
-/// bounded, never a body.
-fn target(args: &Value) -> Value {
-    let mut out = serde_json::Map::new();
-    for key in ["id", "engagement", "attempt", "key", "generation", "after"] {
-        let Some(value) = args.get(key) else { continue };
-        let shown = match value {
-            Value::String(text)
-                if text.chars().count() <= 200 && !text.chars().any(char::is_control) =>
-            {
-                json!(text)
+const INVALID: &str = "<invalid>";
+
+/// Whether `text` is `prefix`, then an id as [`uuid`] writes it.
+fn is_uuid_id(text: &str, prefix: &str, suffix: &str, simple: bool) -> bool {
+    let Some(middle) = text
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    uuid::Uuid::parse_str(middle).is_ok_and(|id| {
+        middle
+            == if simple {
+                id.simple().to_string()
+            } else {
+                id.hyphenated().to_string()
             }
-            Value::Number(n) => json!(n),
-            _ => json!("<invalid>"),
+    })
+}
+
+/// Whether `text` is a counted request id: `req_<nanos>_<n>` or
+/// `xreq_<nanos>_<n>_x`, both numbers in hex.
+fn is_counted_id(text: &str) -> bool {
+    let hex = |part: &str| {
+        (1..=16).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    text.strip_prefix("xreq_")
+        .and_then(|rest| rest.strip_suffix("_x"))
+        .or_else(|| text.strip_prefix("req_"))
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(nanos, n)| hex(nanos) && hex(n))
+}
+
+/// Whether `value` has the exact shape Tend gives the ids of `field`.
+fn is_issued_id(field: &str, value: &str) -> bool {
+    match field {
+        "id" => {
+            is_uuid_id(value, "xdispatch-", "-x", false)
+                || is_uuid_id(value, "dispatch-", "", false)
+                || is_counted_id(value)
+        }
+        "engagement" => is_uuid_id(value, "engagement_", "", true),
+        "attempt" => is_uuid_id(value, "", "", false),
+        _ => false,
+    }
+}
+
+/// A client's idempotency key, as the audit line shows it: enough to tell a
+/// retry from a new call, never the key, which may be any text.
+fn key_fingerprint(principal: &ExternalPrincipal, key: &str) -> String {
+    let mut hex = super::sha256_hex(&format!("tend:ext-key:{}:{key}", principal.participant_id));
+    hex.truncate(12);
+    hex
+}
+
+/// What a call names, for its audit line. A client can put anything
+/// anywhere, so only the fields `tool` takes are looked at, an id is kept
+/// only in the exact shape Tend issues, the idempotency key only as
+/// [`key_fingerprint`], and anything else is a constant.
+fn target(principal: &ExternalPrincipal, tool: &Tool, args: &Value) -> Value {
+    let schema = (tool.schema)();
+    let mut out = serde_json::Map::new();
+    for field in ["id", "engagement", "attempt", "key", "generation", "after"] {
+        if schema["properties"].get(field).is_none() {
+            continue;
+        }
+        let Some(value) = args.get(field) else {
+            continue;
         };
-        out.insert(key.to_owned(), shown);
+        let shown = match (field, value) {
+            ("generation" | "after", value) => value.as_u64().map(|n| json!(n)),
+            ("key", Value::String(key)) => {
+                out.insert(
+                    "key_fingerprint".to_owned(),
+                    json!(key_fingerprint(principal, key)),
+                );
+                continue;
+            }
+            (_, Value::String(id)) if is_issued_id(field, id) => Some(json!(id)),
+            _ => None,
+        };
+        out.insert(field.to_owned(), shown.unwrap_or_else(|| json!(INVALID)));
     }
     Value::Object(out)
 }
 
-/// One `mcp_tool` audit line for an external participant.
+/// One `mcp_tool` audit line for an external participant. `reason` is why a
+/// refused call was refused: a fixed code, never the message (which may
+/// quote what the caller sent).
 pub(in crate::dashboard) async fn audit(
     state: &AppState,
     principal: &ExternalPrincipal,
     tool: Option<&str>,
     args: &Value,
     status: StatusCode,
+    reason: Option<&'static str>,
 ) {
-    let tool = tool.map(|name| {
-        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            name.to_owned()
-        } else {
-            "<invalid>".to_owned()
-        }
+    // An unknown name is the caller's text, so it is not kept.
+    let known = tool.and_then(|name| TOOLS.iter().find(|known| known.name == name));
+    let shown = tool.map(|_| known.map_or("<unknown>", |known| known.name));
+    let named = known.map_or_else(|| json!({}), |known| target(principal, known, args));
+    let mut entry = json!({
+        "by": format!("external:{}", principal.name),
+        "account": match &principal.via_device {
+            Some(device) => json!({
+                "credential": "device", "device": device,
+                "participant": principal.participant_id,
+            }),
+            None => json!({ "credential": "external", "participant": principal.participant_id }),
+        },
+        "action": "mcp_tool", "tool": shown,
+        "target": named, "status": status.as_u16(),
     });
-    crate::dashboard::devices::audit_entry(
-        state,
-        json!({
-            "by": format!("external:{}", principal.name),
-            "account": match &principal.via_device {
-                Some(device) => json!({
-                    "credential": "device", "device": device,
-                    "participant": principal.participant_id,
-                }),
-                None => json!({ "credential": "external", "participant": principal.participant_id }),
-            },
-            "action": "mcp_tool", "tool": tool,
-            "target": target(args), "status": status.as_u16(),
-        }),
-    )
-    .await;
+    if let Some(reason) = reason {
+        entry["reason"] = json!(reason);
+    }
+    crate::dashboard::devices::audit_entry(state, entry).await;
 }
 
 /// Run one `ext_*` tool and audit it; `None` for a tool that does not exist
@@ -891,17 +1283,22 @@ pub(in crate::dashboard) async fn call(
     } else {
         Err(refuse(
             StatusCode::BAD_REQUEST,
+            "arguments_invalid",
             "arguments must be an object",
         ))
     };
-    let (status, value, error) = match outcome {
-        Ok(value) => (StatusCode::OK, value, false),
-        Err((status, message)) => (
+    let (status, reason, value) = match outcome {
+        Ok(value) => (StatusCode::OK, None, value),
+        Err(Refusal {
             status,
+            reason,
+            message,
+        }) => (
+            status,
+            Some(reason),
             json!({ "status": status.as_u16(), "error": message }),
-            true,
         ),
     };
-    audit(state, principal, Some(tool.name), args, status).await;
-    Some(envelope(&value, error))
+    audit(state, principal, Some(tool.name), args, status, reason).await;
+    Some(envelope(&value, reason.is_some()))
 }

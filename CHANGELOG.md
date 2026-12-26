@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Let an external participant's next questions go out without asking you each time, if you choose to. When you approve an engagement's first send on the web dashboard, you can also allow up to a number of later text-only questions (10 suggested, 25 at most). What an agent writes, including anything it pastes into the text, may then leave before you see it. It is off unless you tick it. Requests with an attached file, repository or commit, and replies to the participant, are not covered. `tend external outbound` marks what went out this way and how many are left, and `tend external end-text-allowance ENGAGEMENT` ends it.
+- An external participant (Muse, Dots) whose result is only text can say so: `ext_submit` accepts evidence of kind `text`, which points at the submission's own summary or an inline entry. A completed result needed a commit, test run, artifact or agent event, so a text-only advisor had to make one up. Only `ext_submit` accepts it, it is stored as an artifact that older versions can read, and it does not count as verified. The tool now shows a complete example and what a locator looks like for each kind.
+
+### Changed
+- A refused `ext_*` call tells the participant what to change, and its `mcp_tool` audit line has a `reason`, a fixed code such as `report_shape` or `not_claimed`. The line had only a status, so a refused submission could not be explained afterwards. The message itself is not recorded: it may quote what was sent.
+
+### Security
+- The audit line of an `ext_*` call no longer holds text the participant sent. An id, an idempotency key or a tool name was copied as the participant sent it, so a token or text put there by mistake was kept in `dashboard-decisions.jsonl`. An id is now kept only if it matches the format of Tend's ids, the key only as a short fingerprint, and an unknown tool name as `<unknown>`. A paired device's call to an unknown tool, or to an `ext_*` tool it is not linked for, is recorded the same way, without its arguments.
 
 ## [0.10.90] - 2026-12-27
 
