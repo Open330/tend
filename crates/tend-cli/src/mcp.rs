@@ -8675,8 +8675,10 @@ mod tests {
     }
 
     /// The dashboard's relay as the mailbox sees it: it knows only "dots".
+    #[cfg(unix)]
     struct DotsRelay(std::sync::Mutex<Vec<tend::collaboration::ExternalProposal>>);
 
+    #[cfg(unix)]
     impl tend::collaboration::ExternalOutbound for DotsRelay {
         fn propose(
             &self,
