@@ -80,7 +80,7 @@ fn history(seen: &[(&str, time::Duration)]) -> SessionHistory {
         .map(|day| entry("someone", time::Duration::days(day)))
         .collect();
     entries.extend(seen.iter().map(|(session, ago)| entry(session, *ago)));
-    SessionHistory::from_entries(entries, now).unwrap()
+    SessionHistory::from_entries(entries, now)
 }
 
 /// `main` lives in `%9`; the pane the sender had, `%8`, is gone.
@@ -583,7 +583,7 @@ fn a_record_reaches_back_only_to_its_last_long_gap() {
                 )
             })
             .collect();
-        let history = SessionHistory::from_entries(entries, now).unwrap();
+        let history = SessionHistory::from_entries(entries, now);
         (now - history.since).whole_days()
     };
     // Written out of order, with rests of up to three days.

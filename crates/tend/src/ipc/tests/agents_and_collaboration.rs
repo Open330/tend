@@ -1014,7 +1014,9 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
 /// Orphaned reports are previewed and closed only by the operator console:
 /// the report of a sender that is there is kept, that of a gone one closed.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one mailbox: refused, kept, changed, then closed
 async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
+    use collaboration::orphan_reports::tests::{agent, scan};
     let dir = tempdir().unwrap();
     let socket = dir.path().join("orphans.sock");
     let store = Store::shared();
@@ -1029,11 +1031,20 @@ async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
     );
     let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
     let activity = dir.path().join("activity.ndjson");
-    let long_ago = time::OffsetDateTime::now_utc() - time::Duration::days(60);
     crate::activity::append_entry(
         &activity,
-        &crate::ActivityEntry::SessionForeground(crate::activity::SessionForegroundEntry::new(
-            "$1", "main", long_ago, long_ago,
+        &crate::ActivityEntry::StateTransition(crate::activity::StateTransitionEntry::new(
+            crate::activity::StateTransitionInput {
+                at: time::OffsetDateTime::now_utc() - time::Duration::days(2),
+                kind: AgentKind::ClaudeCode,
+                session_id: "someone".into(),
+                pane: None,
+                session_name: None,
+                cwd: None,
+                from: crate::AgentState::Working,
+                to: crate::AgentState::Idle,
+                state_entered_at: None,
+            },
         )),
     )
     .await
@@ -1087,7 +1098,6 @@ async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
     assert!(seen.requests.is_empty() && !seen.closed);
     assert_eq!(seen.kept.sender_present, 1);
 
-    use collaboration::orphan_reports::tests::{agent, scan};
     let orphan = mailbox
         .create(
             agent("%8", "worker"),

@@ -200,18 +200,14 @@ pub struct SessionHistory {
 }
 
 impl SessionHistory {
-    /// From the activity ledger at `path`; `None` when there is none.
+    /// From the activity ledger at `path`; `None` when it
+    /// cannot be read. A missing one reaches back no time at all.
     pub async fn read(path: &std::path::Path) -> Option<Self> {
-        Self::from_entries(
-            crate::activity::load(path).await.ok()?,
-            OffsetDateTime::now_utc(),
-        )
+        let entries = crate::activity::load(path).await.ok()?;
+        Some(Self::from_entries(entries, OffsetDateTime::now_utc()))
     }
 
-    fn from_entries(
-        entries: Vec<crate::activity::ActivityEntry>,
-        now: OffsetDateTime,
-    ) -> Option<Self> {
+    fn from_entries(entries: Vec<crate::activity::ActivityEntry>, now: OffsetDateTime) -> Self {
         let mut last: HashMap<String, OffsetDateTime> = HashMap::new();
         let mut recorded = Vec::new();
         for entry in entries {
@@ -231,7 +227,7 @@ impl SessionHistory {
             }
             since = since.min(at);
         }
-        Some(Self { since, last })
+        Self { since, last }
     }
 }
 
