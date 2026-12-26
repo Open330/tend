@@ -340,6 +340,15 @@ mod tests {
             ("⁰¹⁰¹²³⁴⁵⁶⁷⁸", PhoneOrIdNumber),
             ("4111 1111 1111 1111", PhoneOrIdNumber),
             ("010 2026-12-27", PhoneOrIdNumber),
+        ] {
+            assert!(kinds(text).contains(&finding), "{text}: {:?}", kinds(text));
+        }
+    }
+
+    #[test]
+    fn places_code_and_odd_characters_ask_the_owner() {
+        use Finding::*;
+        for (text, finding) in [
             ("see /Users/someone/notes", LocalPath),
             ("see ~/notes", LocalPath),
             ("see ~someone/notes", LocalPath),
