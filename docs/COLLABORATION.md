@@ -554,8 +554,9 @@ considering a handoff. The check leaves the request open.
 `tend msg expire` never expires a request with an active interruption, even
 by `--request-id`: its recovery item decides the outcome. The operator hands
 these off. Only the automatic `[collaboration] expire_queued_after` closes
-one, and only when nothing else can: a read-only request that never reached
-its recipient and has neither a recovery item nor a decision. `tend review backlog --critical` lists the held P0 recoveries
+one: a read-only request whose recipient stopped before it was shown any of
+it, never linked to a recovery item and without a decision. One whose item
+ended without an answer keeps its link and stays for `tend msg retire`. `tend review backlog --critical` lists the held P0 recoveries
 (`worker_launch_closed`, `binding_unavailable`) at any age. It is read-only,
 never resends, and steps each row by its recovery state: only an `open` item
 is offered to answer (in `tend review queue --filter questions --limit 500`),
