@@ -977,6 +977,28 @@ marked interrupted is never released here. Nothing is stopped, and a late
 report is kept on the row without reopening it. `tend msg retire` refuses an
 open execute reservation held by a session and points to `release-hold`.
 
+### Reports whose sender is gone
+
+A read-only question or review that its recipient claimed and never answered
+stays open: `expire` takes only unclaimed requests and `retire` only
+interrupted ones. When the sender's session is gone too, answering it late
+would only ask a person what to do with the reply. `tend msg close-orphans`
+previews such requests: no activity for `--older-than` (7 days by default, at
+least one), and a sender established gone as in the subject check, with no
+session in its slot. `--execute --reason ... --revision <revision>` closes
+exactly the previewed set as `cancelled`, or nothing if any of it changed. Each
+row keeps the reason and tend's evidence in `retirement`. No reply is written,
+so no session is woken and no item is opened for a person; a late reply is
+kept on the row without reopening it.
+
+Kept, and counted by reason: a request with a person's decision, or sent or
+authorized by a person; assigned work; one with open follow-on work; a sender
+that is there or was within the same age; and a sender tend cannot judge. One
+unnamed agent process of the sender's kind (`claude --continue`, a fresh start
+before its first prompt) is enough for "cannot judge", since it could be the
+sender: give it a prompt or close it, then preview again. The command runs on
+the host that holds the mailbox; the apps have no button for it.
+
 ## Indexed history, migration, and retention
 
 The mailbox is persisted to an owner-only SQLite database before delivery.

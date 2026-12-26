@@ -528,6 +528,7 @@ fn route<'a>(
         | RequestBody::CollaborationHoldReview { .. }
         | RequestBody::CollaborationHoldList { .. }
         | RequestBody::CollaborationHoldRelease { .. }
+        | RequestBody::CollaborationCloseOrphans { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }
         | RequestBody::ExternalEvents { .. }

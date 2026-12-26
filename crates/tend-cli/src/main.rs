@@ -902,6 +902,28 @@ enum MsgCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Close the read-only questions and reviews an agent claimed and never
+    /// answered, whose sender's session is gone, so nobody would read a
+    /// reply. Previews unless `--execute --revision` is given. Sends no
+    /// reply and asks nobody. Work, anything with a person's decision, and
+    /// any sender Tend cannot show to be gone are kept. This host's
+    /// operator only.
+    CloseOrphans {
+        /// How long nothing has happened on the request (at least 24h).
+        #[arg(long, value_name = "AGE", default_value = "7d")]
+        older_than: String,
+        /// Why, kept on every request that is closed.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Close them; without this flag only preview.
+        #[arg(long, requires_all = ["revision", "reason"])]
+        execute: bool,
+        /// The revision the preview printed; a changed set is refused.
+        #[arg(long, value_name = "REVISION")]
+        revision: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop being woken for replies to your own requests you no longer need,
     /// for example ones you gave up on or re-sent. Their work, replies and
     /// `msg wait` results are unchanged; use `cancel` to stop queued work.

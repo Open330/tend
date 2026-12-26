@@ -1011,6 +1011,87 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
     serving.await.unwrap();
 }
 
+/// Orphaned reports are previewed and closed only by the operator console,
+/// and a report whose sender is there is kept.
+#[tokio::test]
+async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("orphans.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "peer", AgentKind::ClaudeCode).await;
+    let backend: SharedBackend = CountingPaneBackend::new(
+        HostKind::Tmux,
+        vec![
+            collaboration_test_pane("%1", "0"),
+            collaboration_test_pane("%2", "1"),
+        ],
+    );
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let origin = |pane: &str, console| CollaborationOrigin {
+        pane: pane.into(),
+        socket: (!console).then(|| "default".into()),
+        console,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let sent = client
+        .collaboration_send(
+            &origin("%1", false),
+            "pane:%2",
+            &collaboration::NewRequest {
+                expects_reply: true,
+                body: "step 1 done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .collaboration_claim(&origin("%2", false), &sent.id)
+        .await
+        .unwrap();
+    mailbox
+        .age_for_test(&sent.id, time::Duration::days(30))
+        .await;
+
+    let refused = client
+        .collaboration_close_orphans(&origin("%1", false), 86_400, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("operator console"), "{refused}");
+    let operator = origin("", true);
+    let seen = client
+        .collaboration_close_orphans(&operator, 86_400, None)
+        .await
+        .unwrap();
+    assert!(seen.requests.is_empty() && !seen.closed);
+    assert_eq!(seen.kept.sender_present, 1);
+    let done = client
+        .collaboration_close_orphans(&operator, 86_400, Some(("old", &seen.revision)))
+        .await
+        .unwrap();
+    assert!(done.closed && done.requests.is_empty());
+    assert_eq!(
+        client
+            .collaboration_get(&operator, &sent.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Claimed
+    );
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// An overlap refusal names its holder for this host's caller; the hold is
 /// reviewed and released only by the operator console, never through the
 /// unguarded retirement, and an unknown holder stays held.
