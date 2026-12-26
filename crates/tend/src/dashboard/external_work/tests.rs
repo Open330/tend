@@ -32,7 +32,7 @@ struct Env {
     app: Router,
     state: AppState,
     external: Arc<External>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn env() -> Env {
@@ -77,7 +77,7 @@ async fn env_tuned(collaboration_enabled: bool, max_message_bytes: Option<usize>
         app: router(state.clone()),
         state,
         external,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -7239,7 +7239,7 @@ async fn an_owner_snooze_never_takes_its_baseline_from_a_kept_device_board() {
 /// An [`Env`] whose `mcp_tool` audit lines can be read back.
 async fn audited_env() -> (Env, std::path::PathBuf) {
     let mut env = env().await;
-    let log = env._dir.path().join("audit.jsonl");
+    let log = env.dir.path().join("audit.jsonl");
     env.state = env.state.clone().with_decision_audit(Some(log.clone()));
     env.app = router(env.state.clone());
     (env, log)
@@ -7404,6 +7404,7 @@ async fn text_evidence_names_an_inline_entry_and_never_missing_text() {
 /// Each refusal says what to change and leaves its own code in the audit; the
 /// caller's text, which some messages quote, is never in it.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one refusal after another on one assignment
 async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
     const MARK: &str = "CALLER-TEXT-7f3a";
     let (env, log) = audited_env().await;
@@ -7504,7 +7505,7 @@ async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
     refused(
         "ext_submit",
         call("k8", &|c| {
-            c["report"]["criteria"][0]["evidence"] = json!([])
+            c["report"]["criteria"][0]["evidence"] = json!([]);
         }),
         "evidence_missing",
         r#"{"kind":"text","locator":"summary"}"#,
@@ -7520,7 +7521,7 @@ async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
     refused(
         "ext_submit",
         call("k10", &|c| {
-            c["report"]["criteria"][0]["criterion"] = json!(1)
+            c["report"]["criteria"][0]["criterion"] = json!(1);
         }),
         "criterion_invalid",
         "0 to 0",
