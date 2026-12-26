@@ -5,6 +5,8 @@
 //! originals and execute reservations are left for their own reviewed
 //! closes, and a claimed request is never expired. Nor is one the user
 //! authorized: it is the user's to close, so it stays for `tend msg expire`.
+//! The one addition: an interrupted original that nothing can close any more
+//! ([`interrupted_with_no_way_out`]).
 //! Each expired row records why in a console update; its sender sees it
 //! `expired` (a `tend msg wait` on it returns), as with `tend msg expire`.
 
@@ -30,7 +32,7 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && request.claimed_at.is_none()
         && request.created_at < cutoff
         && !request.needs_human_response()
-        && !request.peer_interrupted()
+        && (!request.peer_interrupted() || interrupted_with_no_way_out(request))
         && !super::hold_review::is_execute_hold(request)
         // Held for a protected session's review: its decision card is open.
         && !request.review_held()
@@ -39,6 +41,19 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && !request.from.is_external()
         && request.system_ask.is_none()
         && !request.user_authorized
+}
+
+/// Interrupted before anything reached its recipient, with no recovery item
+/// for a person and no decision on it. An interrupted original is otherwise
+/// left alone because its item decides; without one it would stay queued
+/// for good (its sender acknowledged the interruption, or its item ended,
+/// and the recipient never came back).
+fn interrupted_with_no_way_out(request: &CollaborationRequest) -> bool {
+    request.notified_at.is_none()
+        && request.wake_delivery.is_none()
+        && request.interruption.as_ref().is_some_and(|info| {
+            info.decision.is_none() && info.action_request_id.as_deref().is_none_or(str::is_empty)
+        })
 }
 
 fn reason(after: time::Duration) -> String {
@@ -233,5 +248,52 @@ mod tests {
             !expirable(&held, later),
             "its review card would close as ParentClosed"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_request_expires_only_when_nothing_else_can_close_it() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut stuck = store
+            .create(
+                participant("%1", "sender"),
+                participant("%2", "stopped"),
+                NewRequest {
+                    body: "question".into(),
+                    kind: RequestKind::Question,
+                    expects_reply: true,
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = stuck.created_at;
+        let later = now + EXPIRE_QUEUED_AFTER + time::Duration::hours(1);
+        stuck.interruption = Some(
+            serde_json::from_value(serde_json::json!({
+                "request_id": stuck.id, "reason": "stopped", "active": true,
+                "observed_at": now
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            }))
+            .unwrap(),
+        );
+        assert!(stuck.peer_interrupted());
+        assert!(expirable(&stuck, later), "no item, no decision, never sent");
+        assert!(!expirable(&stuck, now), "not before the bound");
+
+        let mut linked = stuck.clone();
+        linked.interruption.as_mut().unwrap().action_request_id = Some("req_item".into());
+        assert!(!expirable(&linked, later), "its recovery item decides");
+
+        let mut reached = stuck.clone();
+        reached.notified_at = Some(now);
+        assert!(!expirable(&reached, later), "its delivery is uncertain");
+
+        let mut execute = stuck.clone();
+        execute.work_mode = crate::collaboration::WorkMode::Execute;
+        assert!(!expirable(&execute, later), "a hold has its own review");
+
+        stuck.user_authorized = true;
+        assert!(!expirable(&stuck, later), "the user's to close");
     }
 }

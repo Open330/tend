@@ -579,6 +579,8 @@ as `expired` to its sender, whose `tend msg wait` on it returns, as after
 `tend msg expire`. At least `1h`; `"off"` leaves them for
 `tend msg expire`. Like `close_unanswerable_after`, the key stays on this
 host and an older tend refuses it.
+An interrupted request is left to its recovery question; it expires here only
+when it never reached its recipient and has neither a question nor a decision.
 
 `auto_spawn_workers` lets high-level peer calls reuse a worker or create one
 when missing. `worker_bypass_permissions` defaults to false: worker launches
