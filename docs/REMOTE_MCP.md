@@ -501,7 +501,31 @@ engagement of another participant looks like one that does not exist
 sign-in failure), and one on another host is refused (`403`). Like a device's, calls are
 not rate limited, the request body stays under
 64 KiB (no uploads in P1), and each call is one audit line with ids and
-status, never a body.
+status, never a body. The line of a refused call also has a `reason`: a fixed
+code such as `report_shape`, `not_claimed` or `stale_generation`. The message
+the participant got is not recorded, because it may quote what was sent. An
+id is kept only in the exact form Tend issues, the idempotency key only as a
+short `key_fingerprint` (the same for a retry), and an unknown tool name as
+`<unknown>`. A
+refused `ext_submit` may hold its key for a while, so the corrected call
+needs a new one.
+
+A participant whose result is only text says so with evidence of kind `text`,
+which `ext_submit` alone accepts. Its `locator` is `summary` (the call's own
+summary) or `evidence:N` (the Nth entry of the call's inline `evidence`, from
+0), and the text must be there. A whole call, with the ids and `generation`
+from `ext_get_assignment`:
+
+```json
+{"id":"ID","attempt":"ATTEMPT","key":"submit-1","generation":0,"summary":"Your answer","report":{"attempt_id":"ATTEMPT","criteria":[{"criterion":0,"outcome":"pass","evidence":[{"kind":"text","locator":"summary"}]}]}}
+```
+
+For the other kinds, `commit` takes the full commit id, `artifact` a URL or
+path, `test_run` the command or run URL, and `agent_event` the event id. When
+the attempt has a `basis_revision`, copy it into `report.basis_revision`.
+Tend stores `text` evidence as an `artifact` located at `submission:summary`
+or `submission:evidence:N`, so every version can read the report. It only says
+where the claimed result is: like all evidence it is not verified.
 
 What a participant writes is external, untrusted text. A local agent that
 delegated the assignment is told only that an update arrived (metadata);

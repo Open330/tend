@@ -32,7 +32,7 @@ struct Env {
     app: Router,
     state: AppState,
     external: Arc<External>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn env() -> Env {
@@ -77,7 +77,7 @@ async fn env_tuned(collaboration_enabled: bool, max_message_bytes: Option<usize>
         app: router(state.clone()),
         state,
         external,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -7232,4 +7232,593 @@ async fn an_owner_snooze_never_takes_its_baseline_from_a_kept_device_board() {
     assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
     let (_, turn) = env.get("/api/decisions/turn", &device).await;
     assert!(crate::home_board::cards(&turn, "deferred").any(|c| c["request_id"] == first));
+}
+
+// ---- Text-only results, and why a call was refused ----
+
+/// An [`Env`] whose `mcp_tool` audit lines can be read back.
+async fn audited_env() -> (Env, std::path::PathBuf) {
+    let mut env = env().await;
+    let log = env.dir.path().join("audit.jsonl");
+    env.state = env.state.clone().with_decision_audit(Some(log.clone()));
+    env.app = router(env.state.clone());
+    (env, log)
+}
+
+fn tool_lines(log: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["action"] == "mcp_tool")
+        .collect()
+}
+
+/// Engage, assign and read: the token, request id and attempt id.
+async fn assigned(env: &Env) -> (String, String, String) {
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    (token, id, attempt)
+}
+
+async fn claimed(env: &Env) -> (String, String, String) {
+    let (token, id, attempt) = assigned(env).await;
+    let (out, is_error) = env
+        .tool(&token, "ext_claim", json!({"id": id, "key": "claim-1"}))
+        .await;
+    assert!(!is_error, "{out}");
+    (token, id, attempt)
+}
+
+/// The documented text-only call, with its two placeholders filled in.
+fn text_example(id: &str, attempt: &str) -> Value {
+    let text = super::tools::TEXT_SUBMIT_EXAMPLE
+        .replace("\"ID\"", &json!(id).to_string())
+        .replace("\"ATTEMPT\"", &json!(attempt).to_string());
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn the_documented_text_only_example_is_accepted_and_stored_as_known_kinds() {
+    let env = env().await;
+    let (token, id, attempt) = claimed(&env).await;
+
+    // The example the tool list and the docs show is the one submitted here.
+    let (_, reply) = env.rpc(&token, "tools/list", json!({})).await;
+    let submit = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "ext_submit")
+        .unwrap()
+        .clone();
+    let example = super::tools::TEXT_SUBMIT_EXAMPLE;
+    assert!(submit["description"].as_str().unwrap().contains(example));
+    for doc in ["EXTERNAL.md", "REMOTE_MCP.md", "REMOTE_MCP.ko.md"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs")
+            .join(doc);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(example), "{doc} shows another example");
+    }
+    let properties = &submit["inputSchema"]["properties"]["report"]["properties"];
+    for evidence in [
+        &properties["evidence"],
+        &properties["criteria"]["items"]["properties"]["evidence"],
+    ] {
+        let kinds = &evidence["items"]["properties"]["kind"]["enum"];
+        assert!(kinds.as_array().unwrap().contains(&json!("text")));
+    }
+
+    let call = text_example(&id, &attempt);
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["status"], "completed");
+    let (again, is_error) = env.tool(&token, "ext_submit", call).await;
+    assert!(!is_error, "{again}");
+    assert_eq!(again["replayed"], true);
+
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    let reply = request.reply.unwrap();
+    assert_eq!(reply.body, "Your answer");
+    // Every released version reads what is stored: no new evidence kind.
+    assert_eq!(
+        serde_json::to_value(&reply.report.unwrap().criteria).unwrap(),
+        json!([{"criterion": 0, "outcome": "pass",
+            "evidence": [{"kind": "artifact", "locator": "submission:summary"}]}])
+    );
+}
+
+#[tokio::test]
+async fn text_evidence_names_an_inline_entry_and_never_missing_text() {
+    let env = env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let base = |key: &str, evidence: Value| {
+        let mut call = text_example(&id, &attempt);
+        call["key"] = json!(key);
+        call["evidence"] =
+            json!([{"label": "first", "text": "a"}, {"label": "second", "text": "b"}]);
+        call["report"]["criteria"][0]["evidence"] = evidence;
+        call
+    };
+    for (key, evidence) in [
+        ("r1", json!([{"kind": "text", "locator": "evidence:2"}])),
+        ("r2", json!([{"kind": "text", "locator": "evidence:01"}])),
+        ("r3", json!([{"kind": "text", "locator": "my answer"}])),
+        ("r4", json!([{"kind": "text"}])),
+        (
+            "r5",
+            json!([{"kind": "text", "locator": "summary", "sha256": "a".repeat(64)}]),
+        ),
+        // The stored form is Tend's to write.
+        (
+            "r6",
+            json!([{"kind": "artifact", "locator": "submission:summary"}]),
+        ),
+    ] {
+        let (error, is_error) = env.tool(&token, "ext_submit", base(key, evidence)).await;
+        assert!(is_error, "{key}");
+        assert_eq!(error["status"], 400, "{error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("`text`"),
+            "{error}"
+        );
+    }
+    // An empty summary is no answer.
+    let mut empty = text_example(&id, &attempt);
+    empty["summary"] = json!("  ");
+    let (error, is_error) = env.tool(&token, "ext_submit", empty).await;
+    assert!(is_error);
+    assert_eq!(error["status"], 400, "{error}");
+
+    // Shared evidence works too, and nothing refused above held up the key.
+    let mut call = base("r1", json!([]));
+    call["report"]["evidence"] = json!([{"kind": "text", "locator": "evidence:1"}]);
+    let (out, is_error) = env.tool(&token, "ext_submit", call).await;
+    assert!(!is_error, "{out}");
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    let reply = request.reply.unwrap();
+    assert!(reply.body.contains("[inline evidence 1: second]\nb"));
+    assert_eq!(
+        reply.report.unwrap().evidence[0].locator,
+        "submission:evidence:1"
+    );
+}
+
+/// Each refusal says what to change and leaves its own code in the audit; the
+/// caller's text, which some messages quote, is never in it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one refusal after another on one assignment
+async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
+    const MARK: &str = "CALLER-TEXT-7f3a";
+    let (env, log) = audited_env().await;
+    let (token, id, attempt) = assigned(&env).await;
+    let call = |key: &str, change: &dyn Fn(&mut Value)| {
+        let mut call = text_example(&id, &attempt);
+        call["key"] = json!(key);
+        call["summary"] = json!(MARK);
+        change(&mut call);
+        call
+    };
+    let refused = async |tool: &str, args: Value, reason: &str, says: &str| {
+        let (error, is_error) = env.tool(&token, tool, args).await;
+        assert!(is_error, "{reason}: {error}");
+        let message = error["error"].as_str().unwrap().to_owned();
+        assert!(message.contains(says), "{reason}: {message}");
+        let line = tool_lines(&log).pop().unwrap();
+        assert_eq!(line["tool"], tool);
+        assert_eq!(line["reason"], reason, "{message}");
+        assert_eq!(line["status"], error["status"]);
+        message
+    };
+
+    refused(
+        "ext_submit",
+        call("k0", &|_| ()),
+        "not_claimed",
+        "ext_claim",
+    )
+    .await;
+    let (out, is_error) = env
+        .tool(&token, "ext_claim", json!({"id": id, "key": "claim-1"}))
+        .await;
+    assert!(!is_error, "{out}");
+    // An accepted call has no reason.
+    assert!(tool_lines(&log).pop().unwrap().get("reason").is_none());
+
+    // serde names the caller's own value: the message may, the audit may not.
+    let message = refused(
+        "ext_submit",
+        call("k1", &|c| {
+            c["report"]["criteria"][0]["evidence"][0]["kind"] = json!(MARK);
+        }),
+        "report_shape",
+        "It looks like",
+    )
+    .await;
+    assert!(
+        message.contains(MARK),
+        "the case this test is for: {message}"
+    );
+    refused(
+        "ext_submit",
+        call("k2", &|c| c["report"][MARK] = json!(MARK)),
+        "report_shape",
+        "unknown field",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k3", &|c| c["report"] = json!(MARK)),
+        "report_missing",
+        "JSON object",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k4", &|c| c["status"] = json!(MARK)),
+        "status_invalid",
+        "blocked",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k5", &|c| {
+            c["report"]["criteria"][0]["evidence"][0]["locator"] = json!(MARK);
+        }),
+        "text_evidence_unresolved",
+        "`summary`",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k6", &|c| c["report"]["attempt_id"] = json!(MARK)),
+        "attempt_mismatch",
+        "attempt.id",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k7", &|c| {
+            c["report"]["basis_revision"] = json!("a".repeat(40));
+        }),
+        "basis_revision_mismatch",
+        "leave out",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k8", &|c| {
+            c["report"]["criteria"][0]["evidence"] = json!([]);
+        }),
+        "evidence_missing",
+        r#"{"kind":"text","locator":"summary"}"#,
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k9", &|c| c["report"]["criteria"] = json!([])),
+        "criterion_missing",
+        "0 to 0",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k10", &|c| {
+            c["report"]["criteria"][0]["criterion"] = json!(1);
+        }),
+        "criterion_invalid",
+        "0 to 0",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k11", &|c| {
+            c["report"]["criteria"][0]["outcome"] = json!("fail");
+        }),
+        "criterion_not_passed",
+        "failed or blocked",
+    )
+    .await;
+    // The mailbox's own check, not one of the named ones.
+    refused(
+        "ext_submit",
+        call("k12", &|c| {
+            c["report"]["evidence"] =
+                json!([{"kind": "commit", "locator": format!("{MARK}\u{7}")}]);
+        }),
+        "report_invalid",
+        "new key",
+    )
+    .await;
+    refused(
+        "ext_submit",
+        call("k13", &|c| c["generation"] = json!(99)),
+        "stale_generation",
+        "ext_get_assignment",
+    )
+    .await;
+    // A refused submit holds its key, which is why the messages ask for a new one.
+    refused(
+        "ext_submit",
+        call("k8", &|_| ()),
+        "key_conflict",
+        "already used",
+    )
+    .await;
+    refused(
+        "ext_update",
+        json!({"id": id, "attempt": attempt, "generation": MARK, "key": "u1", "body": MARK}),
+        "generation_missing",
+        "generation",
+    )
+    .await;
+    refused(
+        "ext_message",
+        json!({"engagement": "none", "key": "m1", "body": MARK}),
+        "not_found",
+        "no such engagement",
+    )
+    .await;
+    refused("ext_claim", json!([MARK]), "arguments_invalid", "object").await;
+    let (_, is_error) = env.tool(&token, MARK, json!({"body": MARK})).await;
+    assert!(is_error);
+    assert_eq!(tool_lines(&log).pop().unwrap()["reason"], "unknown_tool");
+
+    // Text where an id belongs is not kept either.
+    refused(
+        "ext_get_assignment",
+        json!({"id": format!("my answer: {MARK}")}),
+        "not_found",
+        "no such engagement",
+    )
+    .await;
+    assert_eq!(tool_lines(&log).pop().unwrap()["target"]["id"], "<invalid>");
+    // Two open engagements and none named: the message lists both ids.
+    let pid = env.external.engagements()[0].participant_id.clone();
+    let second = env.engage(&pid, "local", "work-2", InputLevel::Excerpts);
+    let message = refused(
+        "ext_events",
+        json!({"after": 0, "note": MARK}),
+        "engagement_ambiguous",
+        "`engagement`",
+    )
+    .await;
+    for engagement in env.external.engagements() {
+        assert!(message.contains(&engagement.id), "{message}");
+    }
+    env.external.revoke_engagement(&second.id).unwrap();
+
+    // The corrected call goes through, and no line holds the caller's text.
+    let (out, is_error) = env.tool(&token, "ext_submit", call("k14", &|_| ())).await;
+    assert!(!is_error, "{out}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!text.contains(MARK), "caller text in the audit: {text}");
+    assert!(!text.contains(&token), "a token in the audit");
+}
+
+/// A client may send the whole list with every model request, so its size is
+/// a per-request cost.
+#[tokio::test]
+async fn the_ext_tool_list_stays_within_budget() {
+    let bytes = json!({ "tools": super::tools::list() }).to_string().len();
+    assert!(bytes <= 7_000, "the ext_* tools/list grew to {bytes} bytes");
+}
+
+/// serde reads a struct from an array too; `ext_submit` does not, or the
+/// checks by field name would not see the entry.
+#[tokio::test]
+async fn a_report_entry_without_field_names_is_refused() {
+    let (env, log) = audited_env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let reserved = json!(["artifact", "submission:evidence:7", null]);
+    let named = json!({"kind": "artifact", "locator": "submission:evidence:7"});
+    for (key, criteria, shared) in [
+        // A positional evidence entry in a criterion, and in the shared list.
+        (
+            "p1",
+            json!([{"criterion": 0, "outcome": "pass", "evidence": [reserved]}]),
+            json!([]),
+        ),
+        (
+            "p2",
+            json!([{"criterion": 0, "outcome": "pass"}]),
+            json!([reserved]),
+        ),
+        // A positional criterion, its evidence named or not.
+        ("p3", json!([[0, "pass", [named]]]), json!([])),
+        ("p4", json!([[0, "pass", [reserved]]]), json!([])),
+    ] {
+        let mut call = text_example(&id, &attempt);
+        call["key"] = json!(key);
+        call["report"]["criteria"] = criteria;
+        call["report"]["evidence"] = shared;
+        let (error, is_error) = env.tool(&token, "ext_submit", call).await;
+        assert!(is_error, "{key}");
+        assert_eq!(error["status"], 400, "{error}");
+        assert!(error["error"].as_str().unwrap().contains("JSON object"));
+        let line = tool_lines(&log).pop().unwrap();
+        assert_eq!(line["reason"], "report_entry_not_object", "{key}");
+    }
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    assert!(request.reply.is_none());
+}
+
+/// A paired device's refused call to a tool it does not have keeps neither the
+/// name nor the arguments, linked or not; its own tools' ids are still logged.
+#[tokio::test]
+async fn a_devices_unknown_tool_call_audits_no_caller_text() {
+    let (env, log) = audited_env().await;
+    let device = device_token(&env).await;
+    let device_id = env.state.devices.list()[0].id.clone();
+    let secret = format!("tex_{}", "0123456789abcdef".repeat(4));
+    let args = json!({"id": secret, "host": secret, "session_id": secret, "project": secret,
+        "pipeline": secret, "idempotency_key": secret, "key": secret});
+    let refused = async |tool: &str| {
+        let (error, is_error) = env.tool(&device, tool, args.clone()).await;
+        assert!(is_error, "{tool}");
+        assert_eq!(error["message"], "unknown tool", "{tool}");
+        let line = tool_lines(&log).pop().unwrap();
+        assert_eq!(line["tool"], "<unknown>", "{line}");
+        assert_eq!(line["target"], json!({}), "{line}");
+        assert_eq!(line["reason"], "unknown_tool");
+        assert_eq!(line["account"]["device"], device_id.as_str());
+    };
+    // Not linked: every ext_* tool is unknown to it.
+    for tool in ["ext_submit", "ext_PRIVATE_NOTE", "PRIVATE_NOTE", &secret] {
+        refused(tool).await;
+    }
+    let (status, linked) = env
+        .post(
+            "/api/external/participants/link",
+            TOKEN,
+            &json!({"device": device_id, "name": "muse"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    for tool in ["ext_PRIVATE_NOTE", "PRIVATE_NOTE", &secret] {
+        refused(tool).await;
+    }
+    let text = serde_json::to_string(&tool_lines(&log)).unwrap();
+    assert!(
+        !text.contains(&secret) && !text.contains("PRIVATE"),
+        "{text}"
+    );
+
+    env.tool(&device, "get_home", json!({"id": "agent:one"}))
+        .await;
+    let line = tool_lines(&log).pop().unwrap();
+    assert_eq!(line["tool"], "get_home");
+    assert_eq!(line["target"]["id"], "agent:one");
+}
+
+/// Whatever a client puts in a logged argument or a tool name, only what
+/// has the shape of Tend's own ids is in the line.
+#[tokio::test]
+async fn the_audit_keeps_issued_ids_and_no_other_argument_value() {
+    let (env, log) = audited_env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let engagement = env.external.engagements()[0].id.clone();
+    let start = tool_lines(&log).len();
+
+    let hex = "0123456789abcdef".repeat(4);
+    let uuid = "0123456789abcdef0123456789abcdef";
+    let mut planted: Vec<String> = ["tex_", "ter_", "tdv_", "tdr_"]
+        .iter()
+        .map(|prefix| format!("{prefix}{hex}"))
+        .collect();
+    planted.push(token.clone());
+    planted.push("PRIVATE_NOTE".to_owned());
+    // Close to an issued shape, but not one.
+    planted.push(format!("engagement_{hex}"));
+    planted.push(format!("engagement_{}", uuid.to_uppercase()));
+    planted.push(format!("xdispatch-{uuid}-x"));
+    planted.push(format!("xreq_{hex}_0_x"));
+    planted.push("req_note_0".to_owned());
+    let tools: Vec<String> = super::tools::list()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .chain(["ext_PRIVATE_NOTE".to_owned(), format!("tex_{hex}")])
+        .collect();
+    for text in &planted {
+        for tool in &tools {
+            for field in [
+                "id",
+                "engagement",
+                "attempt",
+                "key",
+                "generation",
+                "after",
+                "body",
+                "other",
+            ] {
+                let mut args = json!({"id": id, "engagement": engagement, "attempt": attempt,
+                    "generation": 0, "after": 0, "key": "k", "body": "b"});
+                args[field] = json!(text);
+                if tool == "ext_message" && matches!(field, "id" | "attempt" | "other") {
+                    // Would be accepted: those are not its arguments.
+                    args["engagement"] = json!("none");
+                }
+                env.tool(&token, tool, args).await;
+            }
+        }
+    }
+    let lines = tool_lines(&log).split_off(start);
+    assert_eq!(lines.len(), planted.len() * tools.len() * 8);
+    let text = serde_json::to_string(&lines).unwrap();
+    for value in planted.iter().chain([&"PRIVATE".to_owned(), &hex]) {
+        assert!(!text.contains(value.as_str()), "{value} is in the audit");
+    }
+    for line in &lines {
+        let name = line["tool"].as_str().unwrap();
+        assert!(name == "<unknown>" || tools[..6].contains(&name.to_owned()));
+        if name == "<unknown>" {
+            assert_eq!(line["target"], json!({}));
+        }
+        // Only what the tool takes, and never the key itself.
+        assert!(line["target"].get("key").is_none(), "{line}");
+        if name == "ext_message" {
+            assert!(line["target"].get("id").is_none(), "{line}");
+        }
+    }
+
+    // Genuine ids stay, and a retry can still be matched to its first call.
+    let update =
+        |key: &str| json!({"id": id, "attempt": attempt, "generation": 0, "key": key, "body": "b"});
+    env.tool(&token, "ext_update", update("same")).await;
+    env.tool(&token, "ext_update", update("same")).await;
+    env.tool(&token, "ext_update", update("another")).await;
+    env.tool(
+        &token,
+        "ext_events",
+        json!({"engagement": engagement, "after": 3}),
+    )
+    .await;
+    let lines = tool_lines(&log);
+    let [first, retry, other, events] = &lines[lines.len() - 4..] else {
+        unreachable!()
+    };
+    assert_eq!(first["target"]["id"], id.as_str());
+    assert_eq!(first["target"]["attempt"], attempt.as_str());
+    assert_eq!(first["target"]["generation"], 0);
+    let fingerprint = |line: &Value| line["target"]["key_fingerprint"].clone();
+    assert_eq!(fingerprint(first).as_str().unwrap().len(), 12);
+    assert_eq!(fingerprint(first), fingerprint(retry));
+    assert_ne!(fingerprint(first), fingerprint(other));
+    assert_eq!(
+        events["target"],
+        json!({"engagement": engagement, "after": 3})
+    );
+    // Every id shape a request can have, older builds' included.
+    for issued in [
+        "xdispatch-00000000-0000-0000-0000-000000000001-x",
+        "dispatch-00000000-0000-0000-0000-000000000001",
+        "xreq_18c2f0a1b2c3d4e5_1f_x",
+        "req_18c2f0a1b2c3d4e5_0",
+    ] {
+        env.tool(&token, "ext_get_assignment", json!({"id": issued}))
+            .await;
+        assert_eq!(tool_lines(&log).pop().unwrap()["target"]["id"], issued);
+    }
 }

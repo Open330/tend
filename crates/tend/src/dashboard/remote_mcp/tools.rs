@@ -411,7 +411,15 @@ async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let Some(name) = name else {
-                audit_who(state, who, None, &args, StatusCode::BAD_REQUEST).await;
+                audit_who(
+                    state,
+                    who,
+                    None,
+                    &args,
+                    StatusCode::BAD_REQUEST,
+                    "tool_name_missing",
+                )
+                .await;
                 return Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -437,7 +445,15 @@ async fn dispatch(
             if let Some(result) = called {
                 Ok(result)
             } else {
-                audit_who(state, who, Some(name), &args, StatusCode::NOT_FOUND).await;
+                audit_who(
+                    state,
+                    who,
+                    Some(name),
+                    &args,
+                    StatusCode::NOT_FOUND,
+                    "unknown_tool",
+                )
+                .await;
                 Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -470,11 +486,14 @@ async fn audit_who(
     tool: Option<&str>,
     args: &Value,
     status: StatusCode,
+    reason: &'static str,
 ) {
     match who {
-        Caller::Device(device) => audit_call(state, device, tool, args, status).await,
+        Caller::Device(device) => {
+            audit_call(state, device, tool, args, status, Some(reason)).await;
+        }
         Caller::External(principal) => {
-            external_work::tools::audit(state, principal, tool, args, status).await;
+            external_work::tools::audit(state, principal, tool, args, status, Some(reason)).await;
         }
     }
 }
@@ -921,32 +940,31 @@ fn target(args: &Value) -> Value {
 }
 
 /// One `mcp_tool` audit line: the device and its client, who approved it,
-/// the tool (as named, bounded), the target identifiers and the status.
+/// the tool, the target identifiers and the status. A name that is no device
+/// tool (an `ext_*` one from a device that is not linked included) is the
+/// caller's text, and so is whatever came with it: neither is kept.
 async fn audit_call(
     state: &AppState,
     device: &DeviceAuth,
     tool: Option<&str>,
     args: &Value,
     status: StatusCode,
+    reason: Option<&'static str>,
 ) {
-    let tool = tool.map(|name| {
-        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            name.to_owned()
-        } else {
-            "<invalid>".to_owned()
-        }
+    let known = tool.and_then(|name| TOOLS.iter().find(|known| known.name == name));
+    let shown = tool.map(|_| known.map_or("<unknown>", |known| known.name));
+    let named = known.map_or_else(|| json!({}), |_| target(args));
+    let mut entry = json!({
+        "by": devices::Device::label(&device.name, &device.id),
+        "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
+        "client": device.client,
+        "scope": device.scope, "action": "mcp_tool", "tool": shown,
+        "target": named, "status": status.as_u16(),
     });
-    devices::audit_entry(
-        state,
-        json!({
-            "by": devices::Device::label(&device.name, &device.id),
-            "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
-            "client": device.client,
-            "scope": device.scope, "action": "mcp_tool", "tool": tool,
-            "target": target(args), "status": status.as_u16(),
-        }),
-    )
-    .await;
+    if let Some(reason) = reason {
+        entry["reason"] = json!(reason);
+    }
+    devices::audit_entry(state, entry).await;
 }
 
 /// Run one tool and audit it; `None` for a tool that does not exist.
@@ -973,7 +991,7 @@ async fn call(
     } else {
         run(state, headers, device, tool.name, args).await
     };
-    audit_call(state, device, Some(tool.name), args, status).await;
+    audit_call(state, device, Some(tool.name), args, status, None).await;
     Some(result(status, value))
 }
 

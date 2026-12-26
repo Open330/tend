@@ -753,3 +753,17 @@ fn fleet_contract_attribution_cannot_be_silently_omitted() {
         "legacy dispatch remains usable"
     );
 }
+
+/// `text` is only `ext_submit`'s spelling: a local agent's report still names
+/// one of the stored kinds, and the schema agents see does not offer it.
+#[test]
+fn a_local_report_cannot_use_text_evidence() {
+    let report = |kind: &str| {
+        TaskReport::from_input(serde_json::json!({"attempt_id": "a", "criteria": [
+            {"criterion": 0, "outcome": "pass", "evidence": [{"kind": kind, "locator": "summary"}]}
+        ]}))
+    };
+    assert!(report("artifact").is_ok());
+    assert!(report("text").is_err());
+    assert!(!task_report_schema().to_string().contains("\"text\""));
+}
