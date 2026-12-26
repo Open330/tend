@@ -112,6 +112,20 @@ test("an engagement lists its newest assignments with where each stands", () => 
   }
 });
 
+test("a text allowance and the requests sent under it say so, with how many are left", () => {
+  const text_allowance = { granted: 10, remaining: 7 };
+  const live = { ...engagements[0], text_allowance };
+  const muse = (e) => externalParticipantRows(participants, [e], devices, now).find((r) => r.id === "external_muse").engagements[0];
+  assert.deepEqual(muse(live).textAllowance, text_allowance);
+  assert.equal(muse({ ...live, text_allowance: { granted: 10, remaining: 0, ended_at: 5 } }).textAllowance, null);
+  assert.equal(muse(engagements[0]).textAllowance, null);
+  const row = { engagement_id: "e1", created_at: 1, state: "sent", request_id: "r", payload: { type: "assignment", objective: "job" }, text_allowance };
+  assert.deepEqual(assignmentLines([row], "e1", stringsFor("en")), ["job — sent without asking (7 of 10 left after it)"]);
+  assert.match(assignmentLines([row], "e1", stringsFor("ko"))[0], /묻지 않고 보냄.*10개 중 7개/);
+  // Not on its way yet: not called sent.
+  assert.deepEqual(assignmentLines([{ ...row, request_id: null }], "e1", stringsFor("en")), ["job — queued, not sent yet"]);
+});
+
 test("a request is called sent, or waiting for you, only when it is", () => {
   assert.equal(sendStatus({ state: "sent", request_id: "r" }), "sent");
   assert.equal(sendStatus({ state: "awaiting_approval", approval_request_id: "a" }), "awaiting_approval");

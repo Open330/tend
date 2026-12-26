@@ -101,7 +101,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       const open = state === "revoked" ? [] : engagements === null ? null : engagements
         .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
         .sort((a, b) => a.expires_at - b.expires_at)
-        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at }));
+        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at, textAllowance: e.text_allowance?.remaining > 0 ? e.text_allowance : null }));
       return {
         id: participant.id,
         name: participant.name,
@@ -181,7 +181,14 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
     .filter((row) => row.engagement_id === engagementId && row.payload?.type === "assignment")
     .sort((a, b) => b.created_at - a.created_at)
     .slice(0, limit)
-    .map((row) => words.externalAssignment(row.payload.objective, words.externalSendStates[sendStatus(row)]));
+    .map((row) => {
+      const status = sendStatus(row);
+      // Sent under the owner's text allowance: said on the request itself.
+      const unasked = status === "sent" && row.text_allowance;
+      return words.externalAssignment(row.payload.objective, unasked
+        ? words.externalUnasked(row.text_allowance.remaining, row.text_allowance.granted)
+        : words.externalSendStates[status]);
+    });
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -644,6 +651,27 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     return buttons;
   }
 
+  // What the owner allowed on the engagement's first send, and its end.
+  function textAllowanceLine(engagement) {
+    const line = note(words.externalTextAllowance(engagement.textAllowance.remaining, engagement.textAllowance.granted));
+    const end = document.createElement("button");
+    end.type = "button";
+    end.textContent = words.externalTextAllowanceEnd;
+    end.addEventListener("click", async () => {
+      end.disabled = true;
+      try {
+        await request(`/api/external/engagements/${encodeURIComponent(engagement.id)}/end-text-allowance`, { method: "POST" });
+        await refresh();
+        message.textContent = words.externalTextAllowanceEnded;
+      } catch (error) {
+        message.textContent = error.message;
+        end.disabled = false;
+      }
+    });
+    line.append(" ", end);
+    return line;
+  }
+
   // Keeps what the person already picked when the lists are read again.
   function renderOpenForm(rows, works) {
     const live = rows.filter((row) => row.state === "live");
@@ -707,6 +735,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
         if (engagement) {
           line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
           if (participant.state === "live") line.append(engagementButtons(participant, engagement, line));
+          if (engagement.textAllowance) line.append(textAllowanceLine(engagement));
           for (const sent of assignmentLines(outbound, engagement.id, words)) line.append(note(sent));
           if (asking?.id === engagement.id) line.append(askForm);
         }

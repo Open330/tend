@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Let an external participant's next questions go out without asking you each time, if you choose to. When you approve an engagement's first send on the web dashboard, you can also allow up to a number of later text-only questions (10 suggested, 25 at most). What an agent writes may then leave before you see it. It is off unless you tick it. Anything with a file, repository or commit, and every reply to the participant, still waits for you. `tend external outbound` marks what went out this way and how many are left, and `tend external end-text-allowance ENGAGEMENT` ends it.
 - Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
 
 ### Fixed

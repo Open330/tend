@@ -120,7 +120,32 @@ async fn list_participants(State(state): State<AppState>) -> Response {
 }
 
 async fn list_engagements(State(state): State<AppState>) -> Response {
-    Json(json!({ "engagements": state.external.engagements() })).into_response()
+    // Each with its text allowance, if the owner gave it one. When those
+    // cannot be read the list says so rather than showing none.
+    let allowances = state.outbound.allowances();
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let engagements: Vec<serde_json::Value> = state
+        .external
+        .engagements()
+        .into_iter()
+        .map(|engagement| {
+            let allowance = allowances.as_ref().ok().and_then(|a| a.get(&engagement.id));
+            let closed = engagement.revoked_at.is_some() || engagement.expires_at <= at;
+            let mut value = json!(engagement);
+            if let Some(allowance) = allowance {
+                value["text_allowance"] = json!(allowance);
+                if closed {
+                    value["text_allowance"]["remaining"] = json!(0);
+                }
+            }
+            value
+        })
+        .collect();
+    let mut answer = json!({ "engagements": engagements });
+    if allowances.is_err() {
+        answer["text_allowances_unavailable"] = json!(true);
+    }
+    Json(answer).into_response()
 }
 
 async fn revoke_participant(

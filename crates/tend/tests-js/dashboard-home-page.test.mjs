@@ -566,6 +566,68 @@ test("a Fleet approval opens the exact request on its own authenticated dashboar
   await home.refresh();
 });
 
+test("an external participant's first send offers a text allowance beside Approve, off unless ticked", async () => {
+  const saved = queue.hosts;
+  const card = {
+    kind: "human_request", request_id: "req_ext", action: "approval", group: "external", body: "Send this to @dots?", created_at: recent,
+    text_allowance: { preset: 10, max: 25, recipient: "dots" },
+  };
+  queue.hosts = [{ alias: "mba", local: true, control: true, queue: { items: [card] } }];
+  status.home = 404;
+  layoutButtons[1].click();
+  window.location.hash = "#item=req_ext&host=mba";
+  await home.refresh();
+  const inspector = () => document.getElementById("inspector");
+  const open = () => find(inspector(), (n) => n.tag === "button" && /^Approve/.test(n.text.trim())).click();
+  const approve = () => find(inspector(), (n) => n.tag === "button" && n.text.trim() === "Approve");
+  const input = (type) => find(inspector(), (n) => n.tag === "input" && n.type === type);
+  const set = (node, values, event) => {
+    Object.assign(node, values);
+    node.fire(event);
+  };
+  open();
+  assert.match(inspector().text, /text-only questions to @dots in this engagement go out without asking me again/);
+  assert.match(inspector().text, /may leave before you see it/);
+  assert.equal(input("checkbox").checked, false);
+  assert.equal(input("number").value, "10");
+  approve().click();
+  await settle();
+  let sent = JSON.parse(posts.at(-1).init.body);
+  assert.equal(sent.approval, "approved");
+  assert.equal("allow_text" in sent, false, "approving as before asks for nothing more");
+
+  // Ticked: the number goes with the approval; a number out of range cannot.
+  card.request_id = "req_ext2";
+  window.location.hash = "#item=req_ext2&host=mba";
+  await home.refresh();
+  open();
+  assert.equal(input("checkbox").checked, false, "each card starts unticked");
+  set(input("checkbox"), { checked: true }, "change");
+  for (const bad of ["", "0", "26", "2.5"]) {
+    set(input("number"), { value: bad }, "input");
+    assert.equal(approve().disabled, true, bad);
+  }
+  set(input("number"), { value: "3" }, "input");
+  await home.refresh();
+  assert.equal(input("checkbox").checked, true, "a refresh keeps the choice");
+  assert.equal(input("number").value, "3");
+  approve().click();
+  await settle();
+  sent = JSON.parse(posts.at(-1).init.body);
+  assert.equal(posts.at(-1).path, "/api/decisions/requests/req_ext2");
+  assert.equal(sent.allow_text, 3);
+
+  // A card with no offer has no box.
+  card.request_id = "req_ext3";
+  delete card.text_allowance;
+  window.location.hash = "#item=req_ext3&host=mba";
+  await home.refresh();
+  open();
+  assert.equal(input("checkbox"), null);
+  queue.hosts = saved;
+  posts.length = 0;
+});
+
 test("a paired device with operate access approves another host's approval card here; an operator is told why not", async () => {
   const saved = queue.hosts;
   const card = { kind: "human_request", request_id: "req_far", action: "approval", body: "Change the config?", created_at: recent, generation: 2 };

@@ -244,6 +244,9 @@ function decisionUnit(item, host, index) {
       // The host takes an explicit approval from a paired device with
       // operate access as the owner's verified decision.
       ownerApprovals: remote && host.owner_approvals === true,
+      // An external participant's first send, on this host only: approving
+      // it may also let later text-only ones go out (docs/EXTERNAL.md).
+      textAllowance: !remote && item.text_allowance?.max > 0 ? item.text_allowance : null,
       title: needed || String(item.body || ""),
       detail: needed ? String(item.body || "") : "",
       since: item.created_at || null,

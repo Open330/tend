@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+mod allowance;
+
 const TOKEN: &str = "operator-token";
 const ORIGIN: &str = "https://tend.example";
 const KEY: crate::dashboard::external::RefreshKey = [7u8; 32];
@@ -273,6 +275,7 @@ impl Env {
                     recorded_by: "owner".into(),
                     credential,
                     attested: None,
+                    allow_text: None,
                 },
             )
             .await
@@ -4760,6 +4763,7 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                     recorded_by: "device:phone".into(),
                     credential: ApprovalCredential::PairedDevice,
                     attested: None,
+                    allow_text: None,
                 }),
                 None,
                 None,
@@ -4783,6 +4787,7 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                 recorded_by: "device:phone".into(),
                 credential: ApprovalCredential::PairedDevice,
                 attested: None,
+                allow_text: None,
             }),
             true,
         )
@@ -5677,6 +5682,7 @@ async fn an_interrupted_legacy_dispatch_holds_its_budget_slot_after_the_upgrade(
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
                     attested: None,
+                    allow_text: None,
                 },
             )
             .await
@@ -6497,6 +6503,7 @@ async fn a_pending_budget_read_holds_the_engagements_later_sends_in_the_sweep() 
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
                     attested: None,
+                    allow_text: None,
                 },
             )
             .await
@@ -6632,6 +6639,7 @@ async fn a_store_failure_in_recovery_holds_the_engagements_later_sends() {
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
                 attested: None,
+                allow_text: None,
             },
         )
         .await
@@ -6729,6 +6737,7 @@ async fn approve_only(env: &Env, receipt: &Value) {
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
                 attested: None,
+                allow_text: None,
             },
         )
         .await
@@ -7005,6 +7014,7 @@ async fn an_empty_fixed_set_is_never_widened() {
         .repair_sent_bookkeeping(
             &engagement.id,
             &["repo:https://example.test/a".into()],
+            &[],
             &[],
             2,
         )

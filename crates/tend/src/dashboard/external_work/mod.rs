@@ -290,6 +290,17 @@ impl Payload {
         }
     }
 
+    /// Whether the owner's text allowance may cover this: an assignment that
+    /// carries nothing of a repository. A basis revision counts as something:
+    /// it is a commit id, part of what the `repo` input level discloses and
+    /// rendered to the participant. Answers are never covered.
+    fn text_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Assignment { inputs, basis_revision: None, .. } if inputs.is_empty()
+        )
+    }
+
     /// Shape and size, and that every input fits under `level`.
     fn validate(&self, level: InputLevel) -> Result<(), String> {
         match self {
@@ -593,6 +604,11 @@ impl Blocked {
 const ANSWER_CONFLICT: &str =
     "a different answer to this question was already sent; this one was not sent";
 
+/// Why an assignment inside the fixed set still needs the owner: its text or
+/// basis is not one the owner approved. The one reason the owner's text
+/// allowance can stand in for ([`Payload::text_only`]).
+const TEXT_CHANGED: &str = "the assignment's text or basis changed from what the owner approved";
+
 /// The refusal of an assignment whose dispatch id holds another request.
 fn different_request(id: &str) -> SendFailure {
     SendFailure::Refused(format!(
@@ -774,7 +790,7 @@ impl Relay {
     }
 
     async fn audit(&self, row: &Row, by: &str, outcome: &str) {
-        let entry = json!({
+        let mut entry = json!({
             "at": time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339).ok(),
             "by": by, "action": "external_outbound", "id": row.id,
@@ -783,6 +799,19 @@ impl Relay {
             "approval_request_id": row.approval_request_id,
             "request_id": row.request_id, "outcome": outcome,
         });
+        // Counts only: this send went out under the owner's text allowance,
+        // or its approval is what granted one.
+        match self.store.allowance_uses() {
+            Ok(mut uses) => {
+                if let Some(used) = uses.remove(&row.id) {
+                    entry["text_allowance"] = json!(used);
+                }
+            }
+            Err(_) => entry["text_allowance"] = json!("unreadable"),
+        }
+        if let Ok(Some(granted)) = self.store.allowance_granted_by(&row.id) {
+            entry["text_allowance_granted"] = json!(granted);
+        }
         crate::dashboard::decisions::audit(self.audit.as_ref(), entry).await;
     }
 
@@ -1002,9 +1031,7 @@ impl Relay {
             .payload_approved(engagement_id, &payload.approval_hash())
             .map_err(|e| e.to_string())?;
         if !approved {
-            return Ok(Some(
-                "the assignment's text or basis changed from what the owner approved".into(),
-            ));
+            return Ok(Some(TEXT_CHANGED.into()));
         }
         Ok(None)
     }
@@ -1101,6 +1128,26 @@ impl Relay {
             approval_reason: reason.clone(),
             card_body: None,
         };
+        let by = if proposer.console {
+            "owner".to_owned()
+        } else {
+            proposer.label()
+        };
+        // Text only, on an engagement whose first send the owner approved with
+        // a text allowance: recorded as a direct send and charged in the same
+        // transaction. Anything else (none, ended, used up, the store not
+        // readable or writable) goes on to ask the owner.
+        if reason.as_deref() == Some(TEXT_CHANGED) && row.payload.text_only() {
+            let mut direct = row.clone();
+            direct.approval_reason = None;
+            match self.store.insert_charged(&direct) {
+                Ok(Some((stored, fresh))) => return self.route(&stored, fresh, &by).await,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, engagement = %engagement.id, "the text allowance could not be used; asking the owner");
+                }
+            }
+        }
         // Freeze the approval card at insert: render its body ONCE, now, so
         // every later create (foreground nudge or recovery sweep) reuses the
         // exact same body with the same deterministic dispatch id. The mailbox
@@ -1111,11 +1158,6 @@ impl Relay {
             self.check_card_fits(&body)?;
             row.card_body = Some(body);
         }
-        let by = if proposer.console {
-            "owner".to_owned()
-        } else {
-            proposer.label()
-        };
         // Dedupe-and-insert atomically by (participant, dispatch_id): a retry
         // carrying the same dispatch id — sequential or concurrent — reuses the
         // existing proposal in any state, so a lost response cannot create a
@@ -1130,18 +1172,40 @@ impl Relay {
         // even if the first proposer crashes right after the insert — the card
         // body is frozen, so every create returns the same mailbox card.
         let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
+        self.route(&stored, fresh, &by).await
+    }
+
+    /// The receipt of a row [`Self::propose`] put on record, after nudging
+    /// the worker for a fresh one.
+    async fn route(&self, stored: &Row, fresh: bool, by: &str) -> Result<Value, String> {
         if !fresh {
             return Ok(receipt(
-                &stored,
+                stored,
                 "already on record for this dispatch id (retry reused it)",
             ));
         }
         // Nudge the worker to card/send now instead of on its next tick; it is
         // idempotent, so a lost nudge only delays, never doubles.
-        self.recover_unlinked(&stored).await;
-        let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
-        self.audit(&latest, &by, latest.state.as_audit()).await;
+        self.recover_unlinked(stored).await;
+        let latest = self
+            .store
+            .get(&stored.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| stored.clone());
+        self.audit(&latest, by, latest.state.as_audit()).await;
         receipt_for(&latest)
+    }
+
+    /// End an engagement's text allowance, leaving the engagement open.
+    /// `false` when it has none in force. Under the send lock, so no charged
+    /// send is between its checks and its dispatch.
+    pub(in crate::dashboard) async fn end_text_allowance(
+        &self,
+        engagement_id: &str,
+    ) -> std::io::Result<bool> {
+        let _sending = SENDING.lock().await;
+        self.store.end_allowance(engagement_id, now_unix())
     }
 
     /// A local agent named `@name` on a Work where that participant has no
@@ -1798,6 +1862,13 @@ impl Relay {
                     Payload::Assignment { .. } | Payload::Answer { .. }
                 )
         });
+        let Some(charged) = blocked.hold(
+            "",
+            "read the sends under a text allowance",
+            self.store.charged_ids(),
+        ) else {
+            return;
+        };
         sent.sort_by(|a, b| a.engagement_id.cmp(&b.engagement_id));
         for rows in sent.chunk_by(|a, b| a.engagement_id == b.engagement_id) {
             let engagement_id = &rows[0].engagement_id;
@@ -1807,10 +1878,19 @@ impl Relay {
             // send stayed inside the real first set, so this never widens
             // it, and an input outside it asks the owner again.
             let common_keys: Vec<String> = common_input_keys(rows);
-            let hashes: Vec<String> = rows
+            // A send under the text allowance is no approval of its payload.
+            let (unseen, approved): (Vec<&Row>, Vec<&Row>) = rows
                 .iter()
                 .filter(|row| matches!(row.payload, Payload::Assignment { .. }))
+                .partition(|row| charged.contains(&row.id));
+            let hashes: Vec<String> = approved
+                .iter()
                 .map(|row| row.payload.approval_hash())
+                .collect();
+            let unseen: Vec<String> = unseen
+                .iter()
+                .map(|row| row.payload.approval_hash())
+                .filter(|hash| !hashes.contains(hash))
                 .collect();
             blocked.hold(
                 engagement_id,
@@ -1819,6 +1899,7 @@ impl Relay {
                     engagement_id,
                     &common_keys,
                     &hashes,
+                    &unseen,
                     now_unix(),
                 ),
             );
@@ -2106,6 +2187,9 @@ impl Relay {
         let request_id = if let Some(found) = self.committed_dispatch(row).await? {
             found
         } else {
+            if self.store.allowance_ended(&row.id).map_err(pending)? {
+                return Err(SendFailure::Refused(store::ENDED_NOTE.into()));
+            }
             let engagement = self.live_engagement(
                 &row.participant_id,
                 &row.participant_name,
@@ -2454,6 +2538,17 @@ impl Relay {
             let decision = approval.map(|approval| approval.decision);
             match decision {
                 Some(collaboration::ApprovalDecision::Approved) => {
+                    // The allowance the owner chose with this approval, on
+                    // record before the send it takes effect with.
+                    if let Some(granted) = approval.and_then(chosen_allowance) {
+                        let chosen = self.store.choose_allowance(&row.id, granted, now_unix());
+                        if blocked
+                            .hold(&row.engagement_id, "record a text allowance", chosen)
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    }
                     Box::pin(self.send_approved(&row, &mut blocked)).await;
                 }
                 Some(collaboration::ApprovalDecision::Declined) => {
@@ -3019,6 +3114,63 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
         "count": pending.len() + questions.len() + results.len(),
         "pending": pending, "questions": questions, "results": results,
     })
+}
+
+/// The text allowance an approval carries: only the owner's own session or
+/// token sets one, never a paired device (nor a decision relayed for one).
+fn chosen_allowance(approval: &collaboration::OperatorApproval) -> Option<u32> {
+    let owner = match approval.credential {
+        collaboration::ApprovalCredential::OperatorSession
+        | collaboration::ApprovalCredential::OperatorToken => approval.attested.is_none(),
+        collaboration::ApprovalCredential::PairedDevice => false,
+    };
+    approval
+        .allow_text
+        .filter(|n| owner && (1..=store::MAX_TEXT_ALLOWANCE).contains(n))
+}
+
+/// Whether approving card `id` may carry a text allowance. A card already
+/// answered says yes: its recorded answer decides whether this is that same
+/// decision again, and nothing new is recorded. `Err` when that cannot be
+/// read.
+pub(in crate::dashboard) async fn takes_text_allowance(
+    state: &crate::dashboard::server::AppState,
+    id: &str,
+) -> std::io::Result<bool> {
+    let answered = state
+        .collaboration
+        .peek_for(&relay_console(), id)
+        .await
+        .is_ok_and(|request| request.status.is_terminal());
+    Ok(answered || state.outbound.allowance_offer(id)?.is_some())
+}
+
+/// Offer the text allowance on the owner's own copy of this host's queue: a
+/// card that may carry one gets `text_allowance` (the suggested number, the
+/// most it takes, and who it is for). Never called for a paired device,
+/// which gets no external card at all.
+pub(in crate::dashboard) fn offer_text_allowance(
+    state: &crate::dashboard::server::AppState,
+    section: &mut Value,
+) {
+    let items = section
+        .pointer_mut("/queue/items")
+        .and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        if item["from_session_id"] != OUTBOUND_SESSION {
+            continue;
+        }
+        let Some(id) = item["request_id"].as_str() else {
+            continue;
+        };
+        if let Ok(Some(recipient)) = state.outbound.allowance_offer(id) {
+            item["text_allowance"] = json!({
+                "preset": store::TEXT_ALLOWANCE_PRESET,
+                "max": store::MAX_TEXT_ALLOWANCE,
+                "recipient": recipient,
+            });
+        }
+    }
 }
 
 /// Whether a request (the actual fetched row) is an external participant's

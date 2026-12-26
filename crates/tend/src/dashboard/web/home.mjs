@@ -806,6 +806,44 @@ function openComposer(unit, mode, prefill = null, option = null, surface = "boar
   area?.focus?.();
 }
 
+/// How many later text-only sends this approval lets out without another
+/// card: 0 unless the box is ticked, `null` while the number is not one the
+/// server takes.
+export function chosenTextAllowance(offer, picked) {
+  if (!offer || !picked?.on) return 0;
+  const count = Number(picked.count);
+  return Number.isInteger(count) && count >= 1 && count <= offer.max ? count : null;
+}
+
+/// The owner's choice on an external participant's first send, beside
+/// Approve: off unless ticked, and forgotten when the composer closes.
+function textAllowanceChoice(offer, picked, changed) {
+  const box = el("div", "text-allowance");
+  const line = el("label", "line");
+  const check = el("input");
+  check.type = "checkbox";
+  check.checked = picked.on;
+  const count = el("input", "field count");
+  count.type = "number";
+  count.min = "1";
+  count.max = String(offer.max);
+  count.value = picked.count;
+  count.setAttribute("aria-label", S.textAllowanceCount(offer.max));
+  check.addEventListener("change", () => {
+    picked.on = check.checked;
+    changed();
+  });
+  count.addEventListener("input", () => {
+    picked.count = count.value;
+    changed();
+  });
+  line.append(check, el("span", null, S.textAllowance(offer.recipient)));
+  const many = el("div", "line");
+  many.append(el("span", null, S.textAllowanceUpTo), count);
+  box.append(line, many, el("p", "sub", S.textAllowanceHelp));
+  return box;
+}
+
 function composer(unit) {
   const key = cardKey(unit);
   const { mode, option } = state.composer;
@@ -832,8 +870,13 @@ function composer(unit) {
     primary = button(S.decline, () => decide(unit, questionPath, { answer: area.value, declined: true, ...(sharedApproval ? { approval: "declined" } : {}) }, S.declined), "btn primary");
     row.append(cancel, primary);
   } else if (mode === "approve") {
-    primary = button(S.approve, () => decide(unit, questionPath, { answer: area.value, approval: "approved" }, S.approved), "btn primary");
+    const picked = unit.textAllowance ? (state.composer.allowText ||= { on: false, count: String(unit.textAllowance.preset) }) : null;
+    primary = button(S.approve, () => {
+      const allowed = chosenTextAllowance(unit.textAllowance, picked);
+      decide(unit, questionPath, { answer: area.value, approval: "approved", ...(allowed ? { allow_text: allowed } : {}) }, S.approved);
+    }, "btn primary");
     row.append(cancel, primary);
+    if (picked) box.append(textAllowanceChoice(unit.textAllowance, picked, () => sync()));
   } else if (unit.decision === "question") {
     primary = button(S.send, () => decide(unit, questionPath, { answer: area.value }, S.answered), "btn primary");
     row.append(cancel, primary);
@@ -858,7 +901,8 @@ function composer(unit) {
   // Only an answer needs text: a reason or a note is optional.
   const needsText = unit.decision === "question" && mode === "answer";
   const sync = () => {
-    primary.disabled = needsText && !area.value.trim();
+    primary.disabled = (needsText && !area.value.trim())
+      || (mode === "approve" && chosenTextAllowance(unit.textAllowance, state.composer?.allowText) === null);
   };
   area.addEventListener("input", () => {
     if (area.value) state.drafts.set(drafted, area.value);

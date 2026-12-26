@@ -279,6 +279,13 @@ a.chip-e { color: var(--accent); background: color-mix(in srgb, var(--accent) 12
   width: 100%; border: 1px solid var(--input-border); border-radius: var(--panel-radius); background: var(--input-background);
   padding: 6px 8px; resize: vertical; min-height: 30px; font-size: var(--size-body); color: var(--text);
 }
+/* What approving an external participant's first send may also allow. */
+.text-allowance { display: grid; gap: 6px; padding: 8px 10px; border-radius: var(--inset-radius); background: var(--inset); border: 1px solid var(--inset-border); font-size: var(--size-detail); }
+.text-allowance .line { display: flex; gap: 8px; align-items: flex-start; }
+.text-allowance div.line { align-items: center; padding-left: 22px; }
+.text-allowance input[type="checkbox"] { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--accent); }
+.text-allowance .count { width: 5em; min-height: 0; padding: 3px 6px; }
+.text-allowance .sub { margin: 0; padding-left: 22px; color: var(--text-secondary); }
 .composer textarea:focus, dialog input:focus, dialog textarea:focus { outline: none; border-color: var(--accent); }
 .result { margin: 0; font-size: var(--size-meta); display: flex; gap: 5px; align-items: center; }
 .result.error { color: var(--red); }

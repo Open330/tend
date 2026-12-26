@@ -97,6 +97,13 @@ enum ExternalCmd {
         /// The engagement id (from `tend external engagements`).
         engagement: String,
     },
+    /// End an engagement's text allowance (given on the dashboard when you
+    /// approved its first send): every new request asks you again. The
+    /// engagement stays open; `disengage` ends both.
+    EndTextAllowance {
+        /// The engagement id (from `tend external engagements`).
+        engagement: String,
+    },
     /// Send an assignment to an engagement's participant. The engagement's
     /// first send, and any input outside its fixed input set, waits for
     /// your approval in the decision queue (it shows the exact payload).
@@ -334,6 +341,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
         }
         ExternalCmd::Engagements => engagements(cfg).await,
         ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
+        ExternalCmd::EndTextAllowance { engagement } => end_text_allowance(cfg, &engagement).await,
         ExternalCmd::Assign {
             engagement,
             objective,
@@ -435,7 +443,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
     );
     for row in rows {
         println!(
-            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}",
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
             row["state"].as_str().unwrap_or("?"),
@@ -444,10 +452,36 @@ async fn outbound(cfg: &Config) -> Result<()> {
             row["request_id"]
                 .as_str()
                 .or_else(|| row["approval_request_id"].as_str())
-                .unwrap_or("-")
+                .unwrap_or("-"),
+            unasked(&row)
         );
     }
     Ok(())
+}
+
+/// How an outbound row under the owner's text allowance reads: that nobody
+/// was asked, and how many were left after it. Empty for every other row.
+fn unasked(row: &Value) -> String {
+    let used = &row["text_allowance"];
+    match (used["remaining"].as_u64(), used["granted"].as_u64()) {
+        (Some(left), Some(granted)) => {
+            format!("  text allowance, not asked ({left} of {granted} left)")
+        }
+        _ => String::new(),
+    }
+}
+
+/// An engagement's text allowance, for its row. Empty when it has none.
+fn text_allowance(engagement: &Value) -> String {
+    let allowance = &engagement["text_allowance"];
+    match (
+        allowance["remaining"].as_u64(),
+        allowance["granted"].as_u64(),
+    ) {
+        (Some(_), Some(_)) if allowance["ended_at"].is_i64() => "  text allowance ended".to_owned(),
+        (Some(left), Some(granted)) => format!("  text allowance: {left} of {granted} left"),
+        _ => String::new(),
+    }
 }
 
 async fn list(cfg: &Config) -> Result<()> {
@@ -658,6 +692,13 @@ async fn disengage(cfg: &Config, engagement: &str) -> Result<()> {
     Ok(())
 }
 
+async fn end_text_allowance(cfg: &Config, engagement: &str) -> Result<()> {
+    let path = format!("/api/external/engagements/{engagement}/end-text-allowance");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("ended the text allowance of {engagement}; the engagement stays open");
+    Ok(())
+}
+
 async fn engagements(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/engagements", None).await?;
     let engagements = value["engagements"].as_array().cloned().unwrap_or_default();
@@ -689,15 +730,19 @@ async fn engagements(cfg: &Config) -> Result<()> {
             e["work_id"].as_str().unwrap_or("?")
         );
         println!(
-            "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  {}",
+            "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  {}{}",
             e["id"].as_str().unwrap_or("?"),
             e["participant_id"].as_str().unwrap_or("?"),
             work,
             when(e["expires_at"].as_i64().unwrap_or_default()),
             e["input_level"].as_str().unwrap_or("?"),
             actions,
-            state
+            state,
+            text_allowance(&e)
         );
+    }
+    if value["text_allowances_unavailable"] == true {
+        println!("the text allowances could not be read");
     }
     Ok(())
 }
@@ -727,6 +772,17 @@ mod tests {
         assert_eq!(grant["grant"], "key-1");
         assert!(parse_input("file=x").is_err());
         assert!(parse_input("nonsense").is_err());
+    }
+
+    #[test]
+    fn a_send_under_the_text_allowance_says_so() {
+        let row = json!({"text_allowance": {"granted": 10, "remaining": 7}});
+        assert_eq!(unasked(&row), "  text allowance, not asked (7 of 10 left)");
+        assert_eq!(unasked(&json!({"state": "sent"})), "");
+        assert_eq!(text_allowance(&row), "  text allowance: 7 of 10 left");
+        let ended = json!({"text_allowance": {"granted": 10, "remaining": 0, "ended_at": 5}});
+        assert_eq!(text_allowance(&ended), "  text allowance ended");
+        assert_eq!(text_allowance(&json!({})), "");
     }
 
     #[test]

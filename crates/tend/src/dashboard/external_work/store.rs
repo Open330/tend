@@ -8,6 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
+mod allowance;
+pub(in crate::dashboard) use allowance::{ENDED_NOTE, MAX_TEXT_ALLOWANCE, TEXT_ALLOWANCE_PRESET};
+
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
 /// The current on-disk layout. This store holds only the outbound relay's own
@@ -15,7 +18,10 @@ const APPLICATION_ID: i64 = 0x4D58_454F;
 /// bookkeeping) — never the sole record of anything the owner must not lose. So
 /// an open against any *other* version simply drops and recreates the tables in
 /// one transaction (see [`Store::open`]); there is no migration to preserve the
-/// old rows. Bump this whenever a column, index, or table shape changes.
+/// old rows. Bump this whenever a column, index, or table shape changes in a
+/// way a released build could not work beside. A purely additive table or
+/// column does not bump it ([`allowance`], [`add_relayed_identity`]): a bump
+/// would drop an installed host's rows on upgrade and again on rollback.
 const SCHEMA_VERSION: i64 = 4;
 /// The whole schema, created in one batch after any version reset.
 const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
@@ -186,7 +192,7 @@ impl Store {
     pub(in crate::dashboard) fn memory() -> Self {
         let connection = Connection::open_in_memory().expect("an in-memory sqlite opens");
         connection
-            .execute_batch(SCHEMA)
+            .execute_batch(&format!("{SCHEMA} {}", allowance::SCHEMA))
             .expect("the outbound schema applies");
         add_relayed_identity(&connection).expect("the relay identity applies");
         connection
@@ -251,9 +257,13 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(io::Error::other)?;
         let batch = if version == SCHEMA_VERSION {
-            format!("BEGIN; {SCHEMA} COMMIT;")
+            format!("BEGIN; {SCHEMA} {} COMMIT;", allowance::SCHEMA)
         } else {
-            format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
+            format!(
+                "BEGIN; {DROP_ALL} {} {SCHEMA} {} COMMIT;",
+                allowance::DROP_ALL,
+                allowance::SCHEMA
+            )
         };
         connection.execute_batch(&batch).map_err(io::Error::other)?;
         add_relayed_identity(&connection)?;
@@ -501,7 +511,10 @@ impl Store {
     /// first send; nothing changes when a set is already fixed), the payload
     /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
     /// cleared with `request_id` recorded (a retry may have found it under
-    /// the other id shape). A stop before the commit leaves all of it
+    /// the other id shape). A row charged to the text allowance is not
+    /// remembered as approved (the owner never saw it), and a text allowance
+    /// the owner chose with this approval comes into force when this was the
+    /// engagement's first send. A stop before the commit leaves all of it
     /// undone and the row pending. `false` when the row was not pending.
     pub(in crate::dashboard) fn confirm_dispatch(
         &self,
@@ -520,8 +533,9 @@ impl Store {
         transaction
             .execute(
                 "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
-                 VALUES (?1, ?2, ?3)",
-                params![engagement_id, payload_hash, at],
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS \
+                 (SELECT 1 FROM text_allowance_uses WHERE row_id = ?4)",
+                params![engagement_id, payload_hash, at, id],
             )
             .map_err(io::Error::other)?;
         let cleared = transaction
@@ -531,6 +545,9 @@ impl Store {
                 params![id, DISPATCHING_NOTE, request_id, at],
             )
             .map_err(io::Error::other)?;
+        if cleared == 1 {
+            allowance::activate(&transaction, id, engagement_id)?;
+        }
         transaction.commit().map_err(io::Error::other)?;
         Ok(cleared == 1)
     }
@@ -540,12 +557,15 @@ impl Store {
     /// keeps): every sent assignment's payload hash remembered as approved,
     /// and, when the engagement has no fixed input set yet, the first send's
     /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
-    /// so a stop in between left it undone.
+    /// so a stop in between left it undone. `unseen_hashes` went out under the
+    /// text allowance only: a released build run in between (a rollback)
+    /// records them as approved, which is undone here.
     pub(in crate::dashboard) fn repair_sent_bookkeeping(
         &self,
         engagement_id: &str,
         common_keys: &[String],
         payload_hashes: &[String],
+        unseen_hashes: &[String],
         at: i64,
     ) -> io::Result<()> {
         let mut connection = self.connection();
@@ -557,6 +577,14 @@ impl Store {
                     "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
                      VALUES (?1, ?2, ?3)",
                     params![engagement_id, hash, at],
+                )
+                .map_err(io::Error::other)?;
+        }
+        for hash in unseen_hashes {
+            transaction
+                .execute(
+                    "DELETE FROM approved_payloads WHERE engagement_id = ?1 AND payload_hash = ?2",
+                    params![engagement_id, hash],
                 )
                 .map_err(io::Error::other)?;
         }

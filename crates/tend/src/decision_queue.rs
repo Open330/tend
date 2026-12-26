@@ -3286,6 +3286,7 @@ mod tests {
                         }))
                         .unwrap(),
                     )),
+                    allow_text: None,
                 });
             let history = assemble_history(Vec::new(), &[request], 10);
             let DecidedItem::HumanAnswer(entry) = &history.items[0] else {
