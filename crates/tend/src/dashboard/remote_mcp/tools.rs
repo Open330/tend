@@ -411,7 +411,15 @@ async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let Some(name) = name else {
-                audit_who(state, who, None, &args, StatusCode::BAD_REQUEST).await;
+                audit_who(
+                    state,
+                    who,
+                    None,
+                    &args,
+                    StatusCode::BAD_REQUEST,
+                    "tool_name_missing",
+                )
+                .await;
                 return Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -437,7 +445,15 @@ async fn dispatch(
             if let Some(result) = called {
                 Ok(result)
             } else {
-                audit_who(state, who, Some(name), &args, StatusCode::NOT_FOUND).await;
+                audit_who(
+                    state,
+                    who,
+                    Some(name),
+                    &args,
+                    StatusCode::NOT_FOUND,
+                    "unknown_tool",
+                )
+                .await;
                 Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -470,11 +486,14 @@ async fn audit_who(
     tool: Option<&str>,
     args: &Value,
     status: StatusCode,
+    reason: &'static str,
 ) {
     match who {
-        Caller::Device(device) => audit_call(state, device, tool, args, status).await,
+        Caller::Device(device) => {
+            audit_call(state, device, tool, args, status, Some(reason)).await;
+        }
         Caller::External(principal) => {
-            external_work::tools::audit(state, principal, tool, args, status).await;
+            external_work::tools::audit(state, principal, tool, args, status, Some(reason)).await;
         }
     }
 }
@@ -922,6 +941,7 @@ async fn audit_call(
     tool: Option<&str>,
     args: &Value,
     status: StatusCode,
+    reason: Option<&'static str>,
 ) {
     let tool = tool.map(|name| {
         if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -930,17 +950,17 @@ async fn audit_call(
             "<invalid>".to_owned()
         }
     });
-    devices::audit_entry(
-        state,
-        json!({
-            "by": devices::Device::label(&device.name, &device.id),
-            "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
-            "client": device.client,
-            "scope": device.scope, "action": "mcp_tool", "tool": tool,
-            "target": target(args), "status": status.as_u16(),
-        }),
-    )
-    .await;
+    let mut entry = json!({
+        "by": devices::Device::label(&device.name, &device.id),
+        "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
+        "client": device.client,
+        "scope": device.scope, "action": "mcp_tool", "tool": tool,
+        "target": target(args), "status": status.as_u16(),
+    });
+    if let Some(reason) = reason {
+        entry["reason"] = json!(reason);
+    }
+    devices::audit_entry(state, entry).await;
 }
 
 /// Run one tool and audit it; `None` for a tool that does not exist.
@@ -967,7 +987,7 @@ async fn call(
     } else {
         run(state, headers, device, tool.name, args).await
     };
-    audit_call(state, device, Some(tool.name), args, status).await;
+    audit_call(state, device, Some(tool.name), args, status, None).await;
     Some(result(status, value))
 }
 

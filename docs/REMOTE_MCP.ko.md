@@ -250,7 +250,26 @@ public_url = "https://tend.example.com"
 호출부터 `401`, 다른 참여자의 참여는 없는 것과 똑같이 `404`, 다른 호스트의
 참여는 `403`입니다. 호출은 기기처럼 참여자마다 분당 60회로 제한하고, 요청
 본문은 64 KiB 미만(P1은 업로드 없음), 감사 로그에는 id와 상태만 남고 본문은
-남지 않습니다.
+남지 않습니다. 거부한 호출에는 `report_shape`, `not_claimed`,
+`stale_generation` 같은 고정된 이유 코드(`reason`)도 남습니다. 참여자에게 보낸
+오류 문장은 보낸 내용을 인용할 수 있어 기록하지 않습니다. 거부된 `ext_submit`은
+key를 한동안 잡고 있을 수 있으니, 고친 호출에는 새 key를 씁니다.
+
+결과가 글뿐인 참여자는 증거 종류 `text`를 씁니다. `ext_submit`만 받는 종류입니다.
+`locator`는 `summary`(그 호출의 요약) 또는 `evidence:N`(그 호출의 인라인
+`evidence` 중 N번째, 0부터)이고, 가리키는 글이 실제로 있어야 합니다. 호출 전체는
+이렇습니다. id와 `generation`은 `ext_get_assignment`에서 가져옵니다.
+
+```json
+{"id":"ID","attempt":"ATTEMPT","key":"submit-1","generation":0,"summary":"Your answer","report":{"attempt_id":"ATTEMPT","criteria":[{"criterion":0,"outcome":"pass","evidence":[{"kind":"text","locator":"summary"}]}]}}
+```
+
+다른 종류의 `locator`는 `commit`이 전체 커밋 id, `artifact`가 URL이나 경로,
+`test_run`이 명령이나 실행 URL, `agent_event`가 이벤트 id입니다. attempt에
+`basis_revision`이 있으면 `report.basis_revision`에 그대로 옮깁니다. Tend는 `text`
+증거를 `submission:summary`나 `submission:evidence:N`을 가리키는 `artifact`로
+저장하므로 어느 버전이든 읽을 수 있습니다. 신고한 결과가 어디 있는지만 알려 주며,
+다른 증거처럼 검증된 것이 아닙니다.
 
 참여자가 쓴 것은 외부의 믿을 수 없는 텍스트입니다. 하위 작업을 맡긴 로컬
 에이전트에게는 "업데이트가 왔다"는 메타데이터만 갑니다. `tend_inbox`로 본문을
