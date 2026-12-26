@@ -117,6 +117,21 @@ impl ProcessSource {
             table: crate::process_snapshot::read_current_process_table(),
         }
     }
+
+    /// [`Self::capture`] for the reconciler, whose loop must not stand still
+    /// with one `ps`: `None` when the table could not be read in time. Always
+    /// `Some` on Linux.
+    #[must_use]
+    #[allow(clippy::unnecessary_wraps)]
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn capture_in_time() -> Option<Self> {
+        Some(Self {
+            #[cfg(not(target_os = "linux"))]
+            table: crate::process_snapshot::read_process_table_within(
+                crate::process_snapshot::PROCESS_TABLE_DEADLINE,
+            )?,
+        })
+    }
 }
 
 /// [`scan_pane_workloads`] over an already captured [`ProcessSource`].

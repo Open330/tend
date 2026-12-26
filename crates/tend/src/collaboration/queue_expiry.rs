@@ -5,7 +5,7 @@
 //! originals and execute reservations are left for their own reviewed
 //! closes, and a claimed request is never expired. Nor is one the user
 //! authorized: it is the user's to close, so it stays for `tend msg expire`.
-//! The one addition: an interrupted original that nothing can close any more
+//! The one addition: an interrupted original that nobody was asked about
 //! ([`interrupted_with_no_way_out`]).
 //! Each expired row records why in a console update; its sender sees it
 //! `expired` (a `tend msg wait` on it returns), as with `tend msg expire`.
@@ -354,9 +354,9 @@ mod tests {
         agent
     }
 
-    /// Through the reconciler, not a hand-built row: with its sender at
-    /// work the stopped recipient's request gets no item and expires; once
-    /// the sender cannot act a person is asked, and it is left to them.
+    /// Through the reconciler, not a hand-built row: while the
+    /// stopped recipient's request has no item yet (the sender still has its
+    /// grace) it expires; once a person is asked, it is left to them.
     #[tokio::test]
     async fn a_stopped_recipients_request_expires_unless_a_person_was_asked() {
         use crate::AgentState::{Stopped, Working};

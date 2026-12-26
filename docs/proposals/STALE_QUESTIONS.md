@@ -255,7 +255,8 @@ longer holds it.** tendd can establish that from the present alone, but only
 from a walk that saw everything:
 
 - **The process table was read** (`PaneScan::processes_read`): `ps`
-  answered (a failed `ps` reads as empty, not as "nothing runs"), or on
+  answered (one that failed or did not answer within 10 seconds records no scan
+  and the last one stands; it is never "nothing runs"), or on
   Linux `/proc` was listed. Backend completeness is not required: a
   partial backend (cmux, zellij, herdr) or a socket that did not answer
   leaves its panes unwalked, and their agents are then found in the whole
