@@ -160,6 +160,133 @@ pub fn read_current_process_table() -> ProcessTable {
     parse_ps_table(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// How long the reconciler waits for one process-table read. `ps` takes about
+/// a tenth of a second even on a busy Mac, but now and then one stands still
+/// for minutes.
+#[cfg(not(target_os = "linux"))]
+pub const PROCESS_TABLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`read_current_process_table`] that gives up after `deadline`. `None` when
+/// the table was not read, so the caller can keep what it knew instead of
+/// taking an empty table for a host with no processes.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn read_process_table_within(deadline: std::time::Duration) -> Option<ProcessTable> {
+    static READER: BoundedReader = BoundedReader::new();
+    let mut command = std::process::Command::new("ps");
+    command.args(["-axo", "pid=,ppid=,args="]);
+    let stdout = READER.read(command, deadline)?;
+    Some(parse_ps_table(&String::from_utf8_lossy(&stdout)))
+}
+
+/// The table is read in-process here, with no child to wait for.
+#[cfg(all(not(unix), not(target_os = "linux")))]
+pub fn read_process_table_within(_deadline: std::time::Duration) -> Option<ProcessTable> {
+    Some(read_current_process_table()).filter(|table| !table.is_empty())
+}
+
+/// Runs one command at a time and waits for its output no longer than a
+/// deadline. The command is started, read and reaped on its own thread:
+/// starting it can stand still as well, and a child stuck in the kernel does
+/// not die when killed. While an abandoned one is still there no other is
+/// started, so a stuck host does not collect them.
+#[cfg(all(unix, not(target_os = "linux")))]
+struct BoundedReader {
+    busy: std::sync::atomic::AtomicBool,
+    child: std::sync::Mutex<Option<(std::process::Child, std::time::Instant)>>,
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl BoundedReader {
+    const fn new() -> Self {
+        Self {
+            busy: std::sync::atomic::AtomicBool::new(false),
+            child: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn child(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(std::process::Child, std::time::Instant)>> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Kill the running command if it is older than `age`. Its own thread
+    /// reaps it.
+    fn kill_older_than(&self, age: std::time::Duration) {
+        if let Some((child, started)) = self.child().as_mut() {
+            if started.elapsed() >= age {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn read(
+        &'static self,
+        command: std::process::Command,
+        deadline: std::time::Duration,
+    ) -> Option<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        /// Frees the reader however its thread ends.
+        struct Free(&'static BoundedReader);
+        impl Drop for Free {
+            fn drop(&mut self) {
+                self.0.busy.store(false, Ordering::Release);
+            }
+        }
+
+        if self.busy.swap(true, Ordering::AcqRel) {
+            // One that was only started after its caller gave up has had
+            // nobody to kill it.
+            self.kill_older_than(deadline);
+            tracing::debug!("process-table read skipped: an earlier one has not ended");
+            return None;
+        }
+        let free = Free(self);
+        let (send, receive) = std::sync::mpsc::channel();
+        // A thread that cannot be started drops `free` with its closure.
+        std::thread::Builder::new()
+            .name("process-table".into())
+            .spawn(move || {
+                let stdout = free.0.run(command);
+                drop(free);
+                let _ = send.send(stdout);
+            })
+            .ok()?;
+        if let Ok(stdout) = receive.recv_timeout(deadline) {
+            if stdout.is_none() {
+                tracing::debug!("process-table snapshot unavailable: `ps` did not succeed");
+            }
+            return stdout;
+        }
+        self.kill_older_than(std::time::Duration::ZERO);
+        tracing::warn!(
+            deadline_secs = deadline.as_secs(),
+            "`ps` did not answer in time; keeping what the last process scan found",
+        );
+        None
+    }
+
+    fn run(&self, mut command: std::process::Command) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take();
+        *self.child() = Some((child, std::time::Instant::now()));
+        let mut bytes = Vec::new();
+        let read = stdout.is_some_and(|mut stdout| stdout.read_to_end(&mut bytes).is_ok());
+        // Taken out first: waiting must not hold the lock a caller needs.
+        let (mut child, _) = self.child().take()?;
+        let status = child.wait().ok()?;
+        (read && status.success()).then_some(bytes)
+    }
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 fn parse_ps_table(stdout: &str) -> ProcessTable {
     let processes = stdout.lines().filter_map(|line| {
@@ -504,6 +631,58 @@ mod tests {
         );
     }
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn shell(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_command_that_stands_still_is_given_up_and_the_next_one_reads() {
+        use std::time::{Duration, Instant};
+        static READER: BoundedReader = BoundedReader::new();
+        let started = Instant::now();
+        assert_eq!(
+            READER.read(shell("exec sleep 60"), Duration::from_millis(200)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // The killed child is reaped on its own thread, which frees the
+        // reader; until then a read is skipped, not queued.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let read = loop {
+            let read = READER.read(shell("echo read"), Duration::from_secs(20));
+            if read.is_some() || Instant::now() >= deadline {
+                break read;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(read.as_deref(), Some(b"read\n".as_slice()));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_failed_command_reads_nothing_rather_than_an_empty_table() {
+        use std::time::Duration;
+        static READER: BoundedReader = BoundedReader::new();
+        let wait = Duration::from_secs(20);
+        assert_eq!(READER.read(shell("echo partial; exit 1"), wait), None);
+        assert_eq!(
+            READER.read(std::process::Command::new("/nonexistent/ps"), wait),
+            None
+        );
+        assert_eq!(READER.read(shell("exit 0"), wait), Some(Vec::new()));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_bounded_table_holds_this_process() {
+        let table = read_process_table_within(std::time::Duration::from_secs(60)).unwrap();
+        assert!(table.get(std::process::id()).is_some());
+    }
 
     fn proc(pid: u32, parent_pid: u32, comm: &str) -> ProcessInfo {
         ProcessInfo {

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- On a Mac, tendd no longer stands still when one `ps` does. Now and then a `ps` that normally takes a tenth of a second did not answer for minutes, and until it did closed panes stayed listed and stuck agents were not noticed. tendd now gives up after 10 seconds, goes on with everything else and tries again on its next pass. While it cannot read the processes, agents keep the process details they had; a `ps` that failed used to clear them.
+
 ## [0.10.89] - 2026-12-26
 
 ### Added

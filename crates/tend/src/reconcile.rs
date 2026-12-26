@@ -276,6 +276,9 @@ pub struct Reconciler<L: LivenessSource> {
     /// Reads the process table the sweep checks a `Task` row's launch
     /// against ([`crate::pid_liveness::launch_alive_in`]).
     launch_table: LaunchTableReader,
+    /// Reads the process table for the per-tick workload and Codex scans;
+    /// `None` when it could not be read in time.
+    process_source: fn() -> Option<process_tree::ProcessSource>,
 }
 
 type LaunchTableReader = Arc<dyn Fn() -> Vec<crate::pid_liveness::LaunchProcess> + Send + Sync>;
@@ -461,6 +464,7 @@ impl<L: LivenessSource> Reconciler<L> {
             pane_output: None,
             unverified_swept: std::sync::Mutex::new(None),
             launch_table: Arc::new(crate::pid_liveness::read_launch_table),
+            process_source: process_tree::ProcessSource::capture_in_time,
             pane_outputs: std::sync::Mutex::new(HashMap::new()),
             last_protected: std::sync::Mutex::new(
                 kinds
@@ -987,26 +991,34 @@ impl<L: LivenessSource> Reconciler<L> {
         let scan_codex = !union_panes.is_empty();
         // The workload timing keeps covering the table read plus the
         // workload walk, as it did when the workload scan read its own.
-        let (workloads, codex_scan, workload_scan_us) = if scan_workloads || scan_codex {
-            let panes = union_panes.clone();
-            tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let source = process_tree::ProcessSource::capture();
-                let workloads = if scan_workloads {
-                    process_tree::scan_pane_workloads_with(&panes, &source)
-                } else {
-                    std::collections::HashMap::new()
-                };
-                let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let codex =
-                    scan_codex.then(|| process_tree::scan_codex_panes_with(&panes, &source));
-                (workloads, codex, elapsed)
-            })
-            .await
-            .unwrap_or_default()
-        } else {
-            (std::collections::HashMap::new(), None, 0)
-        };
+        //
+        // `processes_read` is false when the table was not read: nothing is
+        // known about any pane's processes this tick, so rows keep the
+        // workload they had and none is stopped or placed on that account.
+        let (workloads, codex_scan, workload_scan_us, processes_read) =
+            if scan_workloads || scan_codex {
+                let panes = union_panes.clone();
+                let capture = self.process_source;
+                tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    let source = capture();
+                    let workloads = source
+                        .as_ref()
+                        .filter(|_| scan_workloads)
+                        .map(|source| process_tree::scan_pane_workloads_with(&panes, source))
+                        .unwrap_or_default();
+                    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    let codex = source
+                        .as_ref()
+                        .filter(|_| scan_codex)
+                        .map(|source| process_tree::scan_codex_panes_with(&panes, source));
+                    (workloads, codex, elapsed, source.is_some())
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                (std::collections::HashMap::new(), None, 0, false)
+            };
         // Detached app-server hooks can retain another terminal's pane, and a
         // multiplexer restart renumbers every pane while `tend reload`
         // relaunches agents by resume id. Explicit resume ids plus live process
@@ -1051,7 +1063,7 @@ impl<L: LivenessSource> Reconciler<L> {
         // row whose codex actually lives in a herdr pane at the same cwd. Doing
         // it here — ahead of the per-host passes — still lets this tick's dedup
         // demote the now-redundant synthetic. Skip when nothing answered.
-        if !union_panes.is_empty() {
+        if processes_read && !union_panes.is_empty() {
             report.paneless_correlated = self
                 .store
                 .correlate_paneless_codex_union(&union_panes, &codex_hosts)
@@ -1068,14 +1080,14 @@ impl<L: LivenessSource> Reconciler<L> {
             report.synthetic_demoted += r.synthetic_demoted;
             report.duplicates_collapsed += r.duplicates_collapsed;
         }
-        let workload_changed = if complete_kinds.is_empty() {
+        let workload_changed = if complete_kinds.is_empty() || !processes_read {
             0
         } else {
             self.store
                 .update_workloads(&workloads, &complete_kinds)
                 .await
         };
-        let agentless_stopped = if complete_kinds.is_empty() {
+        let agentless_stopped = if complete_kinds.is_empty() || !processes_read {
             0
         } else {
             // The multiplexer's own foreground command for each pane: the
@@ -1911,6 +1923,43 @@ mod tests {
         assert_eq!(report.stale_panes_reaped, 0);
         assert!(store.by_session("tmux-alive").await.is_some());
         assert!(store.by_session("herdr-alive").await.is_some());
+    }
+
+    /// A `ps` that does not answer says nothing about any pane: the pass
+    /// still ends and reaps closed panes, and a live row keeps the workload
+    /// it had instead of losing it.
+    #[tokio::test]
+    async fn an_unread_process_table_keeps_workloads_and_still_reaps_panes() {
+        let store = Store::shared();
+        let t0 = datetime!(2026-04-24 12:00:00 UTC);
+        store.apply(&started("alive", "%1", t0)).await;
+        store.apply(&started("closed", "%2", t0)).await;
+        let workload = crate::WorkloadSummary {
+            primary_pid: Some(41),
+            process_count: 3,
+            ..Default::default()
+        };
+        store
+            .update_workloads(
+                &HashMap::from([("%1".to_string(), workload.clone())]),
+                &[HostKind::Tmux],
+            )
+            .await;
+
+        let live = FakeLiveness::new(vec![pane("%1")]).with_kind(HostKind::Tmux);
+        let mut r = Reconciler::new(store.clone(), live, Duration::from_millis(10));
+        r.process_source = || None;
+        let report = r.reconcile_once().await;
+
+        assert_eq!(report.stale_panes_reaped, 1);
+        let alive = store.by_session("alive").await.unwrap();
+        assert_eq!(alive.workload, workload);
+        assert_eq!(alive.state, AgentState::Idle);
+
+        // Read again, the same row follows what runs in its pane.
+        r.process_source = || Some(process_tree::ProcessSource::default());
+        r.reconcile_once().await;
+        assert_ne!(store.by_session("alive").await.unwrap().workload, workload);
     }
 
     /// One timed-out tmux scan under load used to stop every tmux row idle
