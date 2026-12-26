@@ -79,9 +79,30 @@ async fn a_paneless_hook_is_offered_user_authorized_work_and_the_model_claims_it
     // A protected request goes through the same socket, but only its ID
     // reaches a capable prompt hook. A different live session gets nothing.
     mailbox.set_hook_transport(true);
+    check_protected_notice(&client, &sender, &hook).await;
+
+    let unbound = CollaborationOrigin {
+        agent_session_id: Some("no-such-session".into()),
+        ..hook
+    };
+    assert!(client
+        .collaboration_turn_boundary_offer(&unbound, TurnBoundaryEvent::Stop)
+        .await
+        .is_err());
+
+    let _ = shutdown.send(());
+    serving.await.unwrap();
+}
+
+async fn check_protected_notice(
+    client: &Client,
+    sender: &CollaborationOrigin,
+    hook: &CollaborationOrigin,
+) {
+    use collaboration::turn_offer::TurnBoundaryEvent;
     let held = client
         .collaboration_send(
-            &sender,
+            sender,
             "%2",
             &collaboration::NewRequest {
                 body: "private task".into(),
@@ -101,7 +122,7 @@ async fn a_paneless_hook_is_offered_user_authorized_work_and_the_model_claims_it
         .unwrap()
         .is_empty());
     let notices = client
-        .collaboration_turn_boundary_offer(&hook, TurnBoundaryEvent::PromptSubmit)
+        .collaboration_turn_boundary_offer(hook, TurnBoundaryEvent::PromptSubmit)
         .await
         .unwrap();
     assert_eq!(
@@ -110,22 +131,10 @@ async fn a_paneless_hook_is_offered_user_authorized_work_and_the_model_claims_it
     );
     assert_eq!(
         client
-            .collaboration_peek(&sender, &held.id)
+            .collaboration_peek(sender, &held.id)
             .await
             .unwrap()
             .status,
         collaboration::RequestStatus::Queued
     );
-
-    let unbound = CollaborationOrigin {
-        agent_session_id: Some("no-such-session".into()),
-        ..hook
-    };
-    assert!(client
-        .collaboration_turn_boundary_offer(&unbound, TurnBoundaryEvent::Stop)
-        .await
-        .is_err());
-
-    let _ = shutdown.send(());
-    serving.await.unwrap();
 }

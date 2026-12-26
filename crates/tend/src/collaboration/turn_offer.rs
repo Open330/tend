@@ -699,37 +699,18 @@ impl CollaborationStore {
 
         let mut offers = Vec::new();
         let mut rows = Vec::new();
-        let mut used = 0usize;
-        if event == TurnBoundaryEvent::Stop {
-            for mut request in self.reply_owing_requests(caller).await {
-                let progressing = progress_reported_recently(&request, now);
-                let offer = request.turn_offer.get_or_insert_with(TurnOffer::default);
-                // Every Stop while the reply is owed is recorded, reminded or
-                // not: it is the deterministic boundary `reply_overdue` needs.
-                offer.unanswered_stop_at = Some(now);
-                let eligible = offer.reminder_eligible(now);
-                if eligible && progressing {
-                    offer.reminder_held_at = Some(now);
-                } else if offers.len() < max_requests && eligible {
-                    let full = reminder_payload(&request, true);
-                    let payload = if used + full.to_string().len() <= max_bytes {
-                        Some(full)
-                    } else if offers.is_empty() {
-                        Some(reminder_payload(&request, false))
-                    } else {
-                        None
-                    };
-                    if let Some(payload) = payload {
-                        used += payload.to_string().len();
-                        let offer = request.turn_offer.get_or_insert_with(TurnOffer::default);
-                        offer.reply_reminders += 1;
-                        offer.last_reply_reminder_at = Some(now);
-                        offers.push(payload);
-                    }
-                }
-                rows.push(request);
-            }
-        }
+        let mut used = if event == TurnBoundaryEvent::Stop {
+            self.add_stop_reminders(
+                caller,
+                now,
+                (max_requests, max_bytes),
+                &mut offers,
+                &mut rows,
+            )
+            .await
+        } else {
+            0
+        };
         // A worker's queued request left behind by a reminder that took part
         // of the budget waits a whole Stop (or more) otherwise; its compact id
         // costs little, so it goes out now when that still fits.
@@ -792,6 +773,46 @@ impl CollaborationStore {
             self.publish_change();
         }
         Ok(offers)
+    }
+
+    async fn add_stop_reminders(
+        &self,
+        caller: &Participant,
+        now: OffsetDateTime,
+        (max_requests, max_bytes): (usize, usize),
+        offers: &mut Vec<Value>,
+        rows: &mut Vec<super::CollaborationRequest>,
+    ) -> usize {
+        let mut used = 0usize;
+        for mut request in self.reply_owing_requests(caller).await {
+            let progressing = progress_reported_recently(&request, now);
+            let offer = request.turn_offer.get_or_insert_with(TurnOffer::default);
+            // Every Stop while the reply is owed is recorded, reminded or
+            // not: it is the deterministic boundary `reply_overdue` needs.
+            offer.unanswered_stop_at = Some(now);
+            let eligible = offer.reminder_eligible(now);
+            if eligible && progressing {
+                offer.reminder_held_at = Some(now);
+            } else if offers.len() < max_requests && eligible {
+                let full = reminder_payload(&request, true);
+                let payload = if used + full.to_string().len() <= max_bytes {
+                    Some(full)
+                } else if offers.is_empty() {
+                    Some(reminder_payload(&request, false))
+                } else {
+                    None
+                };
+                if let Some(payload) = payload {
+                    used += payload.to_string().len();
+                    let offer = request.turn_offer.get_or_insert_with(TurnOffer::default);
+                    offer.reply_reminders += 1;
+                    offer.last_reply_reminder_at = Some(now);
+                    offers.push(payload);
+                }
+            }
+            rows.push(request);
+        }
+        used
     }
 
     async fn add_protected_notices(
