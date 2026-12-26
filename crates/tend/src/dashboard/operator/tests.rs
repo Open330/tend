@@ -1387,6 +1387,71 @@ async fn removal_ends_live_sessions_and_the_next_sign_in_enrolls_again() {
     pending(&state, &provider, "/").await;
 }
 
+/// What an enrolled session has over the token: it turns on sending text to an
+/// external participant without asking. Not before it is enrolled, and no
+/// longer once the enrollment is removed.
+#[tokio::test]
+async fn an_enrolled_session_turns_standing_text_on_until_it_is_removed() {
+    let provider = provider().await;
+    let state = state(&provider.uri());
+    let (participant, _) = state
+        .external
+        .approve_participant(
+            "dots",
+            crate::dashboard::external::ParticipantKind::Agent,
+            "client-ref",
+            &[7; 32],
+        )
+        .unwrap()
+        .unwrap();
+    let uri = format!(
+        "/api/external/participants/{}/standing-text",
+        participant.id
+    );
+    let enable = |cookie: Option<String>, bearer| {
+        let (state, uri) = (state.clone(), uri.clone());
+        async move {
+            call(
+                &state,
+                "POST",
+                &uri,
+                Req {
+                    cookie: cookie.as_deref(),
+                    bearer,
+                    origin: Some(PUBLIC),
+                    operator_header: true,
+                    body: Some(json!({"days": 1, "daily_limit": 1})),
+                    ..Req::default()
+                },
+            )
+            .await
+            .status()
+        }
+    };
+    let waiting = pending(&state, &provider, "/").await;
+    assert_eq!(
+        enable(Some(waiting.clone()), false).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(enable(None, true).await, StatusCode::FORBIDDEN);
+    let response = submit(&state, Some(&waiting), "operator-token").await;
+    let session = cookie_pair(set_cookie(&response, "__Host-tend-op").unwrap());
+    assert_eq!(enable(Some(session.clone()), false).await, StatusCode::OK);
+    let id = state.operator.registry().enrolled[0].id.clone();
+    let removed = call(
+        &state,
+        "POST",
+        &format!("/api/operators/{id}/remove"),
+        Req {
+            bearer: true,
+            ..Req::default()
+        },
+    )
+    .await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(enable(Some(session), false).await, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn enrollment_is_rechecked_on_every_request() {
     let provider = provider().await;

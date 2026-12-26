@@ -257,7 +257,10 @@ async fn set_standing_text(
 }
 
 /// Turn it off, for anyone the write layer admits (the token included): it
-/// only ever makes Tend ask more. Safe to repeat.
+/// only ever makes Tend ask more. Safe to repeat. `unsent_left` is how many
+/// texts charged before and not sent yet could not be made into approval
+/// cards (`null` when that could not be read); this build still asks before
+/// it sends them, an older one would not.
 async fn end_standing_text(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -267,7 +270,7 @@ async fn end_standing_text(
         return error(StatusCode::NOT_FOUND, "no such external participant");
     }
     match Relay::from_state(&state).end_standing_text(&id).await {
-        Ok(()) => {
+        Ok(unsent_left) => {
             audit(
                 &state,
                 json!({
@@ -276,7 +279,7 @@ async fn end_standing_text(
                 }),
             )
             .await;
-            Json(json!({ "ended": id })).into_response()
+            Json(json!({ "ended": id, "unsent_left": unsent_left })).into_response()
         }
         Err(e) => {
             tracing::warn!(error = %e, "the standing text setting could not be turned off");

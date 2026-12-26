@@ -182,6 +182,9 @@ pub(in crate::dashboard) struct Store {
     /// How many next budget reads ([`Self::sending_assignment_ids`]) fail.
     #[cfg(test)]
     fail_budget_reads: std::sync::atomic::AtomicUsize,
+    /// Held by a test to keep a mailbox write from finishing.
+    #[cfg(test)]
+    pub(in crate::dashboard) write_gate: tokio::sync::Mutex<()>,
     /// Makes the next [`Self::set_approval`] fail.
     #[cfg(test)]
     fail_set_approval: std::sync::atomic::AtomicBool,
@@ -205,6 +208,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            write_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         }
@@ -257,7 +262,8 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(io::Error::other)?;
         let batch = if version == SCHEMA_VERSION {
-            format!("BEGIN; {SCHEMA} {} COMMIT;", standing::SCHEMA)
+            let repair = standing::repair(&connection)?;
+            format!("BEGIN; {SCHEMA} {} {repair} COMMIT;", standing::SCHEMA)
         } else {
             format!(
                 "BEGIN; {DROP_ALL} {} {SCHEMA} {} COMMIT;",
@@ -277,6 +283,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            write_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         })
@@ -511,9 +519,9 @@ impl Store {
     /// first send; nothing changes when a set is already fixed), the payload
     /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
     /// cleared with `request_id` recorded (a retry may have found it under
-    /// the other id shape). A row sent without asking is not
-    /// remembered as approved (the owner never saw it). A stop before the commit leaves all of it
-    /// undone and the row pending. `false` when the row was not pending.
+    /// the other id shape). Only a row with a linked card is remembered as
+    /// approved: the owner saw no other. A stop before the commit leaves all
+    /// of it undone and the row pending. `false` when the row was not pending.
     pub(in crate::dashboard) fn confirm_dispatch(
         &self,
         id: &str,
@@ -530,12 +538,9 @@ impl Store {
         }
         transaction
             .execute(
-                &format!(
-                    "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
-                     SELECT ?1, ?2, ?3 WHERE NOT EXISTS \
-                     (SELECT 1 FROM outbound WHERE id = ?4 AND {})",
-                    standing::IS_CHARGED
-                ),
+                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                 SELECT ?1, ?2, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM outbound WHERE id = ?4 AND approval_request_id IS NOT NULL)",
                 params![engagement_id, payload_hash, at, id],
             )
             .map_err(io::Error::other)?;
@@ -552,7 +557,8 @@ impl Store {
 
     /// Finish the approval bookkeeping of an engagement's confirmed sends,
     /// idempotently and in one transaction (the rule `confirm_dispatch`
-    /// keeps): every sent assignment's payload hash remembered as approved,
+    /// keeps): the payload hashes of the sent assignments the owner approved
+    /// (`payload_hashes`) remembered as such,
     /// and, when the engagement has no fixed input set yet, the first send's
     /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
     /// so a stop in between left it undone. A payload that

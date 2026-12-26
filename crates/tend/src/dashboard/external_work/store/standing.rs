@@ -19,7 +19,7 @@
 //! in the same transaction. The count takes a send found in either place, so
 //! neither losing the charges nor pruning outbound rows gives one back.
 use super::super::unread::{Cleared, SignedInOwner};
-use super::{Payload, Row, Store, DISPATCHING_NOTE};
+use super::{Payload, Row, Store, Undecodable, DISPATCHING_NOTE};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
@@ -51,7 +51,7 @@ pub(super) const DROP_ALL: &str = "DROP TABLE IF EXISTS standing_text; \
 /// only for a row with a card.
 const CHARGED: &str = "standing text";
 /// [`CHARGED`] rows, as an SQL condition on `outbound`.
-pub(super) const IS_CHARGED: &str = "(card_body IS NULL AND approval_reason = 'standing text')";
+const IS_CHARGED: &str = "(card_body IS NULL AND approval_reason = 'standing text')";
 
 /// Whether a `standing_text` line lets a text go now (`:now`). Anything out of
 /// range, set in the future (the clock was moved back) or not a number does
@@ -69,11 +69,30 @@ const USED: &str = "(SELECT COUNT(*) FROM (\
        AND created_at > :since \
        AND card_body IS NULL AND approval_reason = 'standing text'))";
 
+/// What to run right after [`SCHEMA`], read before it. A store with some of
+/// the tables but not all has lost one, so its count may be partial: every
+/// setting is turned off until the owner turns it on again. One with none is
+/// a released build's, and has no setting.
+pub(super) fn repair(connection: &Connection) -> io::Result<&'static str> {
+    let present: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('standing_text', 'standing_text_charges', 'ask_findings')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    if present == 0 || present == 3 {
+        return Ok("");
+    }
+    tracing::warn!("the outbound store lost a standing text table; every setting is turned off");
+    Ok("UPDATE standing_text SET enabled = 0;")
+}
+
 /// A participant's setting, as the owner's list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::dashboard) struct Standing {
-    /// What the owner set. One past `expires_at` still reads as enabled, and
-    /// lets nothing go.
+    /// On and in force: `false` once it is turned off or past `expires_at`.
     pub enabled: bool,
     pub expires_at: i64,
     pub daily_limit: u32,
@@ -92,10 +111,12 @@ fn standing_in(
     connection
         .query_row(
             &format!(
-                "SELECT enabled, expires_at, daily_limit, {USED} FROM standing_text \
+                "SELECT {IN_FORCE}, expires_at, daily_limit, {USED} FROM standing_text \
                  WHERE participant_id = :participant"
             ),
-            named_params! { ":participant": participant_id, ":since": at - DAY },
+            named_params! {
+                ":participant": participant_id, ":since": at - DAY, ":now": at,
+            },
             |row| {
                 Ok(Standing {
                     enabled: row.get::<_, i64>(0)? == 1,
@@ -166,8 +187,9 @@ impl Store {
     }
 
     /// Turn the setting off. The caller holds the send lock, so no charged
-    /// send is between its last check and the mailbox; one that has not
-    /// reached it asks the owner instead ([`Self::standing_lapsed`]).
+    /// send is between its last check and the mailbox. It then makes those
+    /// that have not reached it ask ([`Self::charged_unsent`]); one it misses
+    /// is caught by [`Self::standing_lapsed`].
     pub(in crate::dashboard) fn end_standing(
         &self,
         participant_id: &str,
@@ -272,8 +294,10 @@ impl Store {
 
     /// Whether `row_id` was to go without asking and may not any more: the
     /// setting it was charged to is off, expired, replaced by a later one or
-    /// not on record. Asked right before every write to the mailbox. The
-    /// limit is not asked again: the row is already counted.
+    /// not on record, or it was charged 24 hours ago or more, so it is no
+    /// longer in the count that a delivery now belongs to. Asked right before
+    /// every write to the mailbox. The limit is not asked again: a row charged
+    /// since is still counted.
     pub(in crate::dashboard) fn standing_lapsed(&self, row_id: &str, at: i64) -> io::Result<bool> {
         self.connection()
             .query_row(
@@ -283,12 +307,44 @@ impl Store {
                        JOIN standing_text_charges c ON c.participant_id = s.participant_id \
                          AND c.grant_id = s.grant_id \
                        WHERE c.row_id = o.id AND s.participant_id = o.participant_id \
+                       AND o.created_at > :since AND c.charged_at > :since \
                        AND {IN_FORCE}))"
                 ),
-                named_params! { ":row": row_id, ":now": at },
+                named_params! { ":row": row_id, ":now": at, ":since": at - DAY },
                 |row| row.get(0),
             )
             .map_err(io::Error::other)
+    }
+
+    /// Date `row_id`'s charge, if it has one, to its delivery. Counted from
+    /// when it was proposed, a send delivered hours later would leave the
+    /// count early and let more than the limit arrive in 24 hours. The row's
+    /// own `created_at` stays, so a send that keeps failing still ages out.
+    pub(in crate::dashboard) fn date_charge(&self, row_id: &str, at: i64) -> io::Result<()> {
+        self.connection()
+            .execute(
+                "UPDATE standing_text_charges SET charged_at = ?2 \
+                 WHERE row_id = ?1 AND charged_at < ?2",
+                params![row_id, at],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// The participant's rows charged to go without asking and not known to
+    /// be in the mailbox, and those whose payload does not decode.
+    pub(in crate::dashboard) fn charged_unsent(
+        &self,
+        participant_id: &str,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
+        Self::rows_checked_in(
+            &self.connection(),
+            &format!(
+                "participant_id = ?1 AND {IS_CHARGED} \
+                 AND (state = 'awaiting_approval' OR (state = 'sent' AND note = ?2))"
+            ),
+            params![participant_id, DISPATCHING_NOTE],
+        )
     }
 
     /// The rows that went out (or are going out) without asking.

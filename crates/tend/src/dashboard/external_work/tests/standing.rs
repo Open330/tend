@@ -92,6 +92,11 @@ async fn finish(env: &Env, token: &str, receipt: &Value) {
     let (view, _) = env
         .tool(token, "ext_get_assignment", json!({"id": id}))
         .await;
+    let mut report =
+        json!({"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]});
+    if !view["attempt"]["basis_revision"].is_null() {
+        report["basis_revision"] = view["attempt"]["basis_revision"].clone();
+    }
     let (submitted, is_error) = env
         .tool(
             token,
@@ -99,7 +104,7 @@ async fn finish(env: &Env, token: &str, receipt: &Value) {
             json!({
                 "id": id, "attempt": attempt, "key": format!("s-{id}"), "status": "failed",
                 "generation": view["generation"], "summary": "Done",
-                "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
+                "report": report,
             }),
         )
         .await;
@@ -354,10 +359,21 @@ async fn inputs_basis_and_answers_always_ask() {
             .insert_charged(&direct, &cleared, now(), || true)
             .unwrap()
             .is_none());
-        let asked = ask(&env, &engagement, payload).await;
-        assert_eq!(asked["state"], "awaiting_approval", "{asked}");
-        let card = asked["approval_request_id"].as_str().unwrap();
-        env.decide(card, ApprovalDecision::Declined).await;
+        // Approved and delivered, the very same request asks again, once per
+        // proposal: a retry reuses its row and card.
+        for _ in 0..2 {
+            let dispatch = Some(uuid::Uuid::new_v4().to_string());
+            let asked = ask_as(&env, &engagement, payload.clone(), dispatch.clone()).await;
+            assert_eq!(asked["state"], "awaiting_approval", "{asked}");
+            let again = ask_as(&env, &engagement, payload.clone(), dispatch.clone()).await;
+            assert_eq!(again["outbound_id"], asked["outbound_id"]);
+            assert_eq!(again["approval_request_id"], asked["approval_request_id"]);
+            approve(&env, &asked).await;
+            let after = ask_as(&env, &engagement, payload.clone(), dispatch).await;
+            assert_eq!(after["outbound_id"], asked["outbound_id"]);
+            assert_eq!(after["state"], "sent", "{after}");
+            finish(&env, &token, &asked).await;
+        }
     }
     // A reply to the participant's question.
     let sent = ask(&env, &engagement, text("Second question")).await;
@@ -447,7 +463,7 @@ async fn the_participant_sees_only_checked_text_and_tends_own_ids() {
 // ---- The text check ----
 
 #[tokio::test]
-async fn what_the_check_finds_asks_and_is_named_but_never_shown() {
+async fn what_the_check_finds_asks_and_only_the_card_shows_it() {
     let env = env().await;
     let (engagement, _) = standing(&env, 5).await;
     for (objective, names, values, hidden) in [
@@ -486,7 +502,9 @@ async fn what_the_check_finds_asks_and_is_named_but_never_shown() {
         assert!(!reason.contains(hidden), "{reason}");
         assert!(reason.starts_with(super::super::TEXT_CHANGED), "{reason}");
         assert!(reason.len() > super::super::TEXT_CHANGED.len(), "{reason}");
-        assert!(stored.card_body.unwrap().contains(&reason));
+        // The card has the whole text: the owner sees what would be sent.
+        let card = stored.card_body.unwrap();
+        assert!(card.contains(&reason) && card.contains(objective), "{card}");
         let (_, listed) = env.get("/api/external/outbound", TOKEN).await;
         let listed = listed["outbound"]
             .as_array()
@@ -800,7 +818,7 @@ async fn no_socket_request_tool_or_command_turns_it_on() {
             .iter()
             .filter(|path| std::fs::read_to_string(path).unwrap().contains(needle))
             .map(|path| path.strip_prefix(crates).unwrap().display().to_string())
-            .filter(|path| !path.ends_with("external_work/tests/standing.rs"))
+            .filter(|path| !path.ends_with("/tests.rs") && !path.ends_with("tests/standing.rs"))
             .collect();
         found.sort();
         found
@@ -859,10 +877,11 @@ async fn the_list_shows_the_setting_and_says_when_it_cannot_be_read() {
     let (_, reply) = call(&env, "GET", list, &[token_header()], &json!({})).await;
     assert_eq!(reply["can_enable_standing_text"], false, "{reply}");
 
-    // Past its time it stays listed, with the time that says so.
+    // Past its time it stays listed, and is no longer on.
     run_out(&env);
     let (_, reply) = env.get(list, TOKEN).await;
-    assert_eq!(shown(&reply, &on)["enabled"], true);
+    assert_eq!(shown(&reply, &on)["enabled"], false);
+    assert_eq!(shown(&reply, &on)["daily_limit"], 3);
 
     // A paired device reads none of it.
     let device = device_token(&env).await;
@@ -991,6 +1010,39 @@ fn losing_any_one_table_gives_none_back() {
             !charge(&store, "xo_2", 1002),
             "{table} lost, turned on again"
         );
+    }
+}
+
+/// A store that lost one of the setting's tables may have lost part of the
+/// count: below the limit too, nothing goes until the owner turns it on
+/// again, and what is left of the count still counts.
+#[test]
+fn losing_any_of_its_tables_turns_every_setting_off() {
+    for table in ["standing_text", "standing_text_charges", "ask_findings"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbound.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            set(&store, 30, 5, 1000);
+            assert!(charge(&store, "xo_1", 1000));
+            store.execute_for_test(&format!("DROP TABLE {table}"));
+        }
+        // It stays off at the next open, when every table is there again.
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let on = store
+                .standing("p1", 1001)
+                .unwrap()
+                .is_some_and(|s| s.enabled);
+            assert!(!on, "{table} lost");
+            assert!(!charge(&store, "xo_2", 1001), "{table} lost");
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.standing_lapsed("xo_1", 1001).unwrap(), "{table} lost");
+        set(&store, 30, 2, 1002);
+        assert_eq!(store.standing("p1", 1002).unwrap().unwrap().used_24h, 1);
+        assert!(charge(&store, "xo_2", 1002));
+        assert!(!charge(&store, "xo_3", 1002));
     }
 }
 
@@ -1138,6 +1190,125 @@ async fn a_send_the_mailbox_does_not_have_asks_once_the_setting_ended() {
     }
 }
 
+/// A send charged a day ago is no longer in the count, so it does not go out
+/// now beside a full day's worth: the owner is asked. One the mailbox already
+/// had is kept.
+#[tokio::test]
+async fn a_send_charged_a_day_ago_asks_unless_it_already_left() {
+    for (on_its_way, already_left) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("on its way: {on_its_way}, already left: {already_left}");
+        let env = env().await;
+        let (engagement, _) = standing(&env, 1).await;
+        let row = held(&env, &engagement, on_its_way);
+        if already_left {
+            env.relay()
+                .dispatch_assignment(&row, &engagement)
+                .await
+                .unwrap();
+        }
+        env.state.outbound.execute_for_test(&format!(
+            "UPDATE standing_text_charges SET charged_at = {0}; \
+             UPDATE outbound SET created_at = {0} WHERE id = '{1}'",
+            now() - DAY,
+            row.id
+        ));
+        assert_eq!(used(&env, &engagement.participant_id), 0);
+        let before = dispatched(&env, &engagement).await;
+        if !already_left {
+            let sent = env.relay().dispatch_assignment(&row, &engagement).await;
+            assert!(matches!(sent, Err(SendFailure::Pending(_))), "{sent:?}");
+        }
+        sweep(&env).await;
+        assert_eq!(dispatched(&env, &engagement).await, before, "{case}");
+        if already_left {
+            let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+            assert_eq!(after.state, State::Sent, "{case}");
+            assert_eq!(after.approval_request_id, None, "{case}");
+        } else {
+            approve(&env, &card_of(&env, &row.id)).await;
+            assert_eq!(dispatched(&env, &engagement).await, before + 1, "{case}");
+        }
+    }
+}
+
+/// Charged 23 hours ago and delivered now, it counts for 24 hours from now.
+#[tokio::test]
+async fn a_late_delivery_counts_from_when_it_went() {
+    let env = env().await;
+    let (engagement, _) = standing(&env, 1).await;
+    let row = held(&env, &engagement, false);
+    env.state.outbound.execute_for_test(&format!(
+        "UPDATE standing_text_charges SET charged_at = {0}; \
+         UPDATE outbound SET created_at = {0} WHERE id = '{1}'",
+        now() - 23 * 3600,
+        row.id
+    ));
+    sweep(&env).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent, "{after:?}");
+    let later = env
+        .state
+        .outbound
+        .standing(&engagement.participant_id, now() + 2 * 3600)
+        .unwrap()
+        .unwrap();
+    assert_eq!(later.used_24h, 1);
+}
+
+/// A build that let an identical request with an input or a basis commit go
+/// again stopped before the mailbox had it: this one asks the owner, once.
+/// One the mailbox already had is kept.
+#[tokio::test]
+async fn an_older_builds_undelivered_attachment_asks() {
+    for (on_its_way, already_left) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("on its way: {on_its_way}, already left: {already_left}");
+        let env = env().await;
+        let (pid, token) = env.participant("dots");
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let payload = Payload::Assignment {
+            objective: "Look at this".into(),
+            acceptance_criteria: vec!["Answers it".into()],
+            basis_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            inputs: vec![],
+            brief: None,
+        };
+        let first = ask(&env, &engagement, payload).await;
+        approve(&env, &first).await;
+        finish(&env, &token, &first).await;
+        let repeat = Row {
+            id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+            state: State::AwaitingApproval,
+            approval_request_id: None,
+            request_id: None,
+            approval_reason: None,
+            card_body: None,
+            dispatch_id: Some("repeat".into()),
+            ..row(&env, &first)
+        };
+        env.state.outbound.insert(&repeat).unwrap();
+        if on_its_way {
+            mark_dispatching(&env, &repeat.id);
+        }
+        if already_left {
+            env.relay()
+                .dispatch_assignment(&repeat, &engagement)
+                .await
+                .unwrap();
+        }
+        let before = dispatched(&env, &engagement).await;
+        sweep(&env).await;
+        assert_eq!(dispatched(&env, &engagement).await, before, "{case}");
+        if already_left {
+            let after = env.state.outbound.get(&repeat.id).unwrap().unwrap();
+            assert_eq!(after.state, State::Sent, "{case}");
+            assert_eq!(after.approval_request_id, None, "{case}");
+        } else {
+            approve(&env, &card_of(&env, &repeat.id)).await;
+            assert_eq!(dispatched(&env, &engagement).await, before + 1, "{case}");
+        }
+    }
+}
+
 /// The very last check, in the function that writes to the mailbox: it ended
 /// after every earlier one, or can no longer be read.
 #[tokio::test]
@@ -1169,6 +1340,147 @@ async fn the_mailbox_write_itself_checks_again() {
             card_of(&env, &row.id);
         }
     }
+}
+
+/// A delivery is being written when the setting runs out, and a sweep that
+/// read the row before the delivery took it up works on it too: it went once,
+/// without a card, and is not taken for a text the owner approved.
+#[tokio::test]
+async fn a_sweep_leaves_alone_what_is_being_written_to_the_mailbox() {
+    let env = env().await;
+    let (engagement, token) = standing(&env, 5).await;
+    let row = held(&env, &engagement, false);
+    let before = dispatched(&env, &engagement).await;
+    let (sender, sweeper) = (env.relay(), env.relay());
+    let writes = env.state.outbound.write_gate.lock().await;
+    let mut sending = Box::pin(sender.recover_unlinked(&row));
+    let state = || env.state.outbound.get(&row.id).unwrap().unwrap().state;
+    while state() != State::Sending {
+        let wait = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, &mut sending).await.is_err());
+    }
+    run_out(&env);
+    let mut sweeping = Box::pin(sweeper.recover_unlinked(&row));
+    let wait = std::time::Duration::from_millis(200);
+    let swept = tokio::time::timeout(wait, &mut sweeping).await.is_ok();
+    assert_eq!(state(), State::Sending, "the sweep changed the row");
+    drop(writes);
+    sending.await;
+    if !swept {
+        sweeping.await;
+    }
+    sweep(&env).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent);
+    assert_eq!((after.card_body, after.approval_request_id), (None, None));
+    assert_eq!(dispatched(&env, &engagement).await, before + 1);
+    finish(&env, &token, &json!({"outbound_id": row.id})).await;
+    let again = ask(&env, &engagement, row.payload.clone()).await;
+    assert_eq!(again["state"], "awaiting_approval", "{again}");
+}
+
+/// Each way of sending read the row before the lock, and it was made to ask
+/// the owner meanwhile: nothing goes out from the older copy.
+#[tokio::test]
+async fn an_older_copy_of_a_row_that_asks_now_sends_nothing() {
+    for on_its_way in [false, true] {
+        let env = env().await;
+        let (engagement, _) = standing(&env, 5).await;
+        let row = held(&env, &engagement, on_its_way);
+        let before = dispatched(&env, &engagement).await;
+        let relay = env.relay();
+        let lock = super::super::SENDING.lock().await;
+        let mut sending: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> =
+            if on_its_way {
+                Box::pin(relay.recover_dispatching())
+            } else {
+                Box::pin(async {
+                    let sent = relay.execute(&row, &super::super::Blocked::default()).await;
+                    assert!(matches!(sent, Err(SendFailure::Pending(_))), "{sent:?}");
+                })
+            };
+        let wait = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, &mut sending).await.is_err());
+        assert!(relay
+            .ask_instead(&row, &engagement, super::super::STANDING_ENDED)
+            .unwrap());
+        drop(lock);
+        sending.await;
+        assert_eq!(dispatched(&env, &engagement).await, before);
+        sweep(&env).await;
+        card_of(&env, &row.id);
+    }
+}
+
+/// Turning it off makes cards of what was not sent, before any sweep: a
+/// released build started next finds nothing it would send by itself. What
+/// has left stays, and another participant's is untouched.
+#[tokio::test]
+async fn turning_it_off_makes_cards_of_what_was_not_sent() {
+    for on_its_way in [false, true] {
+        let env = env().await;
+        let (engagement, token) = standing(&env, 5).await;
+        let pid = engagement.participant_id.clone();
+        let end = format!("/api/external/participants/{pid}/end-standing-text");
+        let (other, other_token) = env.participant("muse");
+        turn_on(&env, &other, 5);
+        let others = opened(&env, &other, &other_token, "work-2").await;
+        let left = held(&env, &engagement, on_its_way);
+        env.relay()
+            .dispatch_assignment(&left, &engagement)
+            .await
+            .unwrap();
+        let unsent = held(&env, &engagement, on_its_way);
+        let others = held(&env, &others, on_its_way);
+        let before = dispatched(&env, &engagement).await;
+        let (status, reply) = env.post(&end, TOKEN, &json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply, json!({"ended": pid, "unsent_left": 0}));
+        let card = card_of(&env, &unsent.id);
+        let stored = |id: &str| env.state.outbound.get(id).unwrap().unwrap();
+        assert!(stored(&unsent.id).card_body.is_some());
+        assert_eq!(used(&env, &pid), 2, "both still count");
+        for same in [&left, &others] {
+            assert_eq!(stored(&same.id).state, same.state);
+            assert_eq!(stored(&same.id).card_body, None);
+        }
+        sweep(&env).await;
+        assert_eq!(stored(&left.id).state, State::Sent);
+        assert_eq!(dispatched(&env, &engagement).await, before);
+        finish(&env, &token, &json!({"outbound_id": left.id})).await;
+        approve(&env, &card).await;
+        assert_eq!(dispatched(&env, &engagement).await, before + 1);
+    }
+}
+
+/// What it could not turn into a card is said, not passed over; one whose
+/// engagement is closed is refused, and is not left.
+#[tokio::test]
+async fn turning_it_off_says_what_it_could_not_make_ask() {
+    let env = env().await;
+    let (engagement, _) = standing(&env, 5).await;
+    let pid = engagement.participant_id.clone();
+    let end = format!("/api/external/participants/{pid}/end-standing-text");
+    let (damaged, closed) = (
+        held(&env, &engagement, false),
+        held(&env, &engagement, true),
+    );
+    let store = &env.state.outbound;
+    store.execute_for_test(&format!(
+        "UPDATE outbound SET payload = 'x' WHERE id = '{}'",
+        damaged.id
+    ));
+    let path = format!("/api/external/engagements/{}/revoke", engagement.id);
+    let (status, _) = env.post(&path, TOKEN, &json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reply) = env.post(&end, TOKEN, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply, json!({"ended": pid, "unsent_left": 1}));
+    let closed = store.get(&closed.id).unwrap().unwrap();
+    assert_eq!((closed.state, closed.card_body), (State::Refused, None));
+    store.execute_for_test("ALTER TABLE outbound RENAME TO gone");
+    let (_, reply) = env.post(&end, TOKEN, &json!({})).await;
+    assert_eq!(reply, json!({"ended": pid, "unsent_left": null}));
 }
 
 /// The mailbox already had it when the process stopped: it is recorded as
@@ -1209,11 +1521,12 @@ async fn new_text_asks_right_after_it_ends() {
                 assert_eq!(sent["state"], "sent", "{sent}");
                 finish(&env, &token, &sent).await;
             }
-            _ => env
-                .relay()
-                .end_standing_text(&engagement.participant_id)
-                .await
-                .unwrap(),
+            _ => {
+                env.relay()
+                    .end_standing_text(&engagement.participant_id)
+                    .await
+                    .unwrap();
+            }
         }
         let asked = ask(&env, &engagement, text("After")).await;
         assert_eq!(asked["state"], "awaiting_approval", "{ending}: {asked}");
@@ -1240,7 +1553,7 @@ async fn the_token_and_the_session_turn_it_off_and_a_device_does_not() {
         for _ in 0..2 {
             let (status, reply) = call(&env, "POST", &end, &headers, &json!({})).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
-            assert_eq!(reply, json!({"ended": pid}));
+            assert_eq!(reply, json!({"ended": pid, "unsent_left": 0}));
             let now = env.state.outbound.standing(&pid, now()).unwrap().unwrap();
             assert!(!now.enabled);
         }

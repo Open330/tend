@@ -561,11 +561,15 @@ async fn the_first_send_waits_for_approval_then_the_fixed_set_goes_directly() {
         .unwrap();
     assert_eq!(events.events.len(), 1);
 
-    // A later send within the fixed set goes directly.
+    // The same one again asks again: it carries a repository.
     let (status, receipt) = env.assign(&engagement.id, repo).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
-    assert_eq!(receipt["state"], "sent", "{receipt}");
-    assert!(receipt["approval_request_id"].is_null());
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
 
     // An input outside the fixed set waits again.
     let (status, receipt) = env
@@ -1973,7 +1977,7 @@ async fn a_changed_objective_needs_approval_even_with_the_same_inputs() {
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
     // First send: approved, which fixes the inputs AND records this payload.
     env.sent_assignment(&engagement.id).await;
-    // Same inputs, same objective: goes straight out (payload already approved).
+    // Same inputs, same objective: a repository asks every time.
     let (status, again) = env
         .assign(
             &engagement.id,
@@ -1982,8 +1986,8 @@ async fn a_changed_objective_needs_approval_even_with_the_same_inputs() {
         .await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(
-        again["state"], "sent",
-        "an identical payload needs no approval"
+        again["state"], "awaiting_approval",
+        "an identical payload with an input asks again"
     );
     // Same inputs but a DIFFERENT objective: the assign helper fixes the
     // objective, so change it via a direct relay propose with the same input.
@@ -4887,11 +4891,11 @@ async fn an_assignment_interrupted_around_its_dispatch_is_sent_exactly_once() {
             .await
             .unwrap();
         assert!(env.state.outbound.dispatching().unwrap().is_empty());
-        // The first send fixed the inputs: the same set now goes directly.
+        // The approval was for that send: the same request asks again.
         let (status, receipt) = env.assign(&engagement.id, repo).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
-        assert_eq!(receipt["state"], "sent", "{receipt}");
-        assert_eq!(events().await, 2);
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        assert_eq!(events().await, 1);
     }
 }
 

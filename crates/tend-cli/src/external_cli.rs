@@ -98,15 +98,16 @@ enum ExternalCmd {
         engagement: String,
     },
     /// Turn off sending text questions to a participant without asking: new
-    /// text asks you again (a request identical to one you approved still
-    /// does not). Turning it on takes the dashboard, signed in in a browser.
+    /// text asks you again (a text-only request identical to one you
+    /// approved still does not). Turning it on takes the dashboard, signed in in a browser.
     EndStandingText {
         /// The participant's id or name.
         who: String,
     },
     /// Send an assignment to an engagement's participant. The engagement's
-    /// first send, and any input outside its fixed input set, waits for
-    /// your approval in the decision queue (it shows the exact payload).
+    /// first send, new text, and anything with an input or a basis commit
+    /// wait for your approval in the decision queue (it shows the exact
+    /// payload).
     Assign {
         /// The engagement id (`tend external engagements`).
         #[arg(long)]
@@ -597,8 +598,13 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
 async fn end_standing_text(cfg: &Config, who: &str) -> Result<()> {
     let id = participant_id(cfg, who).await?;
     let path = format!("/api/external/participants/{id}/end-standing-text");
-    call(cfg, reqwest::Method::POST, &path, None).await?;
+    let value = call(cfg, reqwest::Method::POST, &path, None).await?;
     println!("new text to {id} asks you again");
+    if value["unsent_left"].as_u64() != Some(0) {
+        println!(
+            "some text not sent yet could not be made into an approval card; Tend still asks before it goes, but run this again before you go back to an older version"
+        );
+    }
     Ok(())
 }
 
