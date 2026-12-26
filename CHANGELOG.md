@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - On a Mac, the status pass of tendd no longer stands still when one `ps` does. Now and then a `ps` that normally takes a tenth of a second did not answer for minutes, and until it did closed panes stayed listed and stuck agents were not noticed. That pass now gives up after 10 seconds, goes on with everything else and tries again on its next pass. While it cannot read the processes, agents keep the process details they had; a `ps` that failed used to clear them.
 - A read-only request whose recipient stopped before it was shown any of it, and about which nobody was asked, no longer stays open for good. It expires after `[collaboration] expire_queued_after` (7 days by default), like any other request nobody took, and its sender sees it as expired. A request that may edit, one a person was asked about, one its recipient may have seen, and one whose recipient hit a limit or an error are left as they were.
+- When Tend tells ChatGPT or another remote app to continue a session with `send_followup`, it now also says what to do if the app does not have that tool: the app holds an old tool list, and refreshing Tend's tools in its settings brings it. Before, the app could only report that it was stuck.
 
 ## [0.10.89] - 2026-12-26
 
