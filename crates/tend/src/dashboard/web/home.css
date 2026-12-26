@@ -279,13 +279,6 @@ a.chip-e { color: var(--accent); background: color-mix(in srgb, var(--accent) 12
   width: 100%; border: 1px solid var(--input-border); border-radius: var(--panel-radius); background: var(--input-background);
   padding: 6px 8px; resize: vertical; min-height: 30px; font-size: var(--size-body); color: var(--text);
 }
-/* What approving an external participant's first send may also allow. */
-.text-allowance { display: grid; gap: 6px; padding: 8px 10px; border-radius: var(--inset-radius); background: var(--inset); border: 1px solid var(--inset-border); font-size: var(--size-detail); }
-.text-allowance .line { display: flex; gap: 8px; align-items: flex-start; }
-.text-allowance div.line { align-items: center; padding-left: 22px; }
-.text-allowance input[type="checkbox"] { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--accent); }
-.text-allowance .count { width: 5em; min-height: 0; padding: 3px 6px; }
-.text-allowance .sub { margin: 0; padding-left: 22px; color: var(--text-secondary); }
 .composer textarea:focus, dialog input:focus, dialog textarea:focus { outline: none; border-color: var(--accent); }
 .result { margin: 0; font-size: var(--size-meta); display: flex; gap: 5px; align-items: center; }
 .result.error { color: var(--red); }
@@ -698,11 +691,13 @@ dialog.share-dialog .share-message:empty { display: none; }
 .access-external, .access-devices { display: grid; gap: 8px; }
 .access-external .share-row, .access-devices .share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .access-external .share-row p, .access-devices .share-row p { flex: 1 1 220px; min-width: 0; }
+.access-standing { display: grid; gap: 6px; }
+.access-standing .share-row p { color: var(--text-secondary); font-size: var(--size-detail); }
 .access-external-engagements { display: grid; gap: 6px; }
 .access-external-engagements .line-buttons { display: inline-flex; gap: 6px; margin-left: 6px; vertical-align: middle; }
 .access-external-engagements li > p { margin-top: 2px; color: var(--text-secondary); font-size: var(--size-detail); }
 .access-external-engagements form { margin-top: 6px; }
-dialog.share-dialog :is(.access-open-engagement, .access-assign-external) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
+dialog.share-dialog :is(.access-open-engagement, .access-assign-external, .access-standing-text) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 /* Access ▸ Connect ChatGPT or Claude (remote MCP). */
 dialog.share-dialog .access-assistant { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 dialog.share-dialog .access-assistant[hidden] { display: none; }

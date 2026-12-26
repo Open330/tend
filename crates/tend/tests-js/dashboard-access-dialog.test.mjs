@@ -36,6 +36,7 @@ class Element {
   reset() {}
   remove() {}
   showModal() {}
+  focus() {}
 }
 
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
@@ -66,14 +67,16 @@ async function open(t, external) {
   const answers = {
     "/api/devices": { devices: [] },
     "/api/works": { works: [] },
-    "/api/external/participants": { participants: [{ id: "external_dots", name: "dots", kind: "agent", client: "c1", created_at: 40 }] },
+    "/api/external/participants": { participants: [{ id: "external_dots", name: "dots", kind: "agent", client: "c1", created_at: 40, standing_text: external.standing_text ?? null }], ...external.top },
     "/api/external/outbound": { outbound: external.outbound || [] },
-    "/api/external/engagements": external.engagements,
+    "/api/external/engagements": external.engagements ?? { engagements: [engagement()] },
   };
-  openAccessManager(async (path, { method }) => {
-    calls.push(`${method} ${path}`);
+  openAccessManager(async (path, { method, body }) => {
+    calls.push(`${method} ${path}${body ? ` ${body}` : ""}`);
+    if (method === "POST" && external.refuse) throw new Error(external.refuse);
     if (method === "GET") {
       assert.ok(path in answers, path);
+      if (answers[path] === "unreadable") throw new Error("503");
       return answers[path];
     }
     return {};
@@ -84,48 +87,72 @@ async function open(t, external) {
     calls,
     list,
     message: dialog.querySelector(".share-message"),
-    end: list.all("button").find((button) => button.textContent === words.externalTextAllowanceEnd),
+    form: dialog.querySelector(".access-standing-text"),
+    button: (text) => list.all("button").find((button) => button.textContent === text),
   };
 }
 
-const engagement = (text_allowance) => ({
+const engagement = () => ({
   id: "eng_1", participant_id: "external_dots", workspace_id: "ws", work_id: "w1", actions: ["text_result"],
-  input_level: "repo", expires_at: Math.floor(Date.now() / 1000) + 3600, ...(text_allowance ? { text_allowance } : {}),
+  input_level: "repo", expires_at: Math.floor(Date.now() / 1000) + 3600,
 });
 
-test("the loaded list shows the participants, their text allowance and its end", async (t) => {
-  const { list, message, end, calls } = await open(t, { engagements: { engagements: [engagement({ granted: 10, remaining: 7 })] } });
+const said = words.externalStanding;
+const on = { enabled: true, expires_at: new Date(Date.now() + 86_400_000).toISOString(), daily_limit: 10, used_24h: 3 };
+const signedIn = { can_enable_standing_text: true };
+
+test("the signed-in owner turns text-only questions without asking on from the participant's row", async (t) => {
+  const { list, message, form, button, calls } = await open(t, { top: signedIn });
   assert.equal(message.textContent, "");
   assert.match(list.textContent, /^dots/);
-  assert.ok(list.textContent.includes(words.externalTextAllowance(7, 10)));
-  await end.click();
-  assert.ok(calls.includes("POST /api/external/engagements/eng_1/end-text-allowance"));
-  assert.equal(message.textContent, words.externalTextAllowanceEnded);
+  assert.ok(list.textContent.includes(said.off));
+  assert.ok(!list.textContent.includes(said.signIn));
+  assert.equal(button(said.turnOff), undefined);
+  button(said.turnOn).click();
+  assert.equal(form.hidden, false);
+  assert.equal(form.querySelector(".access-standing-to").textContent, said.title("dots"));
+  assert.ok(!calls.some((call) => call.startsWith("POST")), "opening the form turns nothing on");
+  form.elements.days.value = "7";
+  form.elements.limit.value = "5";
+  await form.listeners.submit({ preventDefault() {} });
+  assert.ok(calls.includes('POST /api/external/participants/external_dots/standing-text {"days":7,"daily_limit":5}'));
+  assert.equal(message.textContent, said.turnedOn);
+  assert.equal(form.hidden, true);
 });
 
-test("a used-up allowance can be ended while a request sent under it is waiting", async (t) => {
-  const { list, message, end } = await open(t, {
-    engagements: { engagements: [engagement({ granted: 1, remaining: 0 })] },
-    outbound: [{
-      id: "xo_1", engagement_id: "eng_1", state: "awaiting_approval", created_at: 1,
-      payload: { type: "assignment", objective: "Same words" }, text_allowance: { granted: 1, remaining: 0 },
-    }],
-  });
-  assert.equal(message.textContent, "");
-  assert.ok(list.textContent.includes(words.externalTextAllowance(0, 1)));
-  assert.ok(end);
+test("one press turns it off, with the dashboard token too, which cannot turn it on", async (t) => {
+  const { list, message, button, calls } = await open(t, { standing_text: on, top: { can_enable_standing_text: false } });
+  assert.match(list.textContent, /3 of 10 used in the last 24 hours/);
+  assert.equal(button(said.turnOn), undefined);
+  assert.equal(button(said.change), undefined);
+  assert.ok(list.textContent.includes(said.signIn));
+  await button(said.turnOff).click();
+  assert.ok(calls.includes("POST /api/external/participants/external_dots/end-standing-text"));
+  assert.equal(message.textContent, said.turnedOff);
 });
 
-test("an allowance that cannot be read is said, with the participants still listed", async (t) => {
-  const { list, message, end } = await open(t, { engagements: { engagements: [engagement()], text_allowances_unavailable: true } });
+test("a refused change says so and keeps the form", async (t) => {
+  const { message, form, button } = await open(t, { standing_text: on, top: signedIn, refuse: "not allowed" });
+  button(said.change).click();
+  assert.equal(form.elements.limit.value, "10");
+  await form.listeners.submit({ preventDefault() {} });
+  assert.equal(message.textContent, "not allowed");
+  assert.equal(form.hidden, false);
+  await button(said.turnOff).click();
+  assert.equal(message.textContent, "not allowed", "a failed turn-off is not called done");
+});
+
+test("a setting that cannot be read is said, with the participants still listed", async (t) => {
+  const { list, message, button } = await open(t, { top: { ...signedIn, standing_text_unavailable: true } });
   assert.equal(message.textContent, "");
   assert.match(list.textContent, /^dots/);
-  assert.ok(list.textContent.includes(words.externalTextAllowanceUnavailable));
-  assert.equal(end, undefined);
+  assert.ok(list.textContent.includes(said.unavailable));
+  assert.ok(button(said.turnOff));
+  assert.equal(button(said.turnOn), undefined);
 });
 
 test("engagements that cannot be read leave the participants listed", async (t) => {
-  const { list, message } = await open(t, { engagements: null });
+  const { list, message } = await open(t, { engagements: "unreadable" });
   assert.equal(message.textContent, "");
   assert.match(list.textContent, /^dots/);
 });

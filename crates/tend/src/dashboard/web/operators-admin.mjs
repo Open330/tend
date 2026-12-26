@@ -90,7 +90,7 @@ export function devicePairing(request) {
 /// `null` when the engagements could not be read (`engagements` is null): "no
 /// open engagements" is said only when that is known. Every field here is
 /// shown as text, never as HTML.
-export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000, allowancesUnreadable = false) {
+export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000) {
   const deviceNames = new Map(devices.map((device) => [device.id, device.name]));
   const rank = { live: 0, device_removed: 1, revoked: 2 };
   return participants
@@ -101,7 +101,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       const open = state === "revoked" ? [] : engagements === null ? null : engagements
         .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
         .sort((a, b) => a.expires_at - b.expires_at)
-        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at, textAllowance: allowancesUnreadable ? { unreadable: true } : e.text_allowance && !e.text_allowance.ended_at ? e.text_allowance : null }));
+        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at }));
       return {
         id: participant.id,
         name: participant.name,
@@ -111,6 +111,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
         createdAt: participant.created_at,
         device: participant.device ? deviceNames.get(participant.device) ?? participant.device : null,
         engagements: open,
+        standingText: participant.standing_text ?? null,
       };
     })
     .sort((a, b) => rank[a.state] - rank[b.state] || b.createdAt - a.createdAt);
@@ -183,24 +184,43 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
     .slice(0, limit)
     .map((row) => {
       const status = sendStatus(row);
-      // Sent under the owner's text allowance: said on the request itself.
-      const unasked = status === "sent" && row.text_allowance;
-      return words.externalAssignment(row.payload.objective, unasked
-        ? words.externalUnasked(row.text_allowance.remaining, row.text_allowance.granted)
-        : words.externalSendStates[status]);
+      // Sent without asking, or why the text check asked: said on the
+      // request itself.
+      if (status === "sent" && row.unasked) return words.externalAssignment(row.payload.objective, words.externalUnasked);
+      const why = status === "awaiting_approval" ? askReason(row.ask_findings, words) : null;
+      const state = words.externalSendStates[status];
+      return words.externalAssignment(row.payload.objective, why ? words.externalAsksBecause(state, why) : state);
     });
 }
 
-/// What an open engagement says about its text allowance, and whether there is
-/// anything to end: units left, or a send under it not on its way yet (one
-/// may be when the requests could not be read). `null` when it says nothing.
-export function textAllowanceState(engagement, rows, words) {
-  const allowance = engagement.textAllowance;
-  if (!allowance) return null;
-  if (allowance.unreadable) return { text: words.externalTextAllowanceUnavailable, canEnd: false };
-  const pending = !rows || rows.some((row) => row.engagement_id === engagement.id && row.text_allowance && sendStatus(row) === "queued");
-  if (!allowance.remaining && !pending) return null;
-  return { text: words.externalTextAllowance(allowance.remaining, allowance.granted), canEnd: true };
+/// Why the text check sent a question to the owner, from `ask_findings`: the
+/// kinds it found, never the text. `null` when it did not.
+export function askReason(findings, words) {
+  if (!findings?.length) return null;
+  if (findings.includes("check_failed")) return words.externalCheckFailed;
+  const kinds = findings.map((kind) => (Object.hasOwn(words.externalFindingKinds, kind) ? words.externalFindingKinds[kind] : words.externalFindingOther));
+  return words.externalFindings([...new Set(kinds)]);
+}
+
+/// The most the owner may pick for a participant's standing text setting; the
+/// server refuses more (`external_work/store/standing.rs`).
+export const STANDING_MAX = { days: 30, limit: 25 };
+
+/// What a participant's row says about text-only questions going out without
+/// asking, from `standing_text` in `GET /api/external/participants`, and what
+/// can be done there. Off, expired and unreadable are told apart, and an
+/// unreadable one can still be turned off. Turning it on is for a live
+/// participant and the owner's own sign-in (`canEnable`).
+export function standingTextState(participant, { unavailable = false, canEnable = false, now = Date.now() } = {}, words, when) {
+  const said = words.externalStanding;
+  const setting = participant.standingText;
+  if (unavailable) return { text: said.unavailable, on: false, canEnd: true, canSet: false };
+  const until = setting?.enabled ? Date.parse(setting.expires_at) : NaN;
+  const on = until > now;
+  const text = on
+    ? said.on(when(until / 1000), setting.used_24h, setting.daily_limit)
+    : Number.isNaN(until) ? said.off : said.ended(when(until / 1000));
+  return { text, on, canEnd: on, canSet: participant.state === "live" && canEnable };
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -324,6 +344,16 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       <label class="access-assign-files">${words.externalAskFiles}<textarea name="files" rows="2" placeholder="src/parser.rs:120-180"></textarea></label>
       <div class="access-approve-buttons"><button type="submit" class="primary">${words.externalAskSubmit}</button> <button type="button" class="access-assign-cancel">${words.pairCancel}</button></div>
     </form>
+    <form class="access-standing-text" hidden>
+      <h4 class="access-standing-to"></h4>
+      <p>${words.externalStanding.covers}</p>
+      <p>${words.externalStanding.check}</p>
+      <p>${words.externalStanding.limits}</p>
+      <label>${words.externalStanding.days(STANDING_MAX.days)}<input name="days" type="number" min="1" max="${STANDING_MAX.days}" step="1" value="7" required></label>
+      <label>${words.externalStanding.limit(STANDING_MAX.limit)}<input name="limit" type="number" min="1" max="${STANDING_MAX.limit}" step="1" value="10" required></label>
+      <p>${words.externalStanding.record}</p>
+      <div class="access-approve-buttons"><button type="submit" class="primary">${words.externalStanding.submit}</button> <button type="button" class="access-standing-cancel">${words.pairCancel}</button></div>
+    </form>
     <form class="access-link-external" hidden>
       <p>${words.externalLinkTitle}</p>
       <label>${words.externalLinkDevice}<select name="device" required></select></label>
@@ -402,8 +432,11 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const linkForm = dialog.querySelector(".access-link-external");
   const openForm = dialog.querySelector(".access-open-engagement");
   const askForm = dialog.querySelector(".access-assign-external");
-  // The engagement the open question form is for.
+  const standingForm = dialog.querySelector(".access-standing-text");
+  // The engagement the open question form is for, and the participant the
+  // open standing text form is for.
   let asking = null;
+  let setting = null;
   externalSection.hidden = !externals;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
@@ -663,26 +696,58 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     return buttons;
   }
 
-  // What the owner allowed on the engagement's first send, and its end.
-  function textAllowanceLine(engagement, { text, canEnd }) {
-    const line = note(text);
-    if (!canEnd) return line;
-    const end = document.createElement("button");
-    end.type = "button";
-    end.textContent = words.externalTextAllowanceEnd;
-    end.addEventListener("click", async () => {
-      end.disabled = true;
-      try {
-        await request(`/api/external/engagements/${encodeURIComponent(engagement.id)}/end-text-allowance`, { method: "POST" });
-        await refresh();
-        message.textContent = words.externalTextAllowanceEnded;
-      } catch (error) {
-        message.textContent = error.message;
-        end.disabled = false;
-      }
-    });
-    line.append(" ", end);
-    return line;
+  function closeStanding() {
+    setting = null;
+    standingForm.hidden = true;
+    standingForm.reset();
+  }
+
+  // Whether text-only questions to this participant go out without asking:
+  // turning it off is one press, turning it on opens the form that says what
+  // it means.
+  function standingRow(participant, { standing_text_unavailable: unavailable, can_enable_standing_text: canEnable }) {
+    const said = words.externalStanding;
+    const state = standingTextState(participant, { unavailable: unavailable === true, canEnable: canEnable === true }, words, when);
+    const box = document.createElement("div");
+    box.className = "access-standing";
+    const line = row(state.text, null, null);
+    if (state.canSet) {
+      const set = document.createElement("button");
+      set.type = "button";
+      set.textContent = state.on ? said.change : said.turnOn;
+      set.addEventListener("click", () => {
+        standingForm.reset();
+        setting = participant.id;
+        standingForm.querySelector(".access-standing-to").textContent = said.title(participant.name);
+        standingForm.querySelector("button").textContent = state.on ? said.save : said.submit;
+        if (state.on) standingForm.elements.limit.value = String(participant.standingText.daily_limit);
+        box.append(standingForm);
+        standingForm.hidden = false;
+        standingForm.elements.days.focus();
+      });
+      line.append(set);
+    }
+    if (state.canEnd) {
+      const end = document.createElement("button");
+      end.type = "button";
+      end.textContent = said.turnOff;
+      end.addEventListener("click", async () => {
+        end.disabled = true;
+        try {
+          await request(`/api/external/participants/${encodeURIComponent(participant.id)}/end-standing-text`, { method: "POST" });
+          if (setting === participant.id) closeStanding();
+          await refresh();
+          message.textContent = said.turnedOff;
+        } catch (error) {
+          message.textContent = error.message;
+          end.disabled = false;
+        }
+      });
+      line.append(end);
+    }
+    box.append(line);
+    if (setting === participant.id) box.append(standingForm);
+    return box;
   }
 
   // Keeps what the person already picked when the lists are read again.
@@ -699,16 +764,18 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     openForm.hidden = !live.length;
   }
 
-  function renderExternal(participants, engagementData, devices, outbound, works) {
+  function renderExternal(participantData, engagementData, devices, outbound, works) {
+    const participants = participantData?.participants;
     externalList.replaceChildren();
     if (!participants) {
       externalList.append(note(words.externalUnavailable));
       linkForm.hidden = true;
       openForm.hidden = true;
       closeAsk();
+      closeStanding();
       return;
     }
-    const rows = externalParticipantRows(participants, engagementData?.engagements ?? null, devices, undefined, engagementData?.text_allowances_unavailable === true);
+    const rows = externalParticipantRows(participants, engagementData?.engagements ?? null, devices);
     if (!rows.length) externalList.append(note(words.externalNone));
     for (const participant of rows) {
       const details = [
@@ -739,6 +806,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       }
       externalList.append(item);
       if (participant.state === "revoked") continue;
+      externalList.append(standingRow(participant, participantData));
       const list = document.createElement("ul");
       list.className = "access-external-engagements";
       engagementLines(participant, words, when).forEach((text, index) => {
@@ -748,8 +816,6 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
         if (engagement) {
           line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
           if (participant.state === "live") line.append(engagementButtons(participant, engagement, line));
-          const allowance = textAllowanceState(engagement, outbound, words);
-          if (allowance) line.append(textAllowanceLine(engagement, allowance));
           for (const sent of assignmentLines(outbound, engagement.id, words)) line.append(note(sent));
           if (asking?.id === engagement.id) line.append(askForm);
         }
@@ -757,7 +823,10 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       });
       externalList.append(list);
     }
+    // Said once, not on every row.
+    if (participantData.can_enable_standing_text !== true && rows.some((row) => row.state === "live")) externalList.append(note(words.externalStanding.signIn));
     if (asking && !rows.some((row) => row.state === "live" && row.engagements?.some((e) => e.id === asking.id))) closeAsk();
+    if (setting && !(participantData.can_enable_standing_text === true && rows.some((row) => row.state === "live" && row.id === setting))) closeStanding();
     renderOpenForm(rows, works);
     const free = linkableDevices(devices, participants);
     const select = linkForm.elements.device;
@@ -788,7 +857,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       login ? request("/api/operators", { method: "GET" }) : null,
       login ? request("/api/viewers", { method: "GET" }) : null,
       pairing ? request("/api/devices", { method: "GET" }) : null,
-      external("/api/external/participants", "participants"),
+      external("/api/external/participants"),
       external("/api/external/engagements"),
       external("/api/external/outbound", "outbound"),
       external("/api/works", "works"),
@@ -824,6 +893,28 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       });
       await refresh();
       message.textContent = words.externalOpened;
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  standingForm.querySelector(".access-standing-cancel").addEventListener("click", closeStanding);
+  standingForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!setting) return;
+    const button = standingForm.querySelector("button");
+    const { days, limit } = standingForm.elements;
+    button.disabled = true;
+    try {
+      await request(`/api/external/participants/${encodeURIComponent(setting)}/standing-text`, {
+        method: "POST",
+        body: JSON.stringify({ days: Number(days.value), daily_limit: Number(limit.value) }),
+      });
+      closeStanding();
+      await refresh();
+      message.textContent = words.externalStanding.turnedOn;
     } catch (error) {
       message.textContent = error.message;
     } finally {

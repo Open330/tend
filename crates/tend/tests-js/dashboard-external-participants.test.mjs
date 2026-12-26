@@ -2,7 +2,8 @@
 // open engagements only, and which devices can still be linked.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GENERAL_WORK, assignmentInputs, assignmentLines, engagementLines, externalParticipantRows, linkableDevices, openableWorks, parseWork, sendStatus, textAllowanceState } from "../src/dashboard/web/operators-admin.mjs";
+import { readFileSync } from "node:fs";
+import { GENERAL_WORK, askReason, assignmentInputs, assignmentLines, engagementLines, externalParticipantRows, linkableDevices, openableWorks, parseWork, sendStatus, standingTextState } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const now = 1_000_000;
@@ -112,46 +113,64 @@ test("an engagement lists its newest assignments with where each stands", () => 
   }
 });
 
-test("a text allowance and the requests sent under it say so, with how many are left", () => {
-  const text_allowance = { granted: 10, remaining: 7 };
-  const live = { ...engagements[0], text_allowance };
-  const muse = (e) => externalParticipantRows(participants, [e], devices, now).find((r) => r.id === "external_muse").engagements[0];
-  assert.deepEqual(muse(live).textAllowance, text_allowance);
-  assert.equal(muse({ ...live, text_allowance: { granted: 10, remaining: 0, ended_at: 5 } }).textAllowance, null);
-  assert.equal(muse(engagements[0]).textAllowance, null);
-  // Used up: gone from view, unless a send under it can still be stopped.
-  const words = stringsFor("en");
-  const used = { id: "e1", textAllowance: { granted: 10, remaining: 0 } };
-  const waiting = { engagement_id: "e1", state: "awaiting_approval", text_allowance: { granted: 10, remaining: 0 } };
-  assert.equal(textAllowanceState(used, [], words), null);
-  assert.equal(textAllowanceState(used, [{ ...waiting, engagement_id: "e2" }, { ...waiting, state: "sent", request_id: "r" }], words), null);
-  for (const rows of [[waiting], [{ ...waiting, state: "sending" }], null]) {
-    assert.deepEqual(textAllowanceState(used, rows, words), { text: words.externalTextAllowance(0, 10), canEnd: true });
+test("a participant says whether text-only questions go out without asking, and what can be done", () => {
+  const at = Date.parse("2027-01-10T00:00:00Z");
+  const show = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 10);
+  const setting = { enabled: true, expires_at: "2027-01-12T00:00:00Z", daily_limit: 10, used_24h: 3 };
+  const row = (standing_text) => externalParticipantRows([{ ...participants[0], revoked_at: null, device: null, standing_text }], [], [], at / 1000)[0];
+  assert.equal(row(undefined).standingText, null);
+  for (const words of [stringsFor("en"), stringsFor("ko")]) {
+    const said = words.externalStanding;
+    const state = (standing, options = {}, change = {}) => standingTextState({ ...row(standing), ...change }, { canEnable: true, now: at, ...options }, words, show);
+    assert.deepEqual(state(setting), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: true });
+    assert.deepEqual(state(null), { text: said.off, on: false, canEnd: false, canSet: true });
+    assert.deepEqual(state({ ...setting, enabled: false }), { text: said.off, on: false, canEnd: false, canSet: true });
+    // Run out: not said to be on, though the server still has it enabled.
+    assert.deepEqual(state({ ...setting, expires_at: "2027-01-09T00:00:00Z" }), { text: said.ended("2027-01-09"), on: false, canEnd: false, canSet: true });
+    // Unreadable is not "off", and can still be turned off.
+    assert.deepEqual(state(null, { unavailable: true }), { text: said.unavailable, on: false, canEnd: true, canSet: false });
+    // The token, and a participant whose device is gone, can only turn it off.
+    assert.deepEqual(state(setting, { canEnable: false }), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: false });
+    assert.deepEqual(state(setting, {}, { state: "device_removed" }), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: false });
   }
-  assert.equal(textAllowanceState({ id: "e1", textAllowance: text_allowance }, [], words).canEnd, true);
-  // Not readable: said, never shown as "no allowance".
-  for (const said of [words, stringsFor("ko")]) {
-    const unread = externalParticipantRows(participants, engagements, devices, now, true).find((r) => r.id === "external_muse").engagements[0];
-    assert.deepEqual(textAllowanceState(unread, [], said), { text: said.externalTextAllowanceUnavailable, canEnd: false });
-    assert.ok(said.externalTextAllowanceUnavailable);
-  }
-  const row = { engagement_id: "e1", created_at: 1, state: "sent", request_id: "r", payload: { type: "assignment", objective: "job" }, text_allowance };
-  assert.deepEqual(assignmentLines([row], "e1", stringsFor("en")), ["job — sent without asking (7 of 10 left after it)"]);
-  assert.match(assignmentLines([row], "e1", stringsFor("ko"))[0], /묻지 않고 보냄.*10개 중 7개/);
-  // Not on its way yet: not called sent.
-  assert.deepEqual(assignmentLines([{ ...row, request_id: null }], "e1", stringsFor("en")), ["job — queued, not sent yet"]);
 });
 
-test("the text allowance is not said to stop or hold more than it does", () => {
+test("a request says it went without asking, or why the text check asked", () => {
   const en = stringsFor("en"), ko = stringsFor("ko");
-  assert.doesNotMatch(en.externalTextAllowanceEnded, /every request/i);
-  assert.match(en.externalTextAllowanceEnded, /identical to a request you approved/);
-  assert.doesNotMatch(ko.externalTextAllowanceEnded, /모든 요청/);
-  assert.match(ko.externalTextAllowanceEnded, /전에 승인한 요청과 내용이 똑같으면/);
-  assert.match(en.textAllowanceHelp, /pasted into the text/);
-  assert.match(en.textAllowanceHelp, /unless it is identical to one you approved/);
-  assert.match(ko.textAllowanceHelp, /붙여 넣은/);
-  assert.match(ko.textAllowanceHelp, /전에 승인한 요청과 똑같지 않으면/);
+  const row = { engagement_id: "e1", created_at: 1, state: "sent", request_id: "r", approval_request_id: "a", payload: { type: "assignment", objective: "job" } };
+  assert.deepEqual(assignmentLines([{ ...row, unasked: true }], "e1", en), ["job — sent without asking you"]);
+  // Not on its way yet: not called sent.
+  assert.deepEqual(assignmentLines([{ ...row, unasked: true, request_id: null }], "e1", en), ["job — queued, not sent yet"]);
+  const waiting = { ...row, state: "awaiting_approval" };
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: ["secret", "email"] }], "e1", en),
+    ["job — waiting for your approval in Home (it looks like it has a password, key or token; an email address or account)"]);
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: ["check_failed"] }], "e1", ko), ["job — 홈에서 승인 대기 (글을 검사하지 못함)"]);
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: [] }], "e1", en), ["job — waiting for your approval in Home"]);
+  // A kind this page does not know, even one named like an object's own.
+  assert.equal(askReason(["constructor", "later_kind"], en), "it looks like it has something the text check stops");
+});
+
+test("the page names every kind the text check finds and says its limits in its own words", () => {
+  const source = readFileSync(new URL("../src/external_text_check.rs", import.meta.url), "utf8");
+  const limits = source.match(/pub const LIMITS: &str = "([^"]*)"/)[1].replace(/\\\n\s*/g, "");
+  assert.equal(stringsFor("en").externalStanding.limits, limits);
+  const kinds = [...source.matchAll(/^\s+Self::(\w+) => "([^"]*)",$/gm)];
+  assert.equal(kinds.length, 11);
+  const key = (name) => name.replace(/(?!^)[A-Z]/g, (c) => `_${c}`).toLowerCase();
+  assert.deepEqual(stringsFor("en").externalFindingKinds, Object.fromEntries(kinds.map(([, name, label]) => [key(name), label])));
+  assert.deepEqual(Object.keys(stringsFor("ko").externalFindingKinds).sort(), kinds.map(([, name]) => key(name)).sort());
+});
+
+test("the standing setting is not said to stop, hold or guarantee more than it does", () => {
+  const en = stringsFor("en").externalStanding, ko = stringsFor("ko").externalStanding;
+  assert.match(en.turnedOff, /identical to a request you approved/);
+  assert.match(ko.turnedOff, /전에 승인한 요청과 내용이 똑같으면/);
+  assert.match(en.covers, /before you see it, and cannot be taken back/);
+  assert.match(ko.covers, /내가 보기 전에 나가고, 나간 글은 되돌릴 수 없습니다/);
+  assert.match(ko.limits, /알아내지 못합니다/);
+  for (const said of [en, ko]) {
+    assert.doesNotMatch(Object.values(said).map(String).join(" "), /\bsafe|안전|every request|모든 요청/i);
+  }
 });
 
 test("a request is called sent, or waiting for you, only when it is", () => {
