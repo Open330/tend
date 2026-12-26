@@ -7665,8 +7665,56 @@ async fn a_report_entry_without_field_names_is_refused() {
     assert!(request.reply.is_none());
 }
 
-/// Whatever a client puts in a logged argument or a tool name, only what Tend
-/// itself issued is in the line.
+/// A paired device's refused call to a tool it does not have keeps neither the
+/// name nor the arguments, linked or not; its own tools' ids are still logged.
+#[tokio::test]
+async fn a_devices_unknown_tool_call_audits_no_caller_text() {
+    let (env, log) = audited_env().await;
+    let device = device_token(&env).await;
+    let device_id = env.state.devices.list()[0].id.clone();
+    let secret = format!("tex_{}", "0123456789abcdef".repeat(4));
+    let args = json!({"id": secret, "host": secret, "session_id": secret, "project": secret,
+        "pipeline": secret, "idempotency_key": secret, "key": secret});
+    let refused = async |tool: &str| {
+        let (error, is_error) = env.tool(&device, tool, args.clone()).await;
+        assert!(is_error, "{tool}");
+        assert_eq!(error["message"], "unknown tool", "{tool}");
+        let line = tool_lines(&log).pop().unwrap();
+        assert_eq!(line["tool"], "<unknown>", "{line}");
+        assert_eq!(line["target"], json!({}), "{line}");
+        assert_eq!(line["reason"], "unknown_tool");
+        assert_eq!(line["account"]["device"], device_id.as_str());
+    };
+    // Not linked: every ext_* tool is unknown to it.
+    for tool in ["ext_submit", "ext_PRIVATE_NOTE", "PRIVATE_NOTE", &secret] {
+        refused(tool).await;
+    }
+    let (status, linked) = env
+        .post(
+            "/api/external/participants/link",
+            TOKEN,
+            &json!({"device": device_id, "name": "muse"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    for tool in ["ext_PRIVATE_NOTE", "PRIVATE_NOTE", &secret] {
+        refused(tool).await;
+    }
+    let text = serde_json::to_string(&tool_lines(&log)).unwrap();
+    assert!(
+        !text.contains(&secret) && !text.contains("PRIVATE"),
+        "{text}"
+    );
+
+    env.tool(&device, "get_home", json!({"id": "agent:one"}))
+        .await;
+    let line = tool_lines(&log).pop().unwrap();
+    assert_eq!(line["tool"], "get_home");
+    assert_eq!(line["target"]["id"], "agent:one");
+}
+
+/// Whatever a client puts in a logged argument or a tool name, only what
+/// has the shape of Tend's own ids is in the line.
 #[tokio::test]
 async fn the_audit_keeps_issued_ids_and_no_other_argument_value() {
     let (env, log) = audited_env().await;

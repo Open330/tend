@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused `ext_*` call tells the participant what to change, and its `mcp_tool` audit line has a `reason`, a fixed code such as `report_shape` or `not_claimed`. The line had only a status, so a refused submission could not be explained afterwards. The message itself is not recorded: it may quote what was sent.
 
 ### Security
-- The audit line of an `ext_*` call holds only what Tend issued. An id, an idempotency key or a tool name was copied as the participant sent it, so a token or text put there by mistake was kept in `dashboard-decisions.jsonl`. An id is now kept only in the exact form Tend issues, the key only as a short fingerprint, and an unknown tool name as `<unknown>`.
+- The audit line of an `ext_*` call no longer holds text the participant sent. An id, an idempotency key or a tool name was copied as the participant sent it, so a token or text put there by mistake was kept in `dashboard-decisions.jsonl`. An id is now kept only if it matches the format of Tend's ids, the key only as a short fingerprint, and an unknown tool name as `<unknown>`. A paired device's call to an unknown tool, or to an `ext_*` tool it is not linked for, is recorded the same way, without its arguments.
 
 ## [0.10.90] - 2026-12-27
 

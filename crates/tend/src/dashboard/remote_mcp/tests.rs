@@ -944,7 +944,13 @@ async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
     .await;
     let unknown = rpc(&app, &token, "tools/call", json!({"name": "send_prompt"})).await;
     assert_eq!(unknown.json()["error"]["code"], -32602);
-    let nameless = rpc(&app, &token, "tools/call", json!({})).await;
+    let nameless = rpc(
+        &app,
+        &token,
+        "tools/call",
+        json!({"arguments": {"id": "SECRET-REQUEST-BODY"}}),
+    )
+    .await;
     assert_eq!(nameless.json()["error"]["code"], -32602);
 
     let text = std::fs::read_to_string(&log).unwrap();
@@ -963,9 +969,10 @@ async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
     assert_eq!(lines[0]["target"]["project"], "/p");
     assert_eq!(lines[0]["target"]["pipeline"], "x");
     assert_eq!(lines[0]["target"]["idempotency_key"], key.as_str());
-    assert_eq!(lines[1]["tool"], "send_prompt");
+    assert_eq!(lines[1]["tool"], "<unknown>");
     assert_eq!(lines[1]["status"], 404);
     assert!(lines[2]["tool"].is_null());
+    assert_eq!(lines[2]["target"], json!({}));
     assert_eq!(lines[2]["status"], 400);
     // The client reference is the one the approval and issuance lines name.
     let issued = text

@@ -940,7 +940,9 @@ fn target(args: &Value) -> Value {
 }
 
 /// One `mcp_tool` audit line: the device and its client, who approved it,
-/// the tool (as named, bounded), the target identifiers and the status.
+/// the tool, the target identifiers and the status. A name that is no device
+/// tool (an `ext_*` one from a device that is not linked included) is the
+/// caller's text, and so is whatever came with it: neither is kept.
 async fn audit_call(
     state: &AppState,
     device: &DeviceAuth,
@@ -949,19 +951,15 @@ async fn audit_call(
     status: StatusCode,
     reason: Option<&'static str>,
 ) {
-    let tool = tool.map(|name| {
-        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            name.to_owned()
-        } else {
-            "<invalid>".to_owned()
-        }
-    });
+    let known = tool.and_then(|name| TOOLS.iter().find(|known| known.name == name));
+    let shown = tool.map(|_| known.map_or("<unknown>", |known| known.name));
+    let named = known.map_or_else(|| json!({}), |_| target(args));
     let mut entry = json!({
         "by": devices::Device::label(&device.name, &device.id),
         "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
         "client": device.client,
-        "scope": device.scope, "action": "mcp_tool", "tool": tool,
-        "target": target(args), "status": status.as_u16(),
+        "scope": device.scope, "action": "mcp_tool", "tool": shown,
+        "target": named, "status": status.as_u16(),
     });
     if let Some(reason) = reason {
         entry["reason"] = json!(reason);
