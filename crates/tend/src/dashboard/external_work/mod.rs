@@ -1808,10 +1808,12 @@ impl Relay {
             let _sending = SENDING.lock().await;
             let mut done = row.clone();
             match self.redispatch(&row).await {
-                Ok(request_id) => {
+                Ok(Some(request_id)) => {
                     done.request_id = Some(request_id);
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
+                // It asks the owner now; its card is made with the others.
+                Ok(None) => {}
                 Err(SendFailure::Refused(error)) => {
                     if blocked
                         .hold(
@@ -2167,7 +2169,25 @@ impl Relay {
         Ok(())
     }
 
-    async fn redispatch(&self, row: &Row) -> Result<String, SendFailure> {
+    /// An interrupted direct send about to be written to the mailbox for the
+    /// first time, whose text went out before only under a text allowance
+    /// ([`store::Store::unseen_direct`]): it waits for the owner instead,
+    /// with its card frozen. Whether it does.
+    fn ask_if_unseen(&self, row: &Row, engagement: &Engagement) -> Result<bool, SendFailure> {
+        if !self.store.unseen_direct(row).map_err(pending)? {
+            return Ok(false);
+        }
+        let (proposer, _, _) = assignment_request(row)?;
+        let body = self.card(row, engagement, &proposer, TEXT_CHANGED)?.body;
+        self.check_card_fits(&body)?;
+        self.store
+            .ask_instead(&row.id, TEXT_CHANGED, &body, now_unix())
+            .map_err(pending)?;
+        Ok(true)
+    }
+
+    /// The request `row` went out as, or `None` when it asks the owner now.
+    async fn redispatch(&self, row: &Row) -> Result<Option<String>, SendFailure> {
         let request_id = if let Some(found) = self.committed_dispatch(row).await? {
             found
         } else {
@@ -2182,6 +2202,9 @@ impl Relay {
                 &row.workspace_id,
                 &row.work_id,
             )?;
+            if self.ask_if_unseen(row, &engagement)? {
+                return Ok(None);
+            }
             // The budget, rechecked as the uninterrupted send checks it: this
             // row holds one slot itself, so any more than the budget besides
             // it refuses it, the same way.
@@ -2199,7 +2222,7 @@ impl Relay {
             self.dispatch_assignment(row, &engagement).await?
         };
         self.confirm_committed(row, &request_id)?;
-        Ok(request_id)
+        Ok(Some(request_id))
     }
 
     /// Cancel the approval card for `row` by its deterministic dispatch id, so a
@@ -2252,6 +2275,7 @@ impl Relay {
 
     /// [`Self::recover_unlinked`] within a sweep: a direct send for an
     /// engagement already blocked waits, and one left pending blocks it.
+    #[allow(clippy::too_many_lines)] // one path: the frozen card, or the direct send and its checks
     async fn recover_unlinked_in(&self, row: &Row, blocked: &mut Blocked) {
         // A row whose card was frozen at insert needs its (one) card created and
         // linked — true for every unbound row (the open-engagement flow always
@@ -2334,25 +2358,32 @@ impl Relay {
         }
         // The engagement must still be live for a direct send. If it is gone
         // (revoked or expired), mark the row failed rather than leaving it
-        // AwaitingApproval forever.
-        if let Err(error) = self.live_engagement(
-            &row.participant_id,
-            &row.participant_name,
-            &row.engagement_id,
-            match row.payload {
-                Payload::Answer { .. } => Action::Converse,
-                _ => Action::TextResult,
-            },
-            &row.workspace_id,
-            &row.work_id,
-        ) {
-            match error {
-                SendFailure::Refused(error) => {
-                    self.refuse_awaiting(row, &error, blocked);
-                }
-                SendFailure::Pending(_) => blocked.block(&row.engagement_id),
+        // AwaitingApproval forever. One whose text the owner never approved
+        // asks the owner; the next sweep makes its card.
+        let asks = self
+            .live_engagement(
+                &row.participant_id,
+                &row.participant_name,
+                &row.engagement_id,
+                match row.payload {
+                    Payload::Answer { .. } => Action::Converse,
+                    _ => Action::TextResult,
+                },
+                &row.workspace_id,
+                &row.work_id,
+            )
+            .and_then(|engagement| self.ask_if_unseen(row, &engagement));
+        match asks {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(SendFailure::Refused(error)) => {
+                self.refuse_awaiting(row, &error, blocked);
+                return;
             }
-            return;
+            Err(SendFailure::Pending(_)) => {
+                blocked.block(&row.engagement_id);
+                return;
+            }
         }
         // Resend the direct send. The mailbox dedupes by dispatch id, so an
         // interrupted send is completed, not doubled.

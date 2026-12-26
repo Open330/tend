@@ -699,7 +699,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     openForm.hidden = !live.length;
   }
 
-  function renderExternal(participants, engagements, devices, outbound, works) {
+  function renderExternal(participants, engagementData, devices, outbound, works) {
     externalList.replaceChildren();
     if (!participants) {
       externalList.append(note(words.externalUnavailable));

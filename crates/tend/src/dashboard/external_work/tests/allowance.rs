@@ -221,6 +221,78 @@ async fn a_released_builds_repeat_of_an_unseen_text_is_no_approval() {
     assert_eq!(uses(&env), 1);
 }
 
+/// The same rollback, stopped before the released build's repeat reached the
+/// mailbox (waiting without a card, or marked on its way): this build asks the
+/// owner before it writes it, once. A repeat the mailbox already has is kept.
+#[tokio::test]
+async fn an_interrupted_repeat_of_an_unseen_text_asks_unless_it_already_left() {
+    for (on_its_way, already_left) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("on its way: {on_its_way}, already left: {already_left}");
+        let env = env().await;
+        let (engagement, token) = allowed(&env, Some(1)).await;
+        let sent = ask(&env, &engagement, text("Same words")).await;
+        finish(&env, &token, &sent).await;
+        let store = &env.state.outbound;
+        let hash = text("Same words").approval_hash();
+        store.approve_payload(&engagement.id, &hash, 1).unwrap();
+        let first = row(&env, &sent);
+        let repeat = Row {
+            id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+            state: State::AwaitingApproval,
+            request_id: None,
+            approval_reason: None,
+            dispatch_id: Some("repeat".into()),
+            ..first
+        };
+        store.insert(&repeat).unwrap();
+        if on_its_way {
+            mark_dispatching(&env, &repeat.id);
+        }
+        if already_left {
+            env.relay()
+                .dispatch_assignment(&repeat, &engagement)
+                .await
+                .unwrap();
+        }
+        let events = || async {
+            env.state
+                .collaboration
+                .external_events(&super::super::endpoint(&engagement), 0, 100)
+                .await
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| {
+                    event.kind == crate::collaboration::external::ExternalEventKind::Dispatched
+                })
+                .count()
+        };
+        let before = events().await;
+        for _ in 0..3 {
+            env.relay().process_approvals().await;
+        }
+        assert_eq!(events().await, before, "{case}");
+        let now = store.get(&repeat.id).unwrap().unwrap();
+        if already_left {
+            assert_eq!(now.state, State::Sent, "{case}");
+            assert!(now.approval_request_id.is_none(), "{case}");
+            continue;
+        }
+        assert_eq!(now.state, State::AwaitingApproval, "{case}");
+        assert_eq!((now.request_id, now.note), (None, None), "{case}");
+        let card = json!({
+            "outbound_id": repeat.id,
+            "approval_request_id": now.approval_request_id.expect("a card asks the owner"),
+        });
+        // Approved, it goes out like any other.
+        let (status, reply) = approve(&env, &card, None).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+        assert_eq!(row(&env, &card).state, State::Sent, "{case}");
+        assert_eq!(events().await, before + 1, "{case}");
+        assert!(store.payload_approved(&engagement.id, &hash).unwrap());
+    }
+}
+
 /// Whichever single table is lost, reopening the store gives no unit back.
 #[test]
 fn losing_any_one_table_gives_no_unit_back() {

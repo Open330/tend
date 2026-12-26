@@ -367,6 +367,49 @@ impl Store {
         Ok(charged.difference(&seen).cloned().collect())
     }
 
+    /// Whether `row` is an assignment recorded to go out without a card and
+    /// uncharged, though the owner never approved its payload
+    /// ([`Self::unseen_hashes`]): a released build's repeat that stopped
+    /// before the mailbox had it.
+    pub(in crate::dashboard) fn unseen_direct(&self, row: &Row) -> io::Result<bool> {
+        let charged = row
+            .approval_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(CHARGED));
+        if charged
+            || row.card_body.is_some()
+            || row.approval_request_id.is_some()
+            || !matches!(row.payload, Payload::Assignment { .. })
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .unseen_hashes(&row.engagement_id)?
+            .contains(&row.payload.approval_hash()))
+    }
+
+    /// Turn a direct send that is waiting, or marked on its way with nothing
+    /// in the mailbox, into one that asks the owner: its card is frozen here,
+    /// as [`Store::insert_deduped`] freezes a proposal's.
+    pub(in crate::dashboard) fn ask_instead(
+        &self,
+        row_id: &str,
+        reason: &str,
+        card_body: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET state = 'awaiting_approval', note = NULL, \
+                 request_id = NULL, approval_reason = ?2, card_body = ?3, updated_at = ?4 \
+                 WHERE id = ?1 AND card_body IS NULL AND approval_request_id IS NULL \
+                 AND (state = 'awaiting_approval' OR (state = 'sent' AND note = ?5))",
+                params![row_id, reason, card_body, at, DISPATCHING_NOTE],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
     /// Run `sql` as it is, to damage or inspect a store in a test.
     #[cfg(test)]
     pub(in crate::dashboard) fn execute_for_test(&self, sql: &str) {
