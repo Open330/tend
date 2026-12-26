@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.90] - 2026-12-27
+
 ### Added
 - Close old reports nobody is waiting for: `tend msg close-orphans`. A question or review that an agent took and never answered stayed open for good once its sender's session was gone, and answering it late only opened an item for you. The command lists those with nothing on them for 7 days (`--older-than`), and closes exactly that list, with your reason kept on each, when you repeat it with `--execute --reason ... --revision ...`. Nobody is woken or asked. Anything with a decision of yours, assigned work, and a sender Tend cannot show to be gone are kept and counted. From the command line only.
 - An external participant (Muse, Dots) whose result is only text can say so: `ext_submit` accepts evidence of kind `text`, which points at the submission's own summary or an inline entry. A completed result needed a commit, test run, artifact or agent event, so a text-only advisor had to make one up. Only `ext_submit` accepts it, it is stored as an artifact that older versions can read, and it does not count as verified. The tool now shows a complete example and what a locator looks like for each kind.
@@ -14,9 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A refused `ext_*` call tells the participant what to change, and its `mcp_tool` audit line has a `reason`, a fixed code such as `report_shape` or `not_claimed`. The line had only a status, so a refused submission could not be explained afterwards. The message itself is not recorded: it may quote what was sent.
 
+### Changed
+- A request sent to a session you work in yourself is easier to notice for it. With `hook_transport = "primary"`, a request from the console or another host reaches a busy session when its turn ends or at its next prompt. One it must accept first is announced only by its ID, at the end of the turn or after 30 seconds of idle with an empty input, and only when the sender asked for a notification (`notify=true`). The request still waits until the session takes it, and a draft you are typing is left alone.
+
 ### Fixed
 - On a Mac, the status pass of tendd no longer stands still when one `ps` does. Now and then a `ps` that normally takes a tenth of a second did not answer for minutes, and until it did closed panes stayed listed and stuck agents were not noticed. That pass now gives up after 10 seconds, goes on with everything else and tries again on its next pass. While it cannot read the processes, agents keep the process details they had; a `ps` that failed used to clear them.
 - A read-only request whose recipient stopped before it was shown any of it, and about which nobody was asked, no longer stays open for good. It expires after `[collaboration] expire_queued_after` (7 days by default), like any other request nobody took, and its sender sees it as expired. A request that may edit, one a person was asked about, one its recipient may have seen, and one whose recipient hit a limit or an error are left as they were.
+- When Tend tells ChatGPT or another remote app to continue a session with `send_followup`, it now also says what to do if the app does not have that tool: the app holds an old tool list, and refreshing Tend's tools in its settings brings it. Before, the app could only report that it was stuck.
 
 ## [0.10.89] - 2026-12-26
 
