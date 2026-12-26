@@ -908,7 +908,7 @@ fn orphans_text(result: &tend::collaboration::orphan_reports::OrphanReports, age
     for (count, why) in [
         (
             kept.sender_present,
-            "their sender is still there, was recently, or has a successor",
+            "their sender is still there, did something recently, or has a successor",
         ),
         (
             kept.sender_unknown,

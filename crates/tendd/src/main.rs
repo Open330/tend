@@ -459,6 +459,7 @@ async fn run() -> Result<()> {
 
     let (activity_log, activity_writer_handle) =
         build_activity_log(&cfg, &writer_shutdown_tx).await;
+    let activity_path = activity_log.as_ref().map(|log| log.path().to_path_buf());
     let activity_transition_handle = spawn_activity_transition_task(
         &store,
         activity_log.clone(),
@@ -754,6 +755,7 @@ async fn run() -> Result<()> {
         .with_agent_directory(agent_directory)
         .with_automation(automation)
         .with_config_path(config_path.clone())
+        .with_activity_path(activity_path)
         .with_dashboard_url(dashboard_url)
         .with_fleet(fleet_runtime)
         .with_pipeline_runs(pipeline_runs.clone())

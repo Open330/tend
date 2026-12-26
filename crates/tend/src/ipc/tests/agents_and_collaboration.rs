@@ -1011,8 +1011,8 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
     serving.await.unwrap();
 }
 
-/// Orphaned reports are previewed and closed only by the operator console,
-/// and a report whose sender is there is kept.
+/// Orphaned reports are previewed and closed only by the operator console:
+/// the report of a sender that is there is kept, that of a gone one closed.
 #[tokio::test]
 async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
     let dir = tempdir().unwrap();
@@ -1028,14 +1028,25 @@ async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
         ],
     );
     let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let activity = dir.path().join("activity.ndjson");
+    let long_ago = time::OffsetDateTime::now_utc() - time::Duration::days(60);
+    crate::activity::append_entry(
+        &activity,
+        &crate::ActivityEntry::SessionForeground(crate::activity::SessionForegroundEntry::new(
+            "$1", "main", long_ago, long_ago,
+        )),
+    )
+    .await
+    .unwrap();
     let server = Server::new(socket.clone(), store.clone())
         .with_backends(vec![backend])
+        .with_activity_path(Some(activity))
         .with_collaboration(mailbox.clone());
     let (shutdown, rx) = broadcast::channel(1);
     let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
     wait_for_socket(&socket).await;
     let client = Client::new(socket);
-    let origin = |pane: &str, console| CollaborationOrigin {
+    let origin = |pane: &str, console: bool| CollaborationOrigin {
         pane: pane.into(),
         socket: (!console).then(|| "default".into()),
         console,
@@ -1075,11 +1086,50 @@ async fn only_the_operator_closes_orphans_and_a_live_senders_report_is_kept() {
         .unwrap();
     assert!(seen.requests.is_empty() && !seen.closed);
     assert_eq!(seen.kept.sender_present, 1);
+
+    use collaboration::orphan_reports::tests::{agent, scan};
+    let orphan = mailbox
+        .create(
+            agent("%8", "worker"),
+            agent("%2", "peer"),
+            collaboration::NewRequest {
+                expects_reply: true,
+                body: "step 2 done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .collaboration_claim(&origin("%2", false), &orphan.id)
+        .await
+        .unwrap();
+    mailbox
+        .age_for_test(&orphan.id, time::Duration::days(30))
+        .await;
+    store.subject_observations().set_scan(scan());
+    let stale = client
+        .collaboration_close_orphans(&operator, 86_400, Some(("old", &seen.revision)))
+        .await;
+    assert!(stale.is_err(), "the set changed since that preview");
+    let seen = client
+        .collaboration_close_orphans(&operator, 86_400, None)
+        .await
+        .unwrap();
+    assert_eq!(seen.requests.len(), 1, "{:?}", seen.kept);
     let done = client
         .collaboration_close_orphans(&operator, 86_400, Some(("old", &seen.revision)))
         .await
         .unwrap();
-    assert!(done.closed && done.requests.is_empty());
+    assert!(done.closed && done.requests[0].request_id == orphan.id);
+    assert_eq!(
+        client
+            .collaboration_get(&operator, &orphan.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Cancelled
+    );
     assert_eq!(
         client
             .collaboration_get(&operator, &sent.id)

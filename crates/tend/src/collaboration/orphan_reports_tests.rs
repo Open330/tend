@@ -12,7 +12,7 @@ type Change = fn(&mut CollaborationRequest);
 
 const WEEK: u64 = 7 * 86_400;
 
-fn agent(pane: &str, session: &str) -> Participant {
+pub(crate) fn agent(pane: &str, session: &str) -> Participant {
     serde_json::from_value(serde_json::json!({
         "agent_kind": "claude_code", "agent_session_id": session,
         "pane": pane, "socket": "default",
@@ -32,7 +32,7 @@ fn panes() -> Vec<PaneInfo> {
     .unwrap()]
 }
 
-fn scan() -> PaneScan {
+pub(crate) fn scan() -> PaneScan {
     PaneScan {
         at: OffsetDateTime::now_utc(),
         processes_read: true,
@@ -56,6 +56,29 @@ fn scan() -> PaneScan {
             }],
         }],
     }
+}
+
+/// A record that reaches back a year, in which nothing but `seen` acted.
+fn history(seen: &[(&str, time::Duration)]) -> SessionHistory {
+    let now = OffsetDateTime::now_utc();
+    let entry = |session: &str, ago: time::Duration| {
+        crate::activity::ActivityEntry::StateTransition(crate::activity::StateTransitionEntry::new(
+            crate::activity::StateTransitionInput {
+                at: now - ago,
+                kind: AgentKind::ClaudeCode,
+                session_id: session.into(),
+                pane: None,
+                session_name: None,
+                cwd: None,
+                from: crate::AgentState::Working,
+                to: crate::AgentState::Idle,
+                state_entered_at: None,
+            },
+        ))
+    };
+    let mut entries = vec![entry("someone", time::Duration::days(365))];
+    entries.extend(seen.iter().map(|(session, ago)| entry(session, *ago)));
+    SessionHistory::from_entries(entries).unwrap()
 }
 
 /// `main` lives in `%9`; the pane the sender had, `%8`, is gone.
@@ -119,7 +142,16 @@ async fn report(store: &CollaborationStore, change: Change) -> String {
 
 async fn preview(store: &CollaborationStore, registry: &crate::state::Store) -> OrphanReports {
     store
-        .close_orphans(WEEK, None, registry, &[agent("%9", "main")], &panes())
+        .close_orphans(
+            WEEK,
+            None,
+            registry,
+            HostView {
+                participants: &[agent("%9", "main")],
+                panes: &panes(),
+                history: Some(&history(&[])),
+            },
+        )
         .await
         .unwrap()
 }
@@ -155,8 +187,11 @@ async fn a_gone_senders_report_is_previewed_then_closed_with_its_reason_and_asks
                     WEEK,
                     Some((reason, &revision)),
                     registry,
-                    participants,
-                    &panes(),
+                    HostView {
+                        participants,
+                        panes: &panes(),
+                        history: Some(&history(&[])),
+                    },
                 )
                 .await
         }
@@ -316,8 +351,7 @@ async fn a_decision_an_assignment_or_anything_not_quiet_is_never_closed() {
         assert_eq!(seen.kept, kept, "{name}");
     }
 
-    // An interruption that ended does not hold it, nor does a wake that is
-    // no longer in flight.
+    // An interruption that ended does not hold it; a wake in flight does.
     let dir = tempfile::tempdir().unwrap();
     let store = load(&dir).await;
     let id = report(&store, |r| r.interruption = Some(interruption(r, false))).await;
@@ -349,6 +383,59 @@ async fn what_hangs_below_it_decides_too() {
     // Withdrawn unanswered: nobody decided anything.
     child.status = RequestStatus::Cancelled;
     store.commit_request_rows(&[child.clone()]).await.unwrap();
+    assert_eq!(preview(&store, &registry).await.requests.len(), 1);
+    // The person's own follow-up below it, and one to them above it.
+    let mut followed = child.clone();
+    followed.id = "followed".into();
+    followed.human_action = None;
+    followed.from = agent("%8", "worker");
+    followed.to = agent("%9", "main");
+    followed.user_authorized = true;
+    store
+        .commit_request_rows(&[followed.clone()])
+        .await
+        .unwrap();
+    assert_eq!(preview(&store, &registry).await.kept.decision, 1);
+    followed.user_authorized = false;
+    store
+        .commit_request_rows(&[followed.clone()])
+        .await
+        .unwrap();
+    assert_eq!(preview(&store, &registry).await.requests.len(), 1);
+    let mut top = followed.clone();
+    top.id = "top".into();
+    top.parent_request_id = None;
+    top.user_authorized = true;
+    let mut middle = followed.clone();
+    middle.id = "middle".into();
+    middle.parent_request_id = Some("top".into());
+    let mut row = store.requests.read().await[&id].clone();
+    row.parent_request_id = Some("middle".into());
+    store
+        .commit_request_rows(&[top, middle, row.clone()])
+        .await
+        .unwrap();
+    assert_eq!(preview(&store, &registry).await.kept.decision, 1);
+    row.parent_request_id = None;
+    store.commit_request_rows(&[row]).await.unwrap();
+    assert_eq!(preview(&store, &registry).await.requests.len(), 1);
+
+    // Answered by the person, on an item about another request too.
+    let mut shared = child.clone();
+    shared.id = "shared".into();
+    shared.parent_request_id = Some("elsewhere".into());
+    shared.system_ask = Some(crate::collaboration::system_asks::SystemAskState {
+        covers: vec![id.clone()],
+        ..Default::default()
+    });
+    shared.reply = serde_json::from_value(serde_json::json!({
+        "status": "completed", "body": "wait", "at": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    store.commit_request_rows(&[shared.clone()]).await.unwrap();
+    assert_eq!(preview(&store, &registry).await.kept.decision, 1);
+    shared.reply = None;
+    store.commit_request_rows(&[shared]).await.unwrap();
     assert_eq!(preview(&store, &registry).await.requests.len(), 1);
     // Answered by the person.
     child.status = RequestStatus::Completed;
@@ -437,18 +524,116 @@ async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
     store.commit_request_rows(&[row]).await.unwrap();
     let registry = registry(scan()).await;
     assert_eq!(present(&preview(&store, &registry).await), (1, 0, 0));
-    let mut successor = agent("%9", "worker-2");
-    successor.alias = Some("builder".into());
-    let seen = store
-        .close_orphans(WEEK, None, &registry, &[successor], &panes())
-        .await
-        .unwrap();
-    assert_eq!(present(&seen), (0, 1, 0));
-    let seen = store
-        .close_orphans(WEEK, None, &registry, &[], &[])
-        .await
-        .unwrap();
-    assert_eq!(present(&seen), (0, 0, 1));
+    // One holder is its successor; with several nobody can say which.
+    let holder = |session: &str| {
+        let mut holder = agent("%9", session);
+        holder.alias = Some("builder".into());
+        holder
+    };
+    for (participants, panes, expected) in [
+        (vec![holder("worker-2")], panes(), (0, 1, 0)),
+        (
+            vec![holder("worker-2"), holder("worker-3")],
+            panes(),
+            (0, 0, 1),
+        ),
+        (Vec::new(), Vec::new(), (0, 0, 1)),
+    ] {
+        let seen = store
+            .close_orphans(
+                WEEK,
+                None,
+                &registry,
+                HostView {
+                    participants: &participants,
+                    panes: &panes,
+                    history: Some(&history(&[])),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(present(&seen), expected);
+    }
+}
+
+/// The registry forgets a session once its pane is gone, so what it did
+/// lately is read from the activity record.
+#[tokio::test]
+async fn a_sender_that_acted_lately_or_whose_past_is_not_recorded_keeps_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = load(&dir).await;
+    let registry = registry(scan()).await;
+    report(&store, |_| {}).await;
+    let days = time::Duration::days;
+    let short = SessionHistory {
+        since: OffsetDateTime::now_utc() - days(2),
+        last: HashMap::new(),
+    };
+    for (history, expected) in [
+        (
+            Some(history(&[("worker", days(30)), ("worker", days(8))])),
+            (1, 0, 0),
+        ),
+        (
+            Some(history(&[("worker", days(30)), ("worker", days(6))])),
+            (0, 1, 0),
+        ),
+        (Some(short), (0, 0, 1)),
+        (None, (0, 0, 1)),
+    ] {
+        let seen = store
+            .close_orphans(
+                WEEK,
+                None,
+                &registry,
+                HostView {
+                    participants: &[],
+                    panes: &panes(),
+                    history: history.as_ref(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                seen.requests.len(),
+                seen.kept.sender_present,
+                seen.kept.sender_unknown
+            ),
+            expected
+        );
+    }
+}
+
+/// An end recorded weeks ago does not say the session was not picked up
+/// again without its id.
+#[tokio::test]
+async fn a_recorded_end_closes_nothing_while_an_unnamed_agent_could_be_the_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = load(&dir).await;
+    report(&store, |_| {}).await;
+    let ended = crate::subject_evidence::SubjectFact::new(
+        crate::subject_evidence::FactKind::Ended,
+        "worker",
+        Some("%8"),
+        Some("default"),
+        None,
+        OffsetDateTime::now_utc() - time::Duration::days(14),
+    );
+    let mut picked_up = scan();
+    picked_up.outside.push(UnnamedAgent::process(
+        7,
+        Some("s"),
+        Some(AgentKind::ClaudeCode),
+        picked_up.at,
+    ));
+    for (scan, closable) in [(scan(), 1), (picked_up, 0)] {
+        let registry = registry(scan).await;
+        registry.subject_observations().record(ended.clone());
+        let seen = preview(&store, &registry).await;
+        assert_eq!(seen.requests.len(), closable);
+        assert_eq!(seen.kept.sender_unknown, 1 - closable);
+    }
 }
 
 #[tokio::test]
@@ -464,8 +649,11 @@ async fn a_set_that_changed_since_the_preview_closes_nothing_and_a_day_is_the_le
             WEEK,
             Some(("old", &seen.revision)),
             &registry,
-            &[agent("%9", "main")],
-            &panes(),
+            HostView {
+                participants: &[agent("%9", "main")],
+                panes: &panes(),
+                history: Some(&history(&[])),
+            },
         )
         .await
         .unwrap_err()
@@ -476,7 +664,16 @@ async fn a_set_that_changed_since_the_preview_closes_nothing_and_a_day_is_the_le
         RequestStatus::Claimed
     );
     assert!(store
-        .close_orphans(86_399, None, &registry, &[], &panes())
+        .close_orphans(
+            86_399,
+            None,
+            &registry,
+            HostView {
+                participants: &[],
+                panes: &panes(),
+                history: None,
+            },
+        )
         .await
         .is_err());
 }
@@ -524,9 +721,15 @@ async fn orphans_on_a_copy() {
         .collect();
     let registry = crate::state::Store::default();
     registry.subject_observations().set_scan(scan);
+    let (panes, history) = (panes(), history(&[]));
+    let view = HostView {
+        participants: &[],
+        panes: &panes,
+        history: Some(&history),
+    };
     let started = std::time::Instant::now();
     let seen = store
-        .close_orphans(WEEK, None, &registry, &[], &panes())
+        .close_orphans(WEEK, None, &registry, view)
         .await
         .unwrap();
     let ids: HashSet<String> = seen.requests.iter().map(|r| r.request_id.clone()).collect();
@@ -541,13 +744,7 @@ async fn orphans_on_a_copy() {
     );
     let before = store.requests.read().await.clone();
     store
-        .close_orphans(
-            WEEK,
-            Some(("copy test", &seen.revision)),
-            &registry,
-            &[],
-            &panes(),
-        )
+        .close_orphans(WEEK, Some(("copy test", &seen.revision)), &registry, view)
         .await
         .unwrap();
     drop(store);

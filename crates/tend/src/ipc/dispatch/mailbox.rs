@@ -1955,6 +1955,7 @@ async fn collaboration_close_orphans(
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
+    use collaboration::orphan_reports::{HostView, SessionHistory};
     let RequestBody::CollaborationCloseOrphans {
         origin,
         older_than_secs,
@@ -1987,14 +1988,21 @@ async fn collaboration_close_orphans(
                     None,
                 )
                 .await;
+                let history = match &ctx.activity_path {
+                    Some(path) => SessionHistory::read(path).await,
+                    None => None,
+                };
                 match ctx
                     .collaboration
                     .close_orphans(
                         older_than_secs,
                         commit,
                         &ctx.store,
-                        &topology.participants,
-                        &topology.panes,
+                        HostView {
+                            participants: &topology.participants,
+                            panes: &topology.panes,
+                            history: history.as_ref(),
+                        },
                     )
                     .await
                 {

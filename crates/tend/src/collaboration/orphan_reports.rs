@@ -14,11 +14,12 @@
 //! reopening it. It previews unless given the revision a preview returned.
 //!
 //! Everything uncertain is kept. A sender counts as gone only by the
-//! subject check's evidence for a permanent close ([`Purpose::Close`]), and
-//! only while no other session holds its slot. Anything that carries a
+//! subject check's evidence for a permanent close ([`Purpose::Close`]), with
+//! every agent running now accounted for, after a silence as long as the
+//! request's own, and only while no other session holds its slot. Anything that carries a
 //! person's decision, or was sent on a person's word, is never closed here.
 use super::{
-    sender_follow::{sender_whereabouts, SenderWhereabouts},
+    sender_follow::{sender_whereabouts, slot_may_be_held, SenderWhereabouts},
     subject_check::{self, GoneCause, Purpose, SubjectInputs, Verdict},
     CollaborationError, CollaborationRequest, CollaborationStore, Participant, RequestKind,
     RequestRetirement, RequestStatus, WorkMode,
@@ -68,8 +69,8 @@ pub struct Kept {
     pub assignment: usize,
     /// Something below it is still open.
     pub open_follow_on: usize,
-    /// Its sender is still there, was there recently, or a session took
-    /// over its slot.
+    /// Its sender is still there, did something recently, or one session
+    /// took over its slot.
     pub sender_present: usize,
     /// Tend cannot establish whether its sender is gone.
     pub sender_unknown: usize,
@@ -94,21 +95,26 @@ enum Judged {
     Kept(fn(&mut Kept) -> &mut usize),
 }
 
-/// Whether a person decided, authorized or is being asked something on
-/// `request` itself.
-fn carries_decision(request: &CollaborationRequest) -> bool {
-    request.human_action.is_some()
-        || request.decision.is_some()
-        || request.waiting_on_you.is_some()
-        || request.system_ask.is_some()
-        || request.user_authorized
+/// Whether a person sent or authorized `request`, or decided what becomes
+/// of it.
+fn on_a_persons_word(request: &CollaborationRequest) -> bool {
+    request.user_authorized
         || request.from.console
-        || request.to.console
         || request.verified_owner().is_some()
         || request
             .interruption
             .as_ref()
             .is_some_and(|info| info.decision.is_some())
+}
+
+/// Whether a person's word is on `request` itself, or it is for a person.
+fn carries_decision(request: &CollaborationRequest) -> bool {
+    on_a_persons_word(request)
+        || request.human_action.is_some()
+        || request.decision.is_some()
+        || request.waiting_on_you.is_some()
+        || request.system_ask.is_some()
+        || request.to.console
 }
 
 /// Whether `request` is work somebody handed out rather than a report or a
@@ -125,7 +131,20 @@ fn is_assignment(request: &CollaborationRequest) -> bool {
         || super::involves_external(request)
 }
 
+/// Requests by what they hang below: their parent, and every request a
+/// shared item of tend's covers.
 type Children<'a> = HashMap<&'a str, Vec<&'a CollaborationRequest>>;
+
+fn children(requests: &HashMap<String, CollaborationRequest>) -> Children<'_> {
+    let mut children: Children<'_> = HashMap::new();
+    for request in requests.values() {
+        let covers = request.system_ask.iter().flat_map(|state| &state.covers);
+        for above in request.parent_request_id.iter().chain(covers) {
+            children.entry(above).or_default().push(request);
+        }
+    }
+    children
+}
 
 /// Everything below `request`, tend's own items included.
 fn below<'a>(
@@ -147,12 +166,149 @@ fn below<'a>(
     found
 }
 
+/// Whether anything `request` was sent under carries a decision.
+fn decided_above(
+    request: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+) -> bool {
+    let mut seen = HashSet::from([request.id.as_str()]);
+    let mut above = request.parent_request_id.as_deref();
+    while let Some(parent) = above
+        .filter(|id| seen.insert(id))
+        .and_then(|id| requests.get(id))
+    {
+        if carries_decision(parent) {
+            return true;
+        }
+        above = parent.parent_request_id.as_deref();
+    }
+    false
+}
+
+/// When each session last reported anything, for as long back as the
+/// record reaches. The registry forgets a session soon after its pane is
+/// gone; the activity ledger keeps it.
+#[derive(Debug, Clone)]
+pub struct SessionHistory {
+    since: OffsetDateTime,
+    last: HashMap<String, OffsetDateTime>,
+}
+
+impl SessionHistory {
+    /// From the activity ledger at `path`; `None` when there is none.
+    pub async fn read(path: &std::path::Path) -> Option<Self> {
+        Self::from_entries(crate::activity::load(path).await.ok()?)
+    }
+
+    fn from_entries(entries: Vec<crate::activity::ActivityEntry>) -> Option<Self> {
+        let mut last: HashMap<String, OffsetDateTime> = HashMap::new();
+        let mut since = None;
+        for entry in entries {
+            let at = entry.at();
+            since = Some(since.map_or(at, |since: OffsetDateTime| since.min(at)));
+            if let crate::activity::ActivityEntry::StateTransition(entry) = entry {
+                last.entry(entry.session_id)
+                    .and_modify(|seen| *seen = (*seen).max(at))
+                    .or_insert(at);
+            }
+        }
+        Some(Self {
+            since: since?,
+            last,
+        })
+    }
+}
+
+/// What the caller knows about this host now, beside the registry.
+#[derive(Debug, Clone, Copy)]
+pub struct HostView<'a> {
+    pub participants: &'a [Participant],
+    pub panes: &'a [PaneInfo],
+    /// `None` when no activity is recorded: then no sender can be shown to
+    /// have been away.
+    pub history: Option<&'a SessionHistory>,
+}
+
 /// What the sender is judged against, read together.
 struct Present<'a> {
     inputs: SubjectInputs<'a>,
     facts: Vec<crate::subject_evidence::SubjectFact>,
-    participants: &'a [Participant],
-    panes: &'a [PaneInfo],
+    view: HostView<'a>,
+}
+
+enum Sender {
+    Gone(Vec<GoneCause>),
+    Present,
+    Unknown,
+}
+
+/// Whether `request`'s sender is gone, and has been silent for `quiet`.
+fn judge_sender(
+    request: &CollaborationRequest,
+    present: &Present<'_>,
+    quiet: time::Duration,
+    now: OffsetDateTime,
+) -> Sender {
+    let sender = &request.from;
+    let session = sender.agent_session_id.as_str();
+    let causes = match subject_check::judge(
+        sender,
+        &request.subject_bindings,
+        &present.inputs,
+        &present.facts,
+        now,
+        Purpose::Close,
+    ) {
+        Verdict::Alive => return Sender::Present,
+        Verdict::Unknown => return Sender::Unknown,
+        Verdict::Gone { causes, .. } => causes,
+    };
+    // An end recorded earlier does not say the session was not picked up
+    // again without its id (`claude --continue`): every agent running now
+    // must be accounted for.
+    if !subject_check::every_agent_accounted_for(&present.inputs, sender.agent_kind, now) {
+        return Sender::Unknown;
+    }
+    // One that did something lately may only be away: its pane was closed,
+    // or the host restarted and nothing is restored yet.
+    let Some(history) = present
+        .view
+        .history
+        .filter(|history| now - history.since >= quiet)
+    else {
+        return Sender::Unknown;
+    };
+    let row = present
+        .inputs
+        .agents
+        .iter()
+        .filter(|agent| agent.session_id == session)
+        .map(|agent| agent.last_activity_at);
+    let facts = present
+        .facts
+        .iter()
+        .filter(|fact| fact.session_id == session)
+        .map(|fact| fact.observed_at);
+    if row
+        .chain(facts)
+        .chain(history.last.get(session).copied())
+        .any(|at| now - at < quiet)
+    {
+        return Sender::Present;
+    }
+    // A session in its slot would be given the reply.
+    let HostView {
+        participants,
+        panes,
+        ..
+    } = present.view;
+    match sender_whereabouts(request, participants, present.inputs.agents, panes) {
+        SenderWhereabouts::Present | SenderWhereabouts::Successor(_) => Sender::Present,
+        SenderWhereabouts::Gone if slot_may_be_held(request, participants, panes) => {
+            Sender::Unknown
+        }
+        SenderWhereabouts::Gone => Sender::Gone(causes),
+    }
 }
 
 fn judge(
@@ -164,17 +320,13 @@ fn judge(
     now: OffsetDateTime,
 ) -> Judged {
     let below = below(request, children);
-    let parent = request
-        .parent_request_id
-        .as_ref()
-        .and_then(|id| requests.get(id));
     if carries_decision(request)
-        || parent.is_some_and(carries_decision)
-        // A person answered something about it. Tend's own questions that
-        // were withdrawn unanswered decided nothing.
-        || below
-            .iter()
-            .any(|child| child.human_action.is_some() && child.reply.is_some())
+        || decided_above(request, requests)
+        // A person answered something about it, or followed it up. Tend's
+        // own questions that were withdrawn unanswered decided nothing.
+        || below.iter().any(|child| {
+            on_a_persons_word(child) || child.human_action.is_some() && child.reply.is_some()
+        })
     {
         return Judged::Kept(|kept| &mut kept.decision);
     }
@@ -184,43 +336,10 @@ fn judge(
     if below.iter().any(|child| !child.status.is_terminal()) {
         return Judged::Kept(|kept| &mut kept.open_follow_on);
     }
-    // A session that stopped only recently may still be resumed.
-    let recently_there = present.inputs.agents.iter().any(|agent| {
-        agent.session_id == request.from.agent_session_id && now - agent.last_activity_at < quiet
-    });
-    if recently_there {
-        return Judged::Kept(|kept| &mut kept.sender_present);
-    }
-    let causes = match subject_check::judge(
-        &request.from,
-        &request.subject_bindings,
-        &present.inputs,
-        &present.facts,
-        now,
-        Purpose::Close,
-    ) {
-        Verdict::Alive => return Judged::Kept(|kept| &mut kept.sender_present),
-        Verdict::Unknown => return Judged::Kept(|kept| &mut kept.sender_unknown),
-        Verdict::Gone { causes, .. } => causes,
-    };
-    // Its slot's successor would be given the reply.
-    let named = request
-        .sender_follow
-        .as_ref()
-        .is_some_and(|follow| follow.slot.is_some());
-    if named && present.panes.is_empty() {
-        return Judged::Kept(|kept| &mut kept.sender_unknown);
-    }
-    match sender_whereabouts(
-        request,
-        present.participants,
-        present.inputs.agents,
-        present.panes,
-    ) {
-        SenderWhereabouts::Gone => Judged::Orphan(causes),
-        SenderWhereabouts::Present | SenderWhereabouts::Successor(_) => {
-            Judged::Kept(|kept| &mut kept.sender_present)
-        }
+    match judge_sender(request, present, quiet, now) {
+        Sender::Gone(causes) => Judged::Orphan(causes),
+        Sender::Present => Judged::Kept(|kept| &mut kept.sender_present),
+        Sender::Unknown => Judged::Kept(|kept| &mut kept.sender_unknown),
     }
 }
 
@@ -296,14 +415,12 @@ impl CollaborationStore {
     /// with no activity for `older_than_secs` whose sender is gone.
     /// `commit` is the operator's reason and the revision a preview
     /// returned; a set that changed since is refused and nothing closes.
-    /// `participants` and `panes` are the caller's current inventory.
     pub async fn close_orphans(
         &self,
         older_than_secs: u64,
         commit: Option<(&str, &str)>,
         registry: &crate::state::Store,
-        participants: &[Participant],
-        panes: &[PaneInfo],
+        view: HostView<'_>,
     ) -> Result<OrphanReports, CollaborationError> {
         self.ensure_enabled()?;
         let quiet = time::Duration::seconds(i64::try_from(older_than_secs).unwrap_or(i64::MAX));
@@ -337,15 +454,9 @@ impl CollaborationStore {
                 bindings: &bindings,
             },
             facts,
-            participants,
-            panes,
+            view,
         };
-        let mut children: Children<'_> = HashMap::new();
-        for request in requests.values() {
-            if let Some(parent) = request.parent_request_id.as_deref() {
-                children.entry(parent).or_default().push(request);
-            }
-        }
+        let children = children(&requests);
         let mut kept = Kept::default();
         let mut found: Vec<(&CollaborationRequest, Vec<GoneCause>)> = Vec::new();
         for request in requests
@@ -420,4 +531,4 @@ impl CollaborationStore {
 
 #[cfg(test)]
 #[path = "orphan_reports_tests.rs"]
-mod tests;
+pub(crate) mod tests;

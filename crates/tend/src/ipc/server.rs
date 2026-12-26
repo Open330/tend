@@ -34,6 +34,7 @@ pub struct Server {
     /// The daemon's `config.toml`, for the requests that read and replace it
     /// whole. `None` when tendd was started without one.
     pub(super) config_path: Option<PathBuf>,
+    pub(super) activity_path: Option<PathBuf>,
     /// Where a person opens this host's dashboard, told to clients on
     /// `hello` ([`crate::dashboard_link`]).
     pub(super) dashboard_url: crate::dashboard_link::DashboardLink,
@@ -81,6 +82,7 @@ impl Server {
             work_queue: self.work_queue.clone(),
             mux_snapshots: self.mux_snapshots.clone(),
             config_path: self.config_path.clone(),
+            activity_path: self.activity_path.clone(),
             dashboard_url: self.dashboard_url.clone(),
             swap: self.swap.clone(),
             owner_trust: self.owner_trust.clone(),
@@ -124,6 +126,7 @@ impl Server {
             work_queue_commands: Some(work_queue_commands),
             mux_snapshots,
             config_path: None,
+            activity_path: None,
             dashboard_url: crate::dashboard_link::DashboardLink::default(),
             swap: None,
             owner_trust: None,
@@ -232,6 +235,13 @@ impl Server {
     #[must_use]
     pub fn with_automation(mut self, automation: Arc<AutomationStore>) -> Self {
         self.automation = automation;
+        self
+    }
+
+    /// The activity ledger this daemon keeps, if it does.
+    #[must_use]
+    pub fn with_activity_path(mut self, path: Option<PathBuf>) -> Self {
+        self.activity_path = path;
         self
     }
 

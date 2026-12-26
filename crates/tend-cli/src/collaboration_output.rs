@@ -27,6 +27,10 @@ pub(crate) fn sanitize_terminal(text: &str) -> String {
                     let _ = write!(out, "\\u{{{code:x}}}");
                 }
             }
+            // Line separators and direction overrides reorder what is read.
+            c @ ('\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
