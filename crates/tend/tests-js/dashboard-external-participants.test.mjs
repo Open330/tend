@@ -121,12 +121,15 @@ test("a participant says whether text-only questions go out without asking, and 
   assert.equal(row(undefined).standingText, null);
   for (const words of [stringsFor("en"), stringsFor("ko")]) {
     const said = words.externalStanding;
-    const state = (standing, options = {}, change = {}) => standingTextState({ ...row(standing), ...change }, { canEnable: true, now: at, ...options }, words, show);
+    const state = (standing, options = {}, change = {}) => standingTextState({ ...row(standing), ...change }, { canEnable: true, ...options }, words, show);
     assert.deepEqual(state(setting), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: true });
     assert.deepEqual(state(null), { text: said.off, on: false, canEnd: false, canSet: true });
     assert.deepEqual(state({ ...setting, enabled: false }), { text: said.off, on: false, canEnd: false, canSet: true });
-    // Run out: not said to be on, though the server still has it enabled.
-    assert.deepEqual(state({ ...setting, expires_at: "2027-01-09T00:00:00Z" }), { text: said.off, on: false, canEnd: false, canSet: true });
+    // The host's clock decides: past its end by this browser's clock, one the
+    // server calls on is still on and can be turned off, and the other way round.
+    const past = "2001-01-09T00:00:00Z", ahead = "2999-01-09T00:00:00Z";
+    assert.deepEqual(state({ ...setting, expires_at: past }), { text: said.on("2001-01-09", 3, 10), on: true, canEnd: true, canSet: true });
+    assert.deepEqual(state({ ...setting, enabled: false, expires_at: ahead }), { text: said.off, on: false, canEnd: false, canSet: true });
     // Unreadable is not "off", and can still be turned off.
     assert.deepEqual(state(null, { unavailable: true }), { text: said.unavailable, on: false, canEnd: true, canSet: false });
     // The token, and a participant whose device is gone, can only turn it off.
@@ -168,6 +171,9 @@ test("the standing setting is not said to stop, hold or guarantee more than it d
   assert.match(en.covers, /before you see it, and cannot be taken back/);
   assert.match(ko.covers, /내가 보기 전에 나가고, 나간 글은 되돌릴 수 없습니다/);
   assert.match(ko.limits, /알아내지 못합니다/);
+  // Only new text this setting sends is checked.
+  assert.match(en.check, /^Each new text this setting would send is checked.*identical to a request you approved before goes out without this check/);
+  assert.match(ko.check, /^이 설정으로 보낼 새 글은.*전에 승인한 요청과 내용이 똑같은 텍스트만 있는 질문은 .*검사 없이 나갑니다/);
   for (const said of [en, ko]) {
     assert.doesNotMatch(Object.values(said).map(String).join(" "), /\bsafe|안전|every request|모든 요청/i);
   }

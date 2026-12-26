@@ -208,17 +208,18 @@ export const STANDING_MAX = { days: 30, limit: 25 };
 
 /// What a participant's row says about text-only questions going out without
 /// asking, from `standing_text` in `GET /api/external/participants`, and what
-/// can be done there. Off (an expired one reads so) and unreadable are told
-/// apart, and an unreadable one can still be turned off. Turning it on is for a live
+/// can be done there. `enabled` already counts the end date by the host's
+/// clock, which decides what goes out; this browser's clock may differ, so it
+/// is not asked. Off and unreadable are told apart, and an unreadable one can
+/// still be turned off. Turning it on is for a live
 /// participant and the owner's own sign-in (`canEnable`).
-export function standingTextState(participant, { unavailable = false, canEnable = false, now = Date.now() } = {}, words, when) {
+export function standingTextState(participant, { unavailable = false, canEnable = false } = {}, words, when) {
   const said = words.externalStanding;
   const setting = participant.standingText;
   if (unavailable) return { text: said.unavailable, on: false, canEnd: true, canSet: false };
-  const until = setting?.enabled ? Date.parse(setting.expires_at) : NaN;
-  const on = until > now;
+  const on = setting?.enabled === true;
   const text = on
-    ? said.on(when(until / 1000), setting.used_24h, setting.daily_limit)
+    ? said.on(when(Date.parse(setting.expires_at) / 1000), setting.used_24h, setting.daily_limit)
     : said.off;
   return { text, on, canEnd: on, canSet: participant.state === "live" && canEnable };
 }
