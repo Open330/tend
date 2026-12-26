@@ -79,7 +79,9 @@ async function open(t, external) {
       if (answers[path] === "unreadable") throw new Error("503");
       return answers[path];
     }
-    return {};
+    const row = answers["/api/external/participants"].participants[0];
+    if (path.endsWith("/end-standing-text") && row.standing_text) row.standing_text = { ...row.standing_text, enabled: false };
+    return { unsent_left: external.unsent?.shift() ?? 0, ...external.reply };
   }, { login: false, devices: true });
   await settle();
   const list = dialog.querySelector(".access-external");
@@ -129,6 +131,25 @@ test("one press turns it off, with the dashboard token too, which cannot turn it
   await button(said.turnOff).click();
   assert.ok(calls.includes("POST /api/external/participants/external_dots/end-standing-text"));
   assert.equal(message.textContent, said.turnedOff);
+  assert.ok(list.textContent.includes(said.off));
+  assert.equal(button(said.turnOff), undefined);
+});
+
+test("texts that could not be made into cards are said, and turning off can be pressed again", async (t) => {
+  const { list, message, button } = await open(t, { standing_text: on, top: signedIn, unsent: [2, 0] });
+  await button(said.turnOff).click();
+  assert.equal(message.textContent, said.unsentLeft(2));
+  assert.ok(list.textContent.includes(said.off));
+  await button(said.turnOff).click();
+  assert.equal(message.textContent, said.turnedOff);
+  assert.equal(button(said.turnOff), undefined);
+});
+
+test("a count that could not be read is not called done", async (t) => {
+  const { message, button } = await open(t, { standing_text: on, top: signedIn, reply: { unsent_left: null } });
+  await button(said.turnOff).click();
+  assert.equal(message.textContent, said.unsentLeft(null));
+  assert.ok(button(said.turnOff));
 });
 
 test("a refused change says so and keeps the form", async (t) => {

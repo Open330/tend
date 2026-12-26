@@ -208,8 +208,8 @@ export const STANDING_MAX = { days: 30, limit: 25 };
 
 /// What a participant's row says about text-only questions going out without
 /// asking, from `standing_text` in `GET /api/external/participants`, and what
-/// can be done there. Off, expired and unreadable are told apart, and an
-/// unreadable one can still be turned off. Turning it on is for a live
+/// can be done there. Off (an expired one reads so) and unreadable are told
+/// apart, and an unreadable one can still be turned off. Turning it on is for a live
 /// participant and the owner's own sign-in (`canEnable`).
 export function standingTextState(participant, { unavailable = false, canEnable = false, now = Date.now() } = {}, words, when) {
   const said = words.externalStanding;
@@ -219,7 +219,7 @@ export function standingTextState(participant, { unavailable = false, canEnable 
   const on = until > now;
   const text = on
     ? said.on(when(until / 1000), setting.used_24h, setting.daily_limit)
-    : Number.isNaN(until) ? said.off : said.ended(when(until / 1000));
+    : said.off;
   return { text, on, canEnd: on, canSet: participant.state === "live" && canEnable };
 }
 
@@ -437,6 +437,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   // open standing text form is for.
   let asking = null;
   let setting = null;
+  // Turned off here with texts left over: the button stays, to press again.
+  const unsettled = new Set();
   externalSection.hidden = !externals;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
@@ -727,17 +729,20 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       });
       line.append(set);
     }
-    if (state.canEnd) {
+    if (state.canEnd || unsettled.has(participant.id)) {
       const end = document.createElement("button");
       end.type = "button";
       end.textContent = said.turnOff;
       end.addEventListener("click", async () => {
         end.disabled = true;
         try {
-          await request(`/api/external/participants/${encodeURIComponent(participant.id)}/end-standing-text`, { method: "POST" });
+          const ended = await request(`/api/external/participants/${encodeURIComponent(participant.id)}/end-standing-text`, { method: "POST" });
+          const left = ended?.unsent_left ?? null;
+          if (left === 0) unsettled.delete(participant.id);
+          else unsettled.add(participant.id);
           if (setting === participant.id) closeStanding();
           await refresh();
-          message.textContent = said.turnedOff;
+          message.textContent = left === 0 ? said.turnedOff : said.unsentLeft(left);
         } catch (error) {
           message.textContent = error.message;
           end.disabled = false;

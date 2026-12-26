@@ -126,7 +126,7 @@ test("a participant says whether text-only questions go out without asking, and 
     assert.deepEqual(state(null), { text: said.off, on: false, canEnd: false, canSet: true });
     assert.deepEqual(state({ ...setting, enabled: false }), { text: said.off, on: false, canEnd: false, canSet: true });
     // Run out: not said to be on, though the server still has it enabled.
-    assert.deepEqual(state({ ...setting, expires_at: "2027-01-09T00:00:00Z" }), { text: said.ended("2027-01-09"), on: false, canEnd: false, canSet: true });
+    assert.deepEqual(state({ ...setting, expires_at: "2027-01-09T00:00:00Z" }), { text: said.off, on: false, canEnd: false, canSet: true });
     // Unreadable is not "off", and can still be turned off.
     assert.deepEqual(state(null, { unavailable: true }), { text: said.unavailable, on: false, canEnd: true, canSet: false });
     // The token, and a participant whose device is gone, can only turn it off.
