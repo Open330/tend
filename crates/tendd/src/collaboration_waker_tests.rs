@@ -196,13 +196,25 @@ async fn a_worker_with_an_idle_row_cannot_receive_a_wake_until_startup_is_ready(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
-    assert_verified_launch_wake(AgentKind::Codex, "codex", "codex --no-daemon", true).await;
+    Box::pin(assert_verified_launch_wake(
+        AgentKind::Codex,
+        "codex",
+        "codex --no-daemon",
+        true,
+    ))
+    .await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_launch_without_a_provider_probe_uses_its_verified_idle_worker() {
-    assert_verified_launch_wake(AgentKind::Opencode, "opencode", "opencode", false).await;
+    Box::pin(assert_verified_launch_wake(
+        AgentKind::Opencode,
+        "opencode",
+        "opencode",
+        false,
+    ))
+    .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -468,9 +480,10 @@ async fn collaboration_waker_suppresses_progress_but_delivers_handoffs_without_a
         });
         let backends = vec![backend];
         let mut inflight = HashSet::new();
-        let progress_ids =
-            deliver_quiet_progress_burst(&mailbox, &store, &backends, payload, &sender, &recipient)
-                .await;
+        let progress_ids = Box::pin(deliver_quiet_progress_burst(
+            &mailbox, &store, &backends, payload, &sender, &recipient,
+        ))
+        .await;
         assert!(
             sends.lock().unwrap().is_empty(),
             "39 quiet notices must cause zero terminal writes"
@@ -3988,12 +4001,16 @@ async fn a_primary_stopped_on_an_error_is_left_alone_unless_it_waits_empty() {
     ] {
         let fixture = errored_primary(ago).await;
         fixture.screen.lock().unwrap().clone_from(&screen);
-        assert_eq!(held(&fixture).await.as_deref(), not_idle, "{screen}");
+        assert_eq!(
+            Box::pin(held(&fixture)).await.as_deref(),
+            not_idle,
+            "{screen}"
+        );
     }
 
     let fresh = errored_primary(time::Duration::seconds(1)).await;
     assert_eq!(
-        held(&fresh).await.as_deref(),
+        Box::pin(held(&fresh)).await.as_deref(),
         Some(PointerHoldReason::IdleTooShort.as_str())
     );
 
@@ -4009,7 +4026,7 @@ async fn a_primary_stopped_on_an_error_is_left_alone_unless_it_waits_empty() {
             at: OffsetDateTime::now_utc() - ago,
         })
         .await;
-    assert_eq!(held(&limited).await.as_deref(), not_idle);
+    assert_eq!(Box::pin(held(&limited)).await.as_deref(), not_idle);
 
     let asking = errored_primary(ago).await;
     asking
@@ -4027,7 +4044,7 @@ async fn a_primary_stopped_on_an_error_is_left_alone_unless_it_waits_empty() {
         .await
         .unwrap();
     assert_eq!(
-        held(&asking).await.as_deref(),
+        Box::pin(held(&asking)).await.as_deref(),
         Some(PointerHoldReason::AwaitingPerson.as_str())
     );
 }

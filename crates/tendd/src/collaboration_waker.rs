@@ -499,7 +499,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     collaboration.note_ready_pending_recipients(ready_pending);
 
-    Box::pin(wake_senders_of_ready_replies(
+    wake_senders_of_ready_replies(
         collaboration,
         &participants,
         &panes,
@@ -507,10 +507,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
         replies,
         wake_inflight,
         store,
-    ))
+    )
     .await;
 
-    Box::pin(wake_senders_of_external_questions(
+    wake_senders_of_external_questions(
         collaboration,
         &participants,
         &panes,
@@ -518,7 +518,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
         questions,
         wake_inflight,
         store,
-    ))
+    )
     .await;
     // Work and replies get the first opportunity. The ID-only notice uses
     // the same input guard, empty prompt proof and per-session wake slot.
@@ -1740,22 +1740,10 @@ async fn send_idle_primary_pointer(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
-    let protected = !request.user_authorized;
     let Some(reserved_at) =
         reserve_primary_pointer(collaboration, recipient, request, &ready).await
     else {
         return false;
-    };
-    let release = || async {
-        if protected {
-            collaboration
-                .release_protected_notice(&request.id, reserved_at)
-                .await
-        } else {
-            collaboration
-                .release_idle_primary_pointer(&request.id, reserved_at)
-                .await
-        }
     };
     // The person may have started typing while the reservation committed.
     let still_ready = Box::pin(primary_still_ready(
@@ -1767,7 +1755,7 @@ async fn send_idle_primary_pointer(
     ))
     .await;
     if let Err(reason) = still_ready {
-        let _ = release().await;
+        release_primary_pointer(collaboration, request, reserved_at).await;
         hold(reason).await;
         return false;
     }
@@ -1792,7 +1780,7 @@ async fn send_idle_primary_pointer(
             | tend::prompt_delivery::DeliveryRefused::WorkerDraining)
     ) {
         // Definitely nothing typed: the hook may take it, or a later scan.
-        let _ = release().await;
+        release_primary_pointer(collaboration, request, reserved_at).await;
         return false;
     }
     tracing::debug!(
@@ -1802,6 +1790,22 @@ async fn send_idle_primary_pointer(
         "idle primary pointer typed",
     );
     true
+}
+
+async fn release_primary_pointer(
+    collaboration: &CollaborationStore,
+    request: &CollaborationRequest,
+    reserved_at: time::OffsetDateTime,
+) {
+    let _ = if request.user_authorized {
+        collaboration
+            .release_idle_primary_pointer(&request.id, reserved_at)
+            .await
+    } else {
+        collaboration
+            .release_protected_notice(&request.id, reserved_at)
+            .await
+    };
 }
 
 async fn reserve_primary_pointer(
