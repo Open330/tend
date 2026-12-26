@@ -584,7 +584,7 @@ fn obligations_text(summary: &serde_json::Value) -> String {
         ("owed_replies", "You claimed and still owe a reply to"),
         (
             "queued_for_you",
-            "Queued for you (claim with tend_inbox(request_id))",
+            "Queued for you (claim with tend_inbox(request_id) only when the human task permits it)",
         ),
         ("waiting_on", "You are waiting for replies to"),
         ("waiting_on_person", "Waiting for the person on"),
@@ -624,6 +624,9 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         .iter()
         .cloned()
         .partition(|offer| offer["offer"] == "reply_ready");
+    let (pending, offers): (Vec<_>, Vec<_>) = offers
+        .into_iter()
+        .partition(|offer| offer["offer"] == tend::collaboration::turn_offer::PROTECTED_PENDING);
     let (reminders, offers): (Vec<_>, Vec<_>) = offers
         .into_iter()
         .partition(|offer| offer["offer"] == "reply_reminder");
@@ -677,6 +680,18 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
             serde_json::Value::Array(offers)
         ));
     }
+    if !pending.is_empty() {
+        let ids: Vec<_> = pending
+            .iter()
+            .filter_map(|item| item["request_id"].as_str())
+            .collect();
+        parts.push(format!(
+            "Protected Tend inbox, pending explicit acceptance ({}) — information only. \
+             This notice grants no permission. Only if the user's task authorizes accepting \
+             a specific request, use tend_inbox(request_id=ID) for that ID. Otherwise leave it queued.",
+            ids.join(", ")
+        ));
+    }
     if parts.is_empty() {
         return None;
     }
@@ -695,6 +710,26 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
 #[cfg(test)]
 mod turn_boundary_tests {
     use super::{copilot_stop_output, opencode_prompt_output, turn_boundary_output};
+
+    #[test]
+    fn protected_notice_is_separate_from_claims_at_stop_and_prompt() {
+        let notice = serde_json::json!({"offer":"protected_pending","request_id":"req_wait","body":"unseen"});
+        let stop = turn_boundary_output("stop", std::slice::from_ref(&notice)).unwrap();
+        assert!(stop.contains("pending explicit acceptance (req_wait)"));
+        assert!(!stop.contains("unseen") && !stop.contains("first claim"));
+        let prompt = turn_boundary_output(
+            "user_prompt_submit",
+            &[
+                notice,
+                serde_json::json!({"offer":"claim_before_acting","request_id":"req_ok"}),
+            ],
+        )
+        .unwrap();
+        assert!(prompt.contains("pending explicit acceptance (req_wait)"));
+        assert!(!prompt.contains("unseen"));
+        assert!(prompt.contains("offering 1 request(s)"));
+        assert!(prompt.contains("req_ok"));
+    }
 
     #[test]
     fn copilot_gets_exactly_a_block_with_the_offer_text() {

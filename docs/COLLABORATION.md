@@ -7,9 +7,10 @@ mailbox, not through terminal screen scraping.
 
 ## Human task priority
 
-Agent sessions default to `primary`. Incoming peer work stays queued without
-injecting a prompt or being claimed by the generic inbox. Human console requests
-and terminal replies to the primary's own outgoing requests still work.
+Agent sessions default to `primary`. Protected peer work stays queued until
+accepted. A notification can show the request ID, but the generic inbox cannot
+claim protected work. Human console requests and terminal replies to the
+primary's own outgoing requests still work.
 
 Automatic, provider and role selection choose only `worker` sessions. Peers
 created by `tend_call_peer` are workers. Missing workers are created by default
@@ -238,6 +239,24 @@ for generic work. Set `context_bound=true` only when the exact target conversati
 is required. Those requests and low-level exact-pane/alias messages remain
 queued on the primary. Accept one deliberately with `tend msg accept REQUEST --json` or
 `tend_inbox(request_id=REQUEST)`. Already claimed work stays with its owner.
+
+With `hook_transport = "primary"`, a protected session can learn that a
+request needs explicit acceptance. Set `notify=true` to request an ID-only
+notification at the end of the current turn. If the session is already idle,
+Tend can submit a fixed notice with that ID after 30 seconds of idle time.
+It verifies the sender and the exact recipient, checks for a pending human
+answer and checks twice for an empty input. A draft stays untouched.
+The first notification reserves the ID across both paths and the next
+submitted prompt. It neither claims the request nor grants permission.
+
+Without an explicit notification, eligible requests wait for a subsequent
+prompt. Quiet requests and dedicated review routes keep their existing
+behavior. `wake = "never"` disables Stop continuations and typed notices.
+
+Console requests, including those relayed by Fleet, can reach a busy primary
+at Stop or prompt submission through the same hook transport. A quiet notice
+waits for a prompt. Explicit `notify=false` keeps console requests to a primary
+pull-only. An offer leaves the request queued until the recipient claims it.
 
 When the user tells an agent to deliver to a primary, the agent adds
 `--user-authorized` to `tend msg send` or `tend peer` (MCP
