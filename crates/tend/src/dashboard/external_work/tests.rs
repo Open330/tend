@@ -7015,7 +7015,6 @@ async fn an_empty_fixed_set_is_never_widened() {
             &engagement.id,
             &["repo:https://example.test/a".into()],
             &[],
-            &[],
             2,
         )
         .unwrap();

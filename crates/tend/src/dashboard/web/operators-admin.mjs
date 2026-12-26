@@ -90,7 +90,7 @@ export function devicePairing(request) {
 /// `null` when the engagements could not be read (`engagements` is null): "no
 /// open engagements" is said only when that is known. Every field here is
 /// shown as text, never as HTML.
-export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000) {
+export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000, allowancesUnreadable = false) {
   const deviceNames = new Map(devices.map((device) => [device.id, device.name]));
   const rank = { live: 0, device_removed: 1, revoked: 2 };
   return participants
@@ -101,7 +101,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       const open = state === "revoked" ? [] : engagements === null ? null : engagements
         .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
         .sort((a, b) => a.expires_at - b.expires_at)
-        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at, textAllowance: e.text_allowance?.remaining > 0 ? e.text_allowance : null }));
+        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], inputLevel: e.input_level, expiresAt: e.expires_at, textAllowance: allowancesUnreadable ? { unreadable: true } : e.text_allowance && !e.text_allowance.ended_at ? e.text_allowance : null }));
       return {
         id: participant.id,
         name: participant.name,
@@ -189,6 +189,18 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
         ? words.externalUnasked(row.text_allowance.remaining, row.text_allowance.granted)
         : words.externalSendStates[status]);
     });
+}
+
+/// What an open engagement says about its text allowance, and whether there is
+/// anything to end: units left, or a send under it not on its way yet (one
+/// may be when the requests could not be read). `null` when it says nothing.
+export function textAllowanceState(engagement, rows, words) {
+  const allowance = engagement.textAllowance;
+  if (!allowance) return null;
+  if (allowance.unreadable) return { text: words.externalTextAllowanceUnavailable, canEnd: false };
+  const pending = !rows || rows.some((row) => row.engagement_id === engagement.id && row.text_allowance && sendStatus(row) === "queued");
+  if (!allowance.remaining && !pending) return null;
+  return { text: words.externalTextAllowance(allowance.remaining, allowance.granted), canEnd: true };
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -652,8 +664,9 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   }
 
   // What the owner allowed on the engagement's first send, and its end.
-  function textAllowanceLine(engagement) {
-    const line = note(words.externalTextAllowance(engagement.textAllowance.remaining, engagement.textAllowance.granted));
+  function textAllowanceLine(engagement, { text, canEnd }) {
+    const line = note(text);
+    if (!canEnd) return line;
     const end = document.createElement("button");
     end.type = "button";
     end.textContent = words.externalTextAllowanceEnd;
@@ -695,7 +708,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       closeAsk();
       return;
     }
-    const rows = externalParticipantRows(participants, engagements, devices);
+    const rows = externalParticipantRows(participants, engagementData?.engagements ?? null, devices, undefined, engagementData?.text_allowances_unavailable === true);
     if (!rows.length) externalList.append(note(words.externalNone));
     for (const participant of rows) {
       const details = [
@@ -735,7 +748,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
         if (engagement) {
           line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
           if (participant.state === "live") line.append(engagementButtons(participant, engagement, line));
-          if (engagement.textAllowance) line.append(textAllowanceLine(engagement));
+          const allowance = textAllowanceState(engagement, outbound, words);
+          if (allowance) line.append(textAllowanceLine(engagement, allowance));
           for (const sent of assignmentLines(outbound, engagement.id, words)) line.append(note(sent));
           if (asking?.id === engagement.id) line.append(askForm);
         }
@@ -768,14 +782,14 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     // An external read that fails says so in its own section; it never
     // hides the devices or operators.
     const external = (path, key) => (externals
-      ? request(path, { method: "GET" }).then((data) => data?.[key] ?? null, () => null)
+      ? request(path, { method: "GET" }).then((data) => (key ? data?.[key] : data) ?? null, () => null)
       : null);
-    const [operatorData, viewerData, deviceData, participants, engagements, outbound, works] = await Promise.all([
+    const [operatorData, viewerData, deviceData, participants, engagementData, outbound, works] = await Promise.all([
       login ? request("/api/operators", { method: "GET" }) : null,
       login ? request("/api/viewers", { method: "GET" }) : null,
       pairing ? request("/api/devices", { method: "GET" }) : null,
       external("/api/external/participants", "participants"),
-      external("/api/external/engagements", "engagements"),
+      external("/api/external/engagements"),
       external("/api/external/outbound", "outbound"),
       external("/api/works", "works"),
     ]);
@@ -783,7 +797,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     else current.textContent = words.pairTokenOperator;
     if (viewerData) renderViewers(viewerData);
     if (deviceData) renderDevices(deviceData);
-    if (externals) renderExternal(participants, engagements, deviceData?.devices || [], outbound, works);
+    if (externals) renderExternal(participants, engagementData, deviceData?.devices || [], outbound, works);
   }
 
   openForm.addEventListener("submit", async (event) => {

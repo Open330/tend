@@ -98,8 +98,9 @@ enum ExternalCmd {
         engagement: String,
     },
     /// End an engagement's text allowance (given on the dashboard when you
-    /// approved its first send): every new request asks you again. The
-    /// engagement stays open; `disengage` ends both.
+    /// approved its first send): new text asks you again (a request
+    /// identical to one you approved still does not). The engagement stays
+    /// open; `disengage` ends both.
     EndTextAllowance {
         /// The engagement id (from `tend external engagements`).
         engagement: String,

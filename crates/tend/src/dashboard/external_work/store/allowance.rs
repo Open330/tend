@@ -2,19 +2,20 @@
 //! owner may let up to N later text-only assignments on that engagement go
 //! out without another card (`docs/EXTERNAL.md`).
 //!
-//! Two tables, created beside the others within the same schema version (a
-//! released build neither reads nor writes them, so after a rollback it asks
-//! about every send, as before):
+//! The owner's choice is one additive table, `text_allowance`, created beside
+//! the others within the same schema version (a released build neither reads
+//! nor writes it, so after a rollback it asks about every new text, as
+//! before). A choice is keyed by the approved row and written before that row
+//! is sent. It becomes the engagement's allowance (its `engagement_id` is
+//! set, at most one per engagement) only in the transaction that confirms
+//! that row as the engagement's first send. Its `used` count is on the same
+//! line, so no part of the store can be lost that gives units back.
 //!
-//! - `text_allowance`: the owner's choice, keyed by the approved row, written
-//!   before that row is sent. It becomes the engagement's allowance (its
-//!   `engagement_id` is set, at most one per engagement) only in the
-//!   transaction that confirms that row as the engagement's first send.
-//! - `text_allowance_uses`: one line per row that went out under it, written
-//!   in the transaction that inserts the row. The row is charged once
-//!   whatever happens to it afterwards (a retry, a crash, the recovery
-//!   sweep), and no unit is given back if the send is refused later.
-use super::{Row, Store, DISPATCHING_NOTE};
+//! What went out under it is marked on the outbound row itself
+//! ([`CHARGED`]), in the transaction that counts it. The row is charged once
+//! whatever happens to it afterwards (a retry, a crash, the recovery sweep),
+//! and no unit is given back if the send is refused later.
+use super::{Payload, Row, Store, DISPATCHING_NOTE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
@@ -32,12 +33,17 @@ pub(in crate::dashboard) const TEXT_ALLOWANCE_PRESET: u32 = 10;
 pub(super) const SCHEMA: &str = "\
     CREATE TABLE IF NOT EXISTS text_allowance (row_id TEXT PRIMARY KEY, \
       engagement_id TEXT UNIQUE, granted INTEGER NOT NULL, \
-      created_at INTEGER NOT NULL, ended_at INTEGER); \
-    CREATE TABLE IF NOT EXISTS text_allowance_uses (row_id TEXT PRIMARY KEY, \
-      engagement_id TEXT NOT NULL, ordinal INTEGER NOT NULL, \
-      created_at INTEGER NOT NULL, UNIQUE (engagement_id, ordinal));";
-pub(super) const DROP_ALL: &str = "DROP TABLE IF EXISTS text_allowance; \
-    DROP TABLE IF EXISTS text_allowance_uses;";
+      used INTEGER NOT NULL DEFAULT 0, \
+      created_at INTEGER NOT NULL, ended_at INTEGER);";
+pub(super) const DROP_ALL: &str = "DROP TABLE IF EXISTS text_allowance;";
+
+/// Marks a charged outbound row, in `approval_reason` with its number after
+/// it. A row that needed the owner has a card and another reason; a released
+/// build shows the reason only for a row with a card.
+const CHARGED: &str = "text allowance use ";
+/// [`CHARGED`] rows, as an SQL condition on `outbound`.
+pub(super) const IS_CHARGED: &str =
+    "(card_body IS NULL AND approval_reason LIKE 'text allowance use %')";
 
 /// The note on a charged row refused because its allowance ended first.
 pub(in crate::dashboard) const ENDED_NOTE: &str =
@@ -175,39 +181,25 @@ impl Store {
                 return Ok(Some((existing, false)));
             }
         }
-        let granted: Option<i64> = transaction
+        let used: Option<i64> = transaction
             .query_row(
-                "SELECT granted FROM text_allowance \
-                 WHERE engagement_id = ?1 AND ended_at IS NULL",
-                params![row.engagement_id],
+                "UPDATE text_allowance SET used = used + 1 \
+                 WHERE engagement_id = ?1 AND ended_at IS NULL AND used < MIN(granted, ?2) \
+                 RETURNING used",
+                params![row.engagement_id, MAX_TEXT_ALLOWANCE],
                 |row| row.get(0),
             )
             .optional()
             .map_err(io::Error::other)?;
-        let Some(granted) = granted.map(units) else {
+        let Some(used) = used else {
             return Ok(None);
         };
-        let used: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(ordinal), 0) FROM text_allowance_uses \
-                 WHERE engagement_id = ?1",
-                params![row.engagement_id],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if used >= i64::from(granted) {
-            return Ok(None);
-        }
-        Self::insert_in(&transaction, row)?;
-        transaction
-            .execute(
-                "INSERT INTO text_allowance_uses (row_id, engagement_id, ordinal, created_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![row.id, row.engagement_id, used + 1, row.created_at],
-            )
-            .map_err(io::Error::other)?;
+        let mut row = row.clone();
+        row.approval_reason = Some(format!("{CHARGED}{used}"));
+        row.card_body = None;
+        Self::insert_in(&transaction, &row)?;
         transaction.commit().map_err(io::Error::other)?;
-        Ok(Some((row.clone(), true)))
+        Ok(Some((row, true)))
     }
 
     /// End an engagement's allowance now. Its charged sends not on their way
@@ -233,9 +225,10 @@ impl Store {
         }
         transaction
             .execute(
-                "UPDATE outbound SET state = 'refused', note = ?2, updated_at = ?3 \
-                 WHERE state = 'awaiting_approval' AND id IN \
-                 (SELECT row_id FROM text_allowance_uses WHERE engagement_id = ?1)",
+                &format!(
+                    "UPDATE outbound SET state = 'refused', note = ?2, updated_at = ?3 \
+                     WHERE state = 'awaiting_approval' AND engagement_id = ?1 AND {IS_CHARGED}"
+                ),
                 params![engagement_id, ENDED_NOTE, at],
             )
             .map_err(io::Error::other)?;
@@ -248,9 +241,12 @@ impl Store {
     pub(in crate::dashboard) fn allowance_ended(&self, row_id: &str) -> io::Result<bool> {
         self.connection()
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM text_allowance_uses u \
-                 WHERE u.row_id = ?1 AND NOT EXISTS (SELECT 1 FROM text_allowance a \
-                   WHERE a.engagement_id = u.engagement_id AND a.ended_at IS NULL))",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM outbound o \
+                     WHERE o.id = ?1 AND {IS_CHARGED} AND NOT EXISTS \
+                     (SELECT 1 FROM text_allowance a \
+                      WHERE a.engagement_id = o.engagement_id AND a.ended_at IS NULL))"
+                ),
                 params![row_id],
                 |row| row.get(0),
             )
@@ -278,19 +274,25 @@ impl Store {
     pub(in crate::dashboard) fn allowance_uses(&self) -> io::Result<HashMap<String, AllowanceUse>> {
         let connection = self.connection();
         let mut statement = connection
-            .prepare(
-                "SELECT u.row_id, u.ordinal, COALESCE(a.granted, 0) FROM text_allowance_uses u \
-                 LEFT JOIN text_allowance a ON a.engagement_id = u.engagement_id",
-            )
+            .prepare(&format!(
+                "SELECT o.id, o.approval_reason, COALESCE(a.granted, 0) FROM outbound o \
+                 LEFT JOIN text_allowance a ON a.engagement_id = o.engagement_id \
+                 WHERE {IS_CHARGED}"
+            ))
             .map_err(io::Error::other)?;
         let uses = statement
             .query_map([], |row| {
                 let granted = units(row.get(2)?);
+                let reason: String = row.get(1)?;
+                let used = reason
+                    .strip_prefix(CHARGED)
+                    .and_then(|used| used.parse().ok())
+                    .unwrap_or(granted);
                 Ok((
                     row.get(0)?,
                     AllowanceUse {
                         granted,
-                        remaining: granted.saturating_sub(units(row.get(1)?)),
+                        remaining: granted.saturating_sub(used),
                     },
                 ))
             })
@@ -305,10 +307,8 @@ impl Store {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT a.engagement_id, a.granted, a.ended_at, \
-                 (SELECT COUNT(*) FROM text_allowance_uses u \
-                  WHERE u.engagement_id = a.engagement_id) \
-                 FROM text_allowance a WHERE a.engagement_id IS NOT NULL",
+                "SELECT engagement_id, granted, ended_at, used \
+                 FROM text_allowance WHERE engagement_id IS NOT NULL",
             )
             .map_err(io::Error::other)?;
         let allowances = statement
@@ -331,15 +331,57 @@ impl Store {
         allowances
     }
 
-    /// The ids of every charged row: the owner never saw what they hold.
-    pub(in crate::dashboard) fn charged_ids(&self) -> io::Result<HashSet<String>> {
-        Ok(self.allowance_uses()?.into_keys().collect())
+    /// The payload hashes on an engagement that went out under the allowance
+    /// and that the owner never approved: no sent row with the same payload
+    /// has an approval card. A released build run in between (a rollback) may
+    /// have recorded them as approved, and sent them again as such, so for
+    /// these neither that record nor an uncharged send counts.
+    pub(super) fn unseen_hashes(&self, engagement_id: &str) -> io::Result<HashSet<String>> {
+        let connection = self.connection();
+        let hashes = |condition: &str| -> io::Result<HashSet<String>> {
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT payload FROM outbound WHERE engagement_id = ?1 \
+                     AND kind = 'assignment' AND {condition}"
+                ))
+                .map_err(io::Error::other)?;
+            let payloads = statement
+                .query_map(params![engagement_id], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
+            payloads
+                .iter()
+                .map(|payload| {
+                    serde_json::from_str::<Payload>(payload)
+                        .map(|payload| payload.approval_hash())
+                        .map_err(io::Error::other)
+                })
+                .collect()
+        };
+        let charged = hashes(IS_CHARGED)?;
+        if charged.is_empty() {
+            return Ok(charged);
+        }
+        let seen = hashes("state = 'sent' AND approval_request_id IS NOT NULL")?;
+        Ok(charged.difference(&seen).cloned().collect())
     }
 
     /// Run `sql` as it is, to damage or inspect a store in a test.
     #[cfg(test)]
     pub(in crate::dashboard) fn execute_for_test(&self, sql: &str) {
         self.connection().execute_batch(sql).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(in crate::dashboard) fn tables_for_test(&self) -> Vec<String> {
+        self.connection()
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     #[cfg(test)]

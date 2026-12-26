@@ -170,6 +170,90 @@ async fn a_text_sent_under_the_allowance_is_not_an_approved_text() {
     assert_eq!(again["state"], "awaiting_approval", "{again}");
 }
 
+/// A rollback: the last unit goes on a text, the released build records it as
+/// approved and sends it again on its own, and this build comes back. Neither
+/// that record nor the uncharged repeat is the owner's approval, before the
+/// first repair or after it; the owner's own approval of the text is.
+#[tokio::test]
+async fn a_released_builds_repeat_of_an_unseen_text_is_no_approval() {
+    let env = env().await;
+    let (engagement, token) = allowed(&env, Some(1)).await;
+    let sent = ask(&env, &engagement, text("Same words")).await;
+    assert_eq!(sent["state"], "sent", "{sent}");
+    finish(&env, &token, &sent).await;
+    let store = &env.state.outbound;
+    let hash = text("Same words").approval_hash();
+    store.approve_payload(&engagement.id, &hash, 1).unwrap();
+    let repeat = Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: engagement.participant_id.clone(),
+        payload: text("Same words"),
+        state: State::Sent,
+        request_id: Some("xdispatch-00000000-0000-0000-0000-000000000009-x".into()),
+        ..stored("", Some("repeat"))
+    };
+    store.insert(&repeat).unwrap();
+
+    // Before any sweep: the gate itself.
+    assert!(!store.payload_approved(&engagement.id, &hash).unwrap());
+    env.relay()
+        .repair_sent_bookkeeping(&mut super::super::Blocked::default());
+    assert!(!store.payload_approved(&engagement.id, &hash).unwrap());
+    assert_eq!(
+        store.count_for_test(&format!(
+            "SELECT COUNT(*) FROM approved_payloads WHERE payload_hash = '{hash}'"
+        )),
+        0,
+        "nothing is left for the next rollback either"
+    );
+    let asked = ask(&env, &engagement, text("Same words")).await;
+    assert_eq!(asked["state"], "awaiting_approval", "{asked}");
+
+    // The owner approves exactly that text: from then on it goes directly.
+    approve(&env, &asked, None).await;
+    assert_eq!(row(&env, &asked).state, State::Sent);
+    finish(&env, &token, &asked).await;
+    env.relay().process_approvals().await;
+    assert!(store.payload_approved(&engagement.id, &hash).unwrap());
+    let again = ask(&env, &engagement, text("Same words")).await;
+    assert_eq!(again["state"], "sent", "{again}");
+    assert_eq!(uses(&env), 1);
+}
+
+/// Whichever single table is lost, reopening the store gives no unit back.
+#[test]
+fn losing_any_one_table_gives_no_unit_back() {
+    let tables = {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
+        store.tables_for_test()
+    };
+    assert!(tables.iter().any(|t| t == "text_allowance"), "{tables:?}");
+    for table in tables {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbound.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.choose_allowance("xo_first", 1, 1).unwrap();
+            store.execute_for_test("UPDATE text_allowance SET engagement_id = 'e1'");
+            assert!(store
+                .insert_charged(&stored("xo_1", None))
+                .unwrap()
+                .is_some());
+            store.execute_for_test(&format!("DROP TABLE {table}"));
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(
+            store
+                .insert_charged(&stored("xo_2", None))
+                .unwrap()
+                .is_none(),
+            "{table} lost"
+        );
+    }
+}
+
 #[tokio::test]
 async fn inputs_basis_and_answers_are_never_covered() {
     let env = env().await;
@@ -581,8 +665,7 @@ async fn the_owner_ends_it_and_the_engagement_stays_open() {
 async fn a_store_failure_asks_the_owner() {
     for damage in [
         "DROP TABLE text_allowance",
-        "DROP TABLE text_allowance_uses",
-        "CREATE TRIGGER no_charge BEFORE INSERT ON text_allowance_uses \
+        "CREATE TRIGGER no_charge BEFORE UPDATE OF used ON text_allowance \
          BEGIN SELECT RAISE(ABORT, 'disk full'); END",
     ] {
         let env = env().await;
@@ -726,7 +809,7 @@ fn a_released_store_gains_the_tables_and_keeps_its_rows() {
         let store = Store::open(&path).unwrap();
         store.insert(&stored("xo_old", Some("d1"))).unwrap();
         store.approve_payload("e1", "hash", 1).unwrap();
-        store.execute_for_test("DROP TABLE text_allowance; DROP TABLE text_allowance_uses");
+        store.execute_for_test("DROP TABLE text_allowance");
     }
     for _ in 0..2 {
         let store = Store::open(&path).unwrap();

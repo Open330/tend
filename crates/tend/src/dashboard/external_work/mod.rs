@@ -1135,8 +1135,9 @@ impl Relay {
         };
         // Text only, on an engagement whose first send the owner approved with
         // a text allowance: recorded as a direct send and charged in the same
-        // transaction. Anything else (none, ended, used up, the store not
-        // readable or writable) goes on to ask the owner.
+        // transaction. Anything else (none, ended, used up, the allowance not
+        // readable or writable) goes on to ask the owner, which itself needs
+        // a store that can record the card: without one the proposal fails.
         if reason.as_deref() == Some(TEXT_CHANGED) && row.payload.text_only() {
             let mut direct = row.clone();
             direct.approval_reason = None;
@@ -1381,7 +1382,7 @@ impl Relay {
         );
         if first && !row.payload.inputs().is_empty() {
             body.push_str(
-                "\nApproving also fixes these inputs as the engagement's fixed input set: later sends that use only them (and short text) go without asking.\n",
+                "\nApproving also fixes these inputs as the engagement's fixed input set. A later request with only these inputs goes without asking when it is identical to one you approved; new text asks again.\n",
             );
         }
         Ok(NewRequest {
@@ -1862,13 +1863,6 @@ impl Relay {
                     Payload::Assignment { .. } | Payload::Answer { .. }
                 )
         });
-        let Some(charged) = blocked.hold(
-            "",
-            "read the sends under a text allowance",
-            self.store.charged_ids(),
-        ) else {
-            return;
-        };
         sent.sort_by(|a, b| a.engagement_id.cmp(&b.engagement_id));
         for rows in sent.chunk_by(|a, b| a.engagement_id == b.engagement_id) {
             let engagement_id = &rows[0].engagement_id;
@@ -1878,19 +1872,10 @@ impl Relay {
             // send stayed inside the real first set, so this never widens
             // it, and an input outside it asks the owner again.
             let common_keys: Vec<String> = common_input_keys(rows);
-            // A send under the text allowance is no approval of its payload.
-            let (unseen, approved): (Vec<&Row>, Vec<&Row>) = rows
+            let hashes: Vec<String> = rows
                 .iter()
                 .filter(|row| matches!(row.payload, Payload::Assignment { .. }))
-                .partition(|row| charged.contains(&row.id));
-            let hashes: Vec<String> = approved
-                .iter()
                 .map(|row| row.payload.approval_hash())
-                .collect();
-            let unseen: Vec<String> = unseen
-                .iter()
-                .map(|row| row.payload.approval_hash())
-                .filter(|hash| !hashes.contains(hash))
                 .collect();
             blocked.hold(
                 engagement_id,
@@ -1899,7 +1884,6 @@ impl Relay {
                     engagement_id,
                     &common_keys,
                     &hashes,
-                    &unseen,
                     now_unix(),
                 ),
             );

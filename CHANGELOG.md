@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Let an external participant's next questions go out without asking you each time, if you choose to. When you approve an engagement's first send on the web dashboard, you can also allow up to a number of later text-only questions (10 suggested, 25 at most). What an agent writes may then leave before you see it. It is off unless you tick it. Anything with a file, repository or commit, and every reply to the participant, still waits for you. `tend external outbound` marks what went out this way and how many are left, and `tend external end-text-allowance ENGAGEMENT` ends it.
+- Let an external participant's next questions go out without asking you each time, if you choose to. When you approve an engagement's first send on the web dashboard, you can also allow up to a number of later text-only questions (10 suggested, 25 at most). What an agent writes, including anything it pastes into the text, may then leave before you see it. It is off unless you tick it. Requests with an attached file, repository or commit, and replies to the participant, are not covered. `tend external outbound` marks what went out this way and how many are left, and `tend external end-text-allowance ENGAGEMENT` ends it.
 
 ## [0.10.90] - 2026-12-27
 

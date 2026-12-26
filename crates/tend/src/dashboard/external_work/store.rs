@@ -532,9 +532,12 @@ impl Store {
         }
         transaction
             .execute(
-                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
-                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS \
-                 (SELECT 1 FROM text_allowance_uses WHERE row_id = ?4)",
+                &format!(
+                    "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                     SELECT ?1, ?2, ?3 WHERE NOT EXISTS \
+                     (SELECT 1 FROM outbound WHERE id = ?4 AND {})",
+                    allowance::IS_CHARGED
+                ),
                 params![engagement_id, payload_hash, at, id],
             )
             .map_err(io::Error::other)?;
@@ -557,21 +560,21 @@ impl Store {
     /// keeps): every sent assignment's payload hash remembered as approved,
     /// and, when the engagement has no fixed input set yet, the first send's
     /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
-    /// so a stop in between left it undone. `unseen_hashes` went out under the
-    /// text allowance only: a released build run in between (a rollback)
-    /// records them as approved, which is undone here.
+    /// so a stop in between left it undone. A payload the owner saw only as a
+    /// send under the text allowance is not remembered, and what a released
+    /// build recorded about it is removed ([`Self::unseen_hashes`]).
     pub(in crate::dashboard) fn repair_sent_bookkeeping(
         &self,
         engagement_id: &str,
         common_keys: &[String],
         payload_hashes: &[String],
-        unseen_hashes: &[String],
         at: i64,
     ) -> io::Result<()> {
+        let unseen = self.unseen_hashes(engagement_id)?;
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
         fix_set_once(&transaction, engagement_id, common_keys, at)?;
-        for hash in payload_hashes {
+        for hash in payload_hashes.iter().filter(|hash| !unseen.contains(*hash)) {
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
@@ -580,7 +583,7 @@ impl Store {
                 )
                 .map_err(io::Error::other)?;
         }
-        for hash in unseen_hashes {
+        for hash in &unseen {
             transaction
                 .execute(
                     "DELETE FROM approved_payloads WHERE engagement_id = ?1 AND payload_hash = ?2",
@@ -1006,11 +1009,16 @@ impl Store {
     }
 
     /// Whether this exact payload hash was approved on this engagement before.
+    /// One that ever went out under the text allowance counts only with the
+    /// owner's own approval of it on record ([`Self::unseen_hashes`]).
     pub(in crate::dashboard) fn payload_approved(
         &self,
         engagement_id: &str,
         payload_hash: &str,
     ) -> io::Result<bool> {
+        if self.unseen_hashes(engagement_id)?.contains(payload_hash) {
+            return Ok(false);
+        }
         self.connection()
             .query_row(
                 "SELECT COUNT(*) FROM approved_payloads WHERE engagement_id = ?1 \
