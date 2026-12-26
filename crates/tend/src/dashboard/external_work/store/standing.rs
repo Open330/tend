@@ -51,7 +51,7 @@ pub(super) const DROP_ALL: &str = "DROP TABLE IF EXISTS standing_text; \
 /// only for a row with a card.
 const CHARGED: &str = "standing text";
 /// [`CHARGED`] rows, as an SQL condition on `outbound`.
-const IS_CHARGED: &str = "(card_body IS NULL AND approval_reason = 'standing text')";
+const IS_CHARGED: &str = "(card_body IS NULL AND approval_reason IS 'standing text')";
 
 /// Whether a `standing_text` line lets a text go now (`:now`). Anything out of
 /// range, set in the future (the clock was moved back) or not a number does
@@ -62,12 +62,51 @@ const IN_FORCE: &str = "(enabled = 1 AND daily_limit BETWEEN 1 AND 25 \
 
 /// The participant's (`:participant`) sends without asking after `:since`,
 /// those dated in the future included: a clock moved back gives none back.
+/// One that is not known to have gone, and still may, holds its place
+/// whatever its age, so nothing takes it before it is dated to its delivery
+/// ([`date_delivery`]). One that asks the owner or is refused stops holding
+/// it in the write that makes it so, and counts for the rest of the 24 hours
+/// from when it was charged: an attempt is never given back early.
 const USED: &str = "(SELECT COUNT(*) FROM (\
      SELECT row_id FROM standing_text_charges \
        WHERE participant_id = :participant AND charged_at > :since \
      UNION SELECT id FROM outbound WHERE participant_id = :participant \
-       AND created_at > :since \
-       AND card_body IS NULL AND approval_reason = 'standing text'))";
+       AND card_body IS NULL AND approval_reason = 'standing text' \
+       AND (created_at > :since OR state = 'awaiting_approval' \
+         OR (state = 'sent' AND note = 'dispatching'))))";
+
+/// What the setting says of a row about to be written to the mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::dashboard) enum Charge {
+    /// It was not to go without asking.
+    None,
+    /// It may, while the clock is before this time.
+    Until(i64),
+    /// It was to, and may not any more.
+    Lapsed,
+}
+
+/// Date a charge to its delivery, in the transaction that records the
+/// delivery: until then the row holds its place by its state ([`USED`]). `at`
+/// is read after the mailbox has it, so it is never too early; a delivery
+/// found by recovery is dated to when it was found. Only for a row still on
+/// its way without a card, so an approved card is not dated again. A charge
+/// whose line was lost gets one.
+pub(super) fn date_delivery(connection: &Connection, row_id: &str, at: i64) -> io::Result<()> {
+    connection
+        .execute(
+            &format!(
+                "INSERT INTO standing_text_charges (row_id, participant_id, grant_id, charged_at) \
+                 SELECT id, participant_id, '', ?2 FROM outbound \
+                   WHERE id = ?1 AND {IS_CHARGED} AND state = 'sent' AND note = ?3 \
+                 ON CONFLICT(row_id) DO UPDATE SET \
+                   charged_at = MAX(charged_at, excluded.charged_at)"
+            ),
+            params![row_id, at, DISPATCHING_NOTE],
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
 
 /// What to run right after [`SCHEMA`], read before it. A store with some of
 /// the tables but not all has lost one, so its count may be partial: every
@@ -189,7 +228,7 @@ impl Store {
     /// Turn the setting off. The caller holds the send lock, so no charged
     /// send is between its last check and the mailbox. It then makes those
     /// that have not reached it ask ([`Self::charged_unsent`]); one it misses
-    /// is caught by [`Self::standing_lapsed`].
+    /// is caught by [`Self::charge`].
     pub(in crate::dashboard) fn end_standing(
         &self,
         participant_id: &str,
@@ -292,43 +331,47 @@ impl Store {
         Ok(Some((row, true)))
     }
 
-    /// Whether `row_id` was to go without asking and may not any more: the
-    /// setting it was charged to is off, expired, replaced by a later one or
-    /// not on record, or it was charged 24 hours ago or more, so it is no
-    /// longer in the count that a delivery now belongs to. Asked right before
-    /// every write to the mailbox. The limit is not asked again: a row charged
-    /// since is still counted.
-    pub(in crate::dashboard) fn standing_lapsed(&self, row_id: &str, at: i64) -> io::Result<bool> {
-        self.connection()
+    /// Whether `row_id` was to go without asking, and until when it may. It may
+    /// not when the setting it was charged to is off, expired, replaced by a
+    /// later one or not on record, or 24 hours after it was charged. Asked
+    /// right before every write to the mailbox, which is given the time to
+    /// refuse a write that comes later. The limit is not asked again: the row
+    /// has held its place since it was charged ([`USED`]).
+    pub(in crate::dashboard) fn charge(&self, row_id: &str, at: i64) -> io::Result<Charge> {
+        let found = self
+            .connection()
             .query_row(
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM outbound o WHERE o.id = :row AND {IS_CHARGED} \
-                     AND NOT EXISTS (SELECT 1 FROM standing_text s \
+                    "SELECT {IS_CHARGED}, (SELECT MIN(s.expires_at, o.created_at + {DAY}, \
+                       c.charged_at + {DAY}) \
+                       FROM standing_text s \
                        JOIN standing_text_charges c ON c.participant_id = s.participant_id \
                          AND c.grant_id = s.grant_id \
                        WHERE c.row_id = o.id AND s.participant_id = o.participant_id \
-                       AND o.created_at > :since AND c.charged_at > :since \
-                       AND {IN_FORCE}))"
+                       AND {IN_FORCE}) \
+                     FROM outbound o WHERE o.id = :row"
                 ),
-                named_params! { ":row": row_id, ":now": at, ":since": at - DAY },
-                |row| row.get(0),
+                named_params! { ":row": row_id, ":now": at },
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
-            .map_err(io::Error::other)
+            .optional()
+            .map_err(io::Error::other)?;
+        Ok(match found {
+            Some((true, Some(until))) if at < until => Charge::Until(until),
+            Some((true, _)) => Charge::Lapsed,
+            _ => Charge::None,
+        })
     }
 
-    /// Date `row_id`'s charge, if it has one, to its delivery. Counted from
-    /// when it was proposed, a send delivered hours later would leave the
-    /// count early and let more than the limit arrive in 24 hours. The row's
-    /// own `created_at` stays, so a send that keeps failing still ages out.
-    pub(in crate::dashboard) fn date_charge(&self, row_id: &str, at: i64) -> io::Result<()> {
-        self.connection()
-            .execute(
-                "UPDATE standing_text_charges SET charged_at = ?2 \
-                 WHERE row_id = ?1 AND charged_at < ?2",
-                params![row_id, at],
-            )
-            .map(|_| ())
-            .map_err(io::Error::other)
+    /// [`date_delivery`] by itself, for a write that reached the mailbox just
+    /// after the time it was given: it is held there closed, the row is
+    /// refused, and the participant may still read it, so it counts.
+    pub(in crate::dashboard) fn date_closed_delivery(
+        &self,
+        row_id: &str,
+        at: i64,
+    ) -> io::Result<()> {
+        date_delivery(&self.connection(), row_id, at)
     }
 
     /// The participant's rows charged to go without asking and not known to

@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use store::{Row, State};
+use store::{Charge, Row, State};
 
 pub(in crate::dashboard) mod routes;
 pub(in crate::dashboard) mod store;
@@ -626,7 +626,7 @@ fn different_request(id: &str) -> SendFailure {
 }
 
 /// The refusal of an assignment the mailbox committed already cancelled.
-const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment could be sent";
+const EXPIRED_BEFORE_SENT: &str = "the engagement, or the time it could go without asking, ended before the assignment could be sent";
 
 /// The mailbox request an approved assignment row is dispatched as: its
 /// proposer, the request (its dispatch id the row's own uuid) and that uuid.
@@ -1925,13 +1925,22 @@ impl Relay {
         // The last thing before the write, on every path to it: a text that
         // was to go without asking still may. Pending, not refused: the row
         // waits for the owner now, and the next sweep makes its card.
-        if self.ask_if_lapsed(row, engagement)? {
-            return Err(SendFailure::Pending(STANDING_ENDED.into()));
+        let charge = self.store.charge(&row.id, now_unix()).map_err(pending)?;
+        let mut deadline = engagement_deadline(engagement);
+        match charge {
+            Charge::None => {}
+            Charge::Lapsed => {
+                self.ask_instead(row, engagement, STANDING_ENDED)?;
+                return Err(SendFailure::Pending(STANDING_ENDED.into()));
+            }
+            // The write may wait. The mailbox refuses it from this time on,
+            // checked under its own lock.
+            Charge::Until(until) => {
+                let until = time::OffsetDateTime::from_unix_timestamp(until)
+                    .map_err(|error| SendFailure::Pending(error.to_string()))?;
+                deadline = Some(deadline.map_or(until, |deadline| deadline.min(until)));
+            }
         }
-        // It counts from its delivery, not from when it was proposed.
-        self.store
-            .date_charge(&row.id, now_unix())
-            .map_err(pending)?;
         let (proposer, request, _) = assignment_request(row)?;
         #[cfg(test)]
         let _written = self.store.write_gate.lock().await;
@@ -1939,11 +1948,23 @@ impl Relay {
             proposer,
             endpoint(engagement),
             request,
-            engagement_deadline(engagement),
+            deadline,
         ))
-        .await
-        .map_err(SendFailure::from)?;
+        .await;
+        // Nothing was written: the owner is asked, unless it was the
+        // engagement that ran out.
+        if matches!(
+            dispatched,
+            Err(collaboration::CollaborationError::EndpointExpired(_))
+        ) && self.ask_if_lapsed(row, engagement)?
+        {
+            return Err(SendFailure::Pending(STANDING_ENDED.into()));
+        }
+        let dispatched = dispatched.map_err(SendFailure::from)?;
         if dispatched.status.is_terminal() {
+            self.store
+                .date_closed_delivery(&row.id, now_unix())
+                .map_err(pending)?;
             return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
         }
         Ok(dispatched.id)
@@ -2286,6 +2307,9 @@ impl Relay {
                             retirement.evidence == collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE
                         })
                     {
+                        self.store
+                            .date_closed_delivery(&row.id, now_unix())
+                            .map_err(pending)?;
                         return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
                     }
                     return Ok(Some(found));
@@ -2384,11 +2408,7 @@ impl Relay {
     /// still on, not expired and the one it was charged to, and the row was
     /// charged less than 24 hours ago.
     fn ask_if_lapsed(&self, row: &Row, engagement: &Engagement) -> Result<bool, SendFailure> {
-        if !self
-            .store
-            .standing_lapsed(&row.id, now_unix())
-            .map_err(pending)?
-        {
+        if self.store.charge(&row.id, now_unix()).map_err(pending)? != Charge::Lapsed {
             return Ok(false);
         }
         self.ask_instead(row, engagement, STANDING_ENDED)

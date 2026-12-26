@@ -1,7 +1,7 @@
 //! The owner's standing text setting: what it lets go without asking, that
 //! every doubt asks, who may turn it on, how it ends, and that nothing gives
 //! a send back to its 24-hour count.
-use super::super::store::{Row, Store, MAX_DAILY, MAX_DAYS};
+use super::super::store::{Charge, Row, Store, MAX_DAILY, MAX_DAYS};
 use super::super::unread::{Cleared, Fixed, PrivateNames, SignedInOwner};
 use super::super::SendFailure;
 use super::*;
@@ -207,6 +207,17 @@ fn charge(store: &Store, id: &str, at: i64) -> bool {
         .insert_charged(&row, &Cleared::for_test(&row.payload), at, || true)
         .unwrap()
         .is_some()
+}
+
+/// [`charge`], and delivered in the same second.
+fn sent(store: &Store, id: &str, at: i64) -> bool {
+    charge(store, id, at)
+        && store
+            .transition(id, State::AwaitingApproval, State::Sending, None, None, at)
+            .unwrap()
+        && store
+            .confirm_dispatch(id, "r", "e1", None, "hash", at)
+            .unwrap()
 }
 
 fn set(store: &Store, days: u32, daily_limit: u32, at: i64) {
@@ -928,13 +939,13 @@ fn the_count_is_of_the_last_24_hours() {
     let store = Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
     let start = 1_000_000;
     set(&store, 10, 2, start);
-    assert!(charge(&store, "xo_1", start));
-    assert!(charge(&store, "xo_2", start + 3600));
+    assert!(sent(&store, "xo_1", start));
+    assert!(sent(&store, "xo_2", start + 3600));
     assert!(!charge(&store, "xo_3", start + DAY - 1));
-    assert!(charge(&store, "xo_4", start + DAY));
+    assert!(sent(&store, "xo_4", start + DAY));
     assert!(!charge(&store, "xo_5", start + DAY + 3599));
     // Expired, whatever the count.
-    assert!(charge(&store, "xo_6", start + 10 * DAY - 1));
+    assert!(sent(&store, "xo_6", start + 10 * DAY - 1));
     assert!(!charge(&store, "xo_7", start + 10 * DAY));
 }
 
@@ -1038,7 +1049,11 @@ fn losing_any_of_its_tables_turns_every_setting_off() {
             assert!(!charge(&store, "xo_2", 1001), "{table} lost");
         }
         let store = Store::open(&path).unwrap();
-        assert!(store.standing_lapsed("xo_1", 1001).unwrap(), "{table} lost");
+        assert_eq!(
+            store.charge("xo_1", 1001).unwrap(),
+            Charge::Lapsed,
+            "{table} lost"
+        );
         set(&store, 30, 2, 1002);
         assert_eq!(store.standing("p1", 1002).unwrap().unwrap().used_24h, 1);
         assert!(charge(&store, "xo_2", 1002));
@@ -1190,8 +1205,7 @@ async fn a_send_the_mailbox_does_not_have_asks_once_the_setting_ended() {
     }
 }
 
-/// A send charged a day ago is no longer in the count, so it does not go out
-/// now beside a full day's worth: the owner is asked. One the mailbox already
+/// A send charged a day ago does not go out any more: the owner is asked. One the mailbox already
 /// had is kept.
 #[tokio::test]
 async fn a_send_charged_a_day_ago_asks_unless_it_already_left() {
@@ -1212,7 +1226,7 @@ async fn a_send_charged_a_day_ago_asks_unless_it_already_left() {
             now() - DAY,
             row.id
         ));
-        assert_eq!(used(&env, &engagement.participant_id), 0);
+        assert_eq!(used(&env, &engagement.participant_id), 1, "it may still go");
         let before = dispatched(&env, &engagement).await;
         if !already_left {
             let sent = env.relay().dispatch_assignment(&row, &engagement).await;
@@ -1224,11 +1238,203 @@ async fn a_send_charged_a_day_ago_asks_unless_it_already_left() {
             let after = env.state.outbound.get(&row.id).unwrap().unwrap();
             assert_eq!(after.state, State::Sent, "{case}");
             assert_eq!(after.approval_request_id, None, "{case}");
+            assert_eq!(used(&env, &engagement.participant_id), 1, "{case}");
         } else {
+            // As a card it stops holding its place, and approving it does not
+            // take one of today's.
+            assert_eq!(used(&env, &engagement.participant_id), 0, "{case}");
             approve(&env, &card_of(&env, &row.id)).await;
             assert_eq!(dispatched(&env, &engagement).await, before + 1, "{case}");
+            assert_eq!(used(&env, &engagement.participant_id), 0, "{case}");
         }
     }
+}
+
+/// The last check of A at one second under a day, a proposal of B at a day,
+/// then A is delivered: B has no place, until a day after A went.
+#[test]
+fn a_send_that_may_still_go_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
+    set(&store, 30, 1, 1000);
+    assert!(charge(&store, "xo_a", 1000));
+    let on_its_way = |id: &str, at| {
+        assert!(store
+            .transition(id, State::AwaitingApproval, State::Sending, None, None, at)
+            .unwrap());
+    };
+    on_its_way("xo_a", 1000 + DAY - 1);
+    assert_eq!(
+        store.charge("xo_a", 1000 + DAY - 1).unwrap(),
+        Charge::Until(1000 + DAY)
+    );
+    assert_eq!(store.charge("xo_a", 1000 + DAY).unwrap(), Charge::Lapsed);
+    assert!(!charge(&store, "xo_b", 1000 + DAY));
+    let went = 1000 + DAY + 5;
+    let confirm = |id: &str, at| {
+        store
+            .confirm_dispatch(id, "r", "e1", None, "hash", at)
+            .unwrap()
+    };
+    assert!(confirm("xo_a", went));
+    assert!(!confirm("xo_a", went + 50), "dated once");
+    assert!(!charge(&store, "xo_b", went));
+    assert!(!charge(&store, "xo_b", went + DAY - 1));
+    assert!(charge(&store, "xo_b", went + DAY));
+}
+
+/// One that waits past a day, on its way or not, blocks the next for as long
+/// as it may still go. Asking the owner or refusing it lets go of the place.
+#[test]
+fn a_waiting_charge_older_than_a_day_blocks_the_next() {
+    for (on_its_way, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
+        set(&store, 30, 1, 1000);
+        assert!(charge(&store, "xo_a", 1000));
+        let mut state = State::AwaitingApproval;
+        if on_its_way {
+            assert!(store
+                .transition("xo_a", state, State::Sending, None, None, 1000)
+                .unwrap());
+            state = State::Sending;
+        }
+        let later = 1000 + 3 * DAY;
+        assert!(!charge(&store, "xo_b", later));
+        assert_eq!(store.standing("p1", later).unwrap().unwrap().used_24h, 1);
+        assert!(if refused {
+            store
+                .transition("xo_a", state, State::Refused, None, Some("no"), later)
+                .unwrap()
+        } else {
+            store.ask_instead("xo_a", "why", "card", later).unwrap()
+        });
+        assert!(charge(&store, "xo_b", later));
+    }
+}
+
+/// Make `row` one charged 23 hours ago, and say when.
+fn age(env: &Env, row: &Row) -> i64 {
+    let at = now() - 23 * 3600;
+    env.state.outbound.execute_for_test(&format!(
+        "UPDATE standing_text_charges SET charged_at = {at}; \
+         UPDATE outbound SET created_at = {at} WHERE id = '{}'",
+        row.id
+    ));
+    at
+}
+
+fn charged_at(env: &Env) -> i64 {
+    env.state
+        .outbound
+        .count_for_test("SELECT MAX(charged_at) FROM standing_text_charges")
+}
+
+/// An attempt the mailbox did not take leaves the date alone.
+#[tokio::test]
+async fn a_failed_attempt_does_not_move_the_date() {
+    let env = env_with(false).await;
+    let (pid, _) = env.participant("dots");
+    turn_on(&env, &pid, 1);
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let row = held(&env, &engagement, true);
+    let at = age(&env, &row);
+    let sent = env.relay().dispatch_assignment(&row, &engagement).await;
+    assert!(matches!(sent, Err(SendFailure::Pending(_))), "{sent:?}");
+    assert_eq!(charged_at(&env), at);
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sending);
+}
+
+/// The process stopped after the mailbox had it and before it was dated: it
+/// kept its place, and recovery dates it no earlier than it went.
+#[tokio::test]
+async fn recovery_dates_what_the_mailbox_already_had() {
+    for on_its_way in [false, true] {
+        let env = env().await;
+        let (engagement, _) = standing(&env, 1).await;
+        let row = held(&env, &engagement, on_its_way);
+        let at = age(&env, &row);
+        env.relay()
+            .dispatch_assignment(&row, &engagement)
+            .await
+            .unwrap();
+        let went = now();
+        assert_eq!(charged_at(&env), at, "not before it is recorded");
+        let later = |hours: i64| {
+            env.state
+                .outbound
+                .standing(&engagement.participant_id, now() + hours * 3600)
+                .unwrap()
+                .unwrap()
+                .used_24h
+        };
+        assert_eq!(later(48), 1, "it holds its place");
+        sweep(&env).await;
+        assert!(charged_at(&env) >= went);
+        assert_eq!((later(23), later(25)), (1, 0));
+    }
+}
+
+/// The setting runs out while the mailbox write waits: the mailbox refuses
+/// it, and the owner is asked.
+#[tokio::test]
+async fn a_write_that_waits_past_the_settings_end_asks() {
+    let env = env().await;
+    let (engagement, _) = standing(&env, 1).await;
+    let row = held(&env, &engagement, false);
+    let before = dispatched(&env, &engagement).await;
+    let ends = now() + 2;
+    env.state
+        .outbound
+        .execute_for_test(&format!("UPDATE standing_text SET expires_at = {ends}"));
+    let relay = env.relay();
+    let writes = env.state.outbound.write_gate.lock().await;
+    let mut sending = Box::pin(relay.recover_unlinked(&row));
+    let wait = std::time::Duration::from_millis(20);
+    while now() < ends {
+        assert!(tokio::time::timeout(wait, &mut sending).await.is_err());
+    }
+    let state = env.state.outbound.get(&row.id).unwrap().unwrap().state;
+    assert_eq!(state, State::Sending, "it passed its last check");
+    drop(writes);
+    sending.await;
+    assert_eq!(dispatched(&env, &engagement).await, before);
+    sweep(&env).await;
+    let card = card_of(&env, &row.id);
+    assert_eq!(dispatched(&env, &engagement).await, before);
+    approve(&env, &card).await;
+    assert_eq!(dispatched(&env, &engagement).await, before + 1);
+}
+
+/// The time ran out between the mailbox's first check and its write: it holds
+/// the request closed. The row is refused, and counts from then, since the
+/// participant may read it.
+#[tokio::test]
+async fn a_send_the_mailbox_closed_at_its_end_still_counts() {
+    use crate::collaboration::{RequestRetirement, DISPATCH_AFTER_DEADLINE_EVIDENCE};
+    let env = env().await;
+    let (engagement, _) = standing(&env, 1).await;
+    let row = held(&env, &engagement, true);
+    let at = age(&env, &row);
+    let id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let mailbox = &env.state.collaboration;
+    let mut closed = mailbox.row_for_test(&id).await.unwrap();
+    closed.status = RequestStatus::Cancelled;
+    closed.retirement = Some(RequestRetirement {
+        reason: "engagement expired".into(),
+        evidence: DISPATCH_AFTER_DEADLINE_EVIDENCE.into(),
+        at: time::OffsetDateTime::now_utc(),
+    });
+    mailbox.put_rows_for_test(&[closed]).await;
+    sweep(&env).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    assert!(charged_at(&env) > at);
 }
 
 /// Charged 23 hours ago and delivered now, it counts for 24 hours from now.
@@ -1237,12 +1443,7 @@ async fn a_late_delivery_counts_from_when_it_went() {
     let env = env().await;
     let (engagement, _) = standing(&env, 1).await;
     let row = held(&env, &engagement, false);
-    env.state.outbound.execute_for_test(&format!(
-        "UPDATE standing_text_charges SET charged_at = {0}; \
-         UPDATE outbound SET created_at = {0} WHERE id = '{1}'",
-        now() - 23 * 3600,
-        row.id
-    ));
+    age(&env, &row);
     sweep(&env).await;
     let after = env.state.outbound.get(&row.id).unwrap().unwrap();
     assert_eq!(after.state, State::Sent, "{after:?}");

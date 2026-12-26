@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 mod standing;
-pub(in crate::dashboard) use standing::{Standing, MAX_DAILY, MAX_DAYS};
+pub(in crate::dashboard) use standing::{Charge, Standing, MAX_DAILY, MAX_DAYS};
 
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
@@ -517,7 +517,8 @@ impl Store {
     /// The dispatch of a row marked `Sent` ahead of it is confirmed, in one
     /// transaction: the engagement's inputs fixed (`fix_keys`, given for its
     /// first send; nothing changes when a set is already fixed), the payload
-    /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
+    /// remembered as approved, a charge to the standing text setting dated to
+    /// `at` (read after the mailbox had it), and last the row's [`DISPATCHING_NOTE`]
     /// cleared with `request_id` recorded (a retry may have found it under
     /// the other id shape). Only a row with a linked card is remembered as
     /// approved: the owner saw no other. A stop before the commit leaves all
@@ -544,6 +545,7 @@ impl Store {
                 params![engagement_id, payload_hash, at, id],
             )
             .map_err(io::Error::other)?;
+        standing::date_delivery(&transaction, id, at)?;
         let cleared = transaction
             .execute(
                 "UPDATE outbound SET note = NULL, request_id = ?3, updated_at = ?4 \
