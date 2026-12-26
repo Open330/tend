@@ -464,7 +464,12 @@ impl<L: LivenessSource> Reconciler<L> {
             pane_output: None,
             unverified_swept: std::sync::Mutex::new(None),
             launch_table: Arc::new(crate::pid_liveness::read_launch_table),
+            #[cfg(not(test))]
             process_source: process_tree::ProcessSource::capture_in_time,
+            // The bounded reader is one per process and turns a second
+            // caller away; tests run side by side.
+            #[cfg(test)]
+            process_source: || Some(process_tree::ProcessSource::capture()),
             pane_outputs: std::sync::Mutex::new(HashMap::new()),
             last_protected: std::sync::Mutex::new(
                 kinds
@@ -995,30 +1000,30 @@ impl<L: LivenessSource> Reconciler<L> {
         // `processes_read` is false when the table was not read: nothing is
         // known about any pane's processes this tick, so rows keep the
         // workload they had and none is stopped or placed on that account.
-        let (workloads, codex_scan, workload_scan_us, processes_read) =
-            if scan_workloads || scan_codex {
-                let panes = union_panes.clone();
-                let capture = self.process_source;
-                tokio::task::spawn_blocking(move || {
-                    let started = Instant::now();
-                    let source = capture();
-                    let workloads = source
-                        .as_ref()
-                        .filter(|_| scan_workloads)
-                        .map(|source| process_tree::scan_pane_workloads_with(&panes, source))
-                        .unwrap_or_default();
-                    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let codex = source
-                        .as_ref()
-                        .filter(|_| scan_codex)
-                        .map(|source| process_tree::scan_codex_panes_with(&panes, source));
-                    (workloads, codex, elapsed, source.is_some())
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                (std::collections::HashMap::new(), None, 0, false)
-            };
+        let scan_processes = scan_workloads || scan_codex;
+        let (workloads, codex_scan, workload_scan_us, processes_read) = if scan_processes {
+            let panes = union_panes.clone();
+            let capture = self.process_source;
+            tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let source = capture();
+                let workloads = source
+                    .as_ref()
+                    .filter(|_| scan_workloads)
+                    .map(|source| process_tree::scan_pane_workloads_with(&panes, source))
+                    .unwrap_or_default();
+                let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let codex = source
+                    .as_ref()
+                    .filter(|_| scan_codex)
+                    .map(|source| process_tree::scan_codex_panes_with(&panes, source));
+                (workloads, codex, elapsed, source.is_some())
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            (std::collections::HashMap::new(), None, 0, false)
+        };
         // Detached app-server hooks can retain another terminal's pane, and a
         // multiplexer restart renumbers every pane while `tend reload`
         // relaunches agents by resume id. Explicit resume ids plus live process
@@ -1113,16 +1118,22 @@ impl<L: LivenessSource> Reconciler<L> {
         }
         // What the subject check of human items reads: this scan, with each
         // pane's foreground and whether its workload has an agent process.
-        self.store
-            .record_pane_scan(pane_scan(
-                inventory_observed_at,
-                &observations,
-                &workloads,
-                &identities,
-                outside.as_ref(),
-                &starts,
-            ))
-            .await;
+        //
+        // A pass whose processes were not read records nothing: its scan
+        // would drop since when each unnamed agent has run and which
+        // sessions run outside the panes, and only the previous scan has them.
+        if processes_read || !scan_processes {
+            self.store
+                .record_pane_scan(pane_scan(
+                    inventory_observed_at,
+                    &observations,
+                    &workloads,
+                    &identities,
+                    outside.as_ref(),
+                    &starts,
+                ))
+                .await;
+        }
         let store_update_us =
             u64::try_from(reconcile_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let Some(sessions) = &self.native_sessions {
@@ -1946,6 +1957,16 @@ mod tests {
             )
             .await;
 
+        store
+            .record_pane_scan(crate::subject_evidence::PaneScan {
+                at: t0,
+                hosts: Vec::new(),
+                processes_read: true,
+                outside: Vec::new(),
+                outside_resumed: vec!["elsewhere".into()],
+            })
+            .await;
+
         let live = FakeLiveness::new(vec![pane("%1")]).with_kind(HostKind::Tmux);
         let mut r = Reconciler::new(store.clone(), live, Duration::from_millis(10));
         r.process_source = || None;
@@ -1955,11 +1976,15 @@ mod tests {
         let alive = store.by_session("alive").await.unwrap();
         assert_eq!(alive.workload, workload);
         assert_eq!(alive.state, AgentState::Idle);
+        // The scan before it stands: only it knows what ran, and since when.
+        let scan = store.subject_observations().scan().unwrap();
+        assert_eq!(scan.at, t0);
 
         // Read again, the same row follows what runs in its pane.
         r.process_source = || Some(process_tree::ProcessSource::default());
         r.reconcile_once().await;
         assert_ne!(store.by_session("alive").await.unwrap().workload, workload);
+        assert_ne!(store.subject_observations().scan().unwrap().at, t0);
     }
 
     /// One timed-out tmux scan under load used to stop every tmux row idle

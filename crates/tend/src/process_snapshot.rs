@@ -163,7 +163,7 @@ pub fn read_current_process_table() -> ProcessTable {
 /// How long the reconciler waits for one process-table read. `ps` takes about
 /// a tenth of a second even on a busy Mac, but now and then one stands still
 /// for minutes.
-#[cfg(not(target_os = "linux"))]
+#[cfg_attr(windows, allow(dead_code))]
 pub const PROCESS_TABLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`read_current_process_table`] that gives up after `deadline`. `None` when
@@ -172,9 +172,17 @@ pub const PROCESS_TABLE_DEADLINE: std::time::Duration = std::time::Duration::fro
 #[cfg(all(unix, not(target_os = "linux")))]
 pub fn read_process_table_within(deadline: std::time::Duration) -> Option<ProcessTable> {
     static READER: BoundedReader = BoundedReader::new();
+    read_process_table_with(&READER, deadline)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_process_table_with(
+    reader: &'static BoundedReader,
+    deadline: std::time::Duration,
+) -> Option<ProcessTable> {
     let mut command = std::process::Command::new("ps");
     command.args(["-axo", "pid=,ppid=,args="]);
-    let stdout = READER.read(command, deadline)?;
+    let stdout = reader.read(command, deadline)?;
     Some(parse_ps_table(&String::from_utf8_lossy(&stdout)))
 }
 
@@ -189,86 +197,119 @@ pub fn read_process_table_within(_deadline: std::time::Duration) -> Option<Proce
 /// starting it can stand still as well, and a child stuck in the kernel does
 /// not die when killed. While an abandoned one is still there no other is
 /// started, so a stuck host does not collect them.
-#[cfg(all(unix, not(target_os = "linux")))]
-struct BoundedReader {
-    busy: std::sync::atomic::AtomicBool,
-    child: std::sync::Mutex<Option<(std::process::Child, std::time::Instant)>>,
+#[cfg(unix)]
+pub(crate) struct BoundedReader(std::sync::Mutex<ReaderState>);
+
+#[cfg(unix)]
+struct ReaderState {
+    last_id: u64,
+    run: Option<ReaderRun>,
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
+struct ReaderRun {
+    id: u64,
+    since: std::time::Instant,
+    warned: Option<std::time::Instant>,
+    /// Set once started; taken out again to be reaped.
+    child: Option<std::process::Child>,
+}
+
+#[cfg(unix)]
 impl BoundedReader {
-    const fn new() -> Self {
-        Self {
-            busy: std::sync::atomic::AtomicBool::new(false),
-            child: std::sync::Mutex::new(None),
-        }
+    /// How often a command that does not end is logged again.
+    const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(ReaderState {
+            last_id: 0,
+            run: None,
+        }))
     }
 
-    fn child(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Option<(std::process::Child, std::time::Instant)>> {
-        self.child
+    fn state(&self) -> std::sync::MutexGuard<'_, ReaderState> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Kill the running command if it is older than `age`. Its own thread
-    /// reaps it.
-    fn kill_older_than(&self, age: std::time::Duration) {
-        if let Some((child, started)) = self.child().as_mut() {
-            if started.elapsed() >= age {
-                let _ = child.kill();
-            }
-        }
-    }
-
-    fn read(
+    /// The standard output of `command`; `None` when it failed, did not end
+    /// within `deadline`, or an earlier one has not ended.
+    pub(crate) fn read(
         &'static self,
         command: std::process::Command,
         deadline: std::time::Duration,
     ) -> Option<Vec<u8>> {
-        use std::sync::atomic::Ordering;
         /// Frees the reader however its thread ends.
-        struct Free(&'static BoundedReader);
+        struct Free(&'static BoundedReader, u64);
         impl Drop for Free {
             fn drop(&mut self) {
-                self.0.busy.store(false, Ordering::Release);
+                let mut state = self.0.state();
+                if state.run.as_ref().is_some_and(|run| run.id == self.1) {
+                    state.run = None;
+                }
             }
         }
 
-        if self.busy.swap(true, Ordering::AcqRel) {
-            // One that was only started after its caller gave up has had
-            // nobody to kill it.
-            self.kill_older_than(deadline);
-            tracing::debug!("process-table read skipped: an earlier one has not ended");
-            return None;
-        }
-        let free = Free(self);
+        let free = Free(self, self.begin(deadline)?);
+        let id = free.1;
         let (send, receive) = std::sync::mpsc::channel();
         // A thread that cannot be started drops `free` with its closure.
         std::thread::Builder::new()
-            .name("process-table".into())
+            .name("bounded-read".into())
             .spawn(move || {
-                let stdout = free.0.run(command);
+                let stdout = free.0.run(id, command);
                 drop(free);
                 let _ = send.send(stdout);
             })
             .ok()?;
         if let Ok(stdout) = receive.recv_timeout(deadline) {
             if stdout.is_none() {
-                tracing::debug!("process-table snapshot unavailable: `ps` did not succeed");
+                tracing::debug!("process-table read failed: `ps` did not succeed");
             }
             return stdout;
         }
-        self.kill_older_than(std::time::Duration::ZERO);
-        tracing::warn!(
-            deadline_secs = deadline.as_secs(),
-            "`ps` did not answer in time; keeping what the last process scan found",
-        );
+        let mut state = self.state();
+        if let Some(run) = state.run.as_mut().filter(|run| run.id == id) {
+            if let Some(child) = &mut run.child {
+                let _ = child.kill();
+            }
+            run.warn();
+        }
         None
     }
 
-    fn run(&self, mut command: std::process::Command) -> Option<Vec<u8>> {
+    /// Claim the reader for a new run, or `None` while an earlier one is
+    /// there. One past `deadline` is killed (again: it may have started only
+    /// after its caller gave up), and forgotten once its child is gone, even
+    /// if something else still holds its pipe open.
+    fn begin(&self, deadline: std::time::Duration) -> Option<u64> {
+        let mut state = self.state();
+        if let Some(run) = &mut state.run {
+            let mut gone = false;
+            if run.since.elapsed() >= deadline {
+                if let Some(child) = &mut run.child {
+                    let _ = child.kill();
+                    gone = matches!(child.try_wait(), Ok(Some(_)));
+                }
+                run.warn();
+            }
+            if !gone {
+                return None;
+            }
+        }
+        state.last_id += 1;
+        let id = state.last_id;
+        state.run = Some(ReaderRun {
+            id,
+            since: std::time::Instant::now(),
+            warned: None,
+            child: None,
+        });
+        Some(id)
+    }
+
+    fn run(&self, id: u64, mut command: std::process::Command) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let mut child = command
             .stdin(std::process::Stdio::null())
@@ -277,13 +318,37 @@ impl BoundedReader {
             .spawn()
             .ok()?;
         let stdout = child.stdout.take();
-        *self.child() = Some((child, std::time::Instant::now()));
+        // Only a run whose child is known is ever forgotten, so this one is
+        // still the current run.
+        self.state().run.as_mut()?.child = Some(child);
         let mut bytes = Vec::new();
         let read = stdout.is_some_and(|mut stdout| stdout.read_to_end(&mut bytes).is_ok());
         // Taken out first: waiting must not hold the lock a caller needs.
-        let (mut child, _) = self.child().take()?;
+        let mut child = self
+            .state()
+            .run
+            .as_mut()
+            .filter(|run| run.id == id)?
+            .child
+            .take()?;
         let status = child.wait().ok()?;
         (read && status.success()).then_some(bytes)
+    }
+}
+
+#[cfg(unix)]
+impl ReaderRun {
+    fn warn(&mut self) {
+        if self
+            .warned
+            .is_none_or(|at| at.elapsed() >= BoundedReader::WARN_EVERY)
+        {
+            self.warned = Some(std::time::Instant::now());
+            tracing::warn!(
+                waited_secs = self.since.elapsed().as_secs(),
+                "`ps` has not answered; keeping what the last process scan found",
+            );
+        }
     }
 }
 
@@ -632,14 +697,14 @@ mod tests {
     }
     use super::*;
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(unix)]
     fn shell(script: &str) -> std::process::Command {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", script]);
         command
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(unix)]
     #[test]
     fn a_command_that_stands_still_is_given_up_and_the_next_one_reads() {
         use std::time::{Duration, Instant};
@@ -654,7 +719,7 @@ mod tests {
         // reader; until then a read is skipped, not queued.
         let deadline = Instant::now() + Duration::from_secs(20);
         let read = loop {
-            let read = READER.read(shell("echo read"), Duration::from_secs(20));
+            let read = READER.read(shell("echo read"), Duration::from_secs(2));
             if read.is_some() || Instant::now() >= deadline {
                 break read;
             }
@@ -663,7 +728,7 @@ mod tests {
         assert_eq!(read.as_deref(), Some(b"read\n".as_slice()));
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(unix)]
     #[test]
     fn a_failed_command_reads_nothing_rather_than_an_empty_table() {
         use std::time::Duration;
@@ -677,10 +742,32 @@ mod tests {
         assert_eq!(READER.read(shell("exit 0"), wait), Some(Vec::new()));
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// What outlives a killed command and holds its pipe does not hold the
+    /// reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_kept_open_does_not_keep_the_reader() {
+        use std::time::{Duration, Instant};
+        static READER: BoundedReader = BoundedReader::new();
+        // The background sleep inherits the pipe and is not killed.
+        let stuck = shell("sleep 30 & exec sleep 30");
+        assert_eq!(READER.read(stuck, Duration::from_millis(500)), None);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let read = loop {
+            let read = READER.read(shell("echo read"), Duration::from_secs(2));
+            if read.is_some() || Instant::now() >= deadline {
+                break read;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(read.as_deref(), Some(b"read\n".as_slice()));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn the_bounded_table_holds_this_process() {
-        let table = read_process_table_within(std::time::Duration::from_secs(60)).unwrap();
+        static READER: BoundedReader = BoundedReader::new();
+        let table = read_process_table_with(&READER, std::time::Duration::from_secs(60)).unwrap();
         assert!(table.get(std::process::id()).is_some());
     }
 

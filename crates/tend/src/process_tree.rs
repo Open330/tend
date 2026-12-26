@@ -123,6 +123,7 @@ impl ProcessSource {
     /// `Some` on Linux.
     #[must_use]
     #[allow(clippy::unnecessary_wraps)]
+    #[cfg_attr(test, allow(dead_code))]
     pub fn capture_in_time() -> Option<Self> {
         Some(Self {
             #[cfg(not(target_os = "linux"))]
