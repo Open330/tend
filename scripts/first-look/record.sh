@@ -11,16 +11,14 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-name=tend-first-look
-trap 'docker rm -f $name >/dev/null 2>&1 || :' EXIT
-docker build -q -t $name "$here" >/dev/null
-docker rm -f $name >/dev/null 2>&1 || :
-docker run -d --name $name -e TERM=xterm-256color -e COLORTERM=truecolor $name sleep infinity >/dev/null
-docker exec -i $name sh -c 'mkdir -p ~/.config/tend/agents; cat > ~/.config/tend/agents/claude.toml' < "$root/crates/tend/src/screen/agents/claude.toml"
-docker exec -i $name sh -c 'cat > ~/install.sh' < "$root/scripts/install.sh"
-docker exec $name /opt/setup.sh
+docker build -q -t tend-first-look "$here" >/dev/null
+box=$(docker run -d -e TERM=xterm-256color -e COLORTERM=truecolor tend-first-look sleep infinity)
+trap 'docker rm -f "$box" >/dev/null 2>&1 || :' EXIT
+docker exec -i "$box" sh -c 'mkdir -p ~/.config/tend/agents; cat > ~/.config/tend/agents/claude.toml' < "$root/crates/tend/src/screen/agents/claude.toml"
+docker exec -i "$box" sh -c 'cat > ~/install.sh' < "$root/scripts/install.sh"
+docker exec "$box" /opt/setup.sh
 
-docker exec -i $name bash <<'IN'
+docker exec -i "$box" bash <<'IN'
 set -euo pipefail
 ms() { date +%s%3N; }
 t0=$(ms); sh ~/install.sh 2>/dev/null; t1=$(ms)
@@ -36,7 +34,7 @@ IN
 [ "${1:-}" != --time ] || exit 0
 
 out=$(mktemp -d)
-(cd "$out" && vhs "$here/first-look.tape" >/dev/null)
+(cd "$out" && FIRST_LOOK_BOX=$box vhs "$here/first-look.tape" >/dev/null)
 seconds=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out/first-look.gif")
 case "$seconds" in 9.[3-9]* | 10.*) ;; *) echo "the clip is $seconds s, not about 9.6: record again when the computer is less busy" >&2; exit 1 ;; esac
 "$root/docs/demo-optimize.sh" "$out/first-look.gif"

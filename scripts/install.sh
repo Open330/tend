@@ -166,6 +166,9 @@ install_release() {
     fail 'the release does not run on this system. Build it instead: set TEND_FROM_SOURCE=1 (needs Rust).'
 
   mkdir -p "$install_dir"
+  for bin in tend tendd; do
+    [ ! -d "$install_dir/$bin" ] || fail "$install_dir/$bin is a folder; nothing was installed"
+  done
   staged_dir=$install_dir
   # Copy beside the target, then rename: a running tendd keeps its old file.
   for bin in tend tendd; do
@@ -173,7 +176,8 @@ install_release() {
     chmod 755 "$install_dir/.$bin.new.$$"
   done
   for bin in tendd tend; do
-    mv -f "$install_dir/.$bin.new.$$" "$install_dir/$bin"
+    mv -f "$install_dir/.$bin.new.$$" "$install_dir/$bin" ||
+      fail "could not replace $install_dir/$bin; run this again so tend and tendd match"
   done
   staged_dir=
 }
@@ -207,11 +211,20 @@ main() {
     install_release
     [ -z "$had_tend" ] || say 'updated. Restart a running daemon with: tend daemon restart'
   fi
-  say "installed $("$install_dir/tend" --version) in $install_dir"
+  cli=$("$install_dir/tend" --version) || fail "$install_dir/tend does not run"
+  "$install_dir/tendd" --version >/dev/null || fail "$install_dir/tendd does not run"
+  say "installed $cli in $install_dir"
 
   run=tend
   case ":$PATH:" in
-    *":$install_dir:"*) ;;
+    *":$install_dir:"*)
+      hash -r 2>/dev/null || :
+      first=$(command -v tend) || first=
+      if [ "$first" != "$install_dir/tend" ]; then
+        run="$install_dir/tend"
+        say "your PATH finds another tend first: $first"
+      fi
+      ;;
     *)
       run="$install_dir/tend"
       say "$install_dir is not on your PATH. Add it to this shell, and to your shell's startup file:"

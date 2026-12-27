@@ -11,7 +11,7 @@ Set TypingSpeed 60ms
 # A busy computer drops frames at vhs's 50, and the clip then plays too fast.
 Set Framerate 10
 Hide
-Type "docker exec -it tend-first-look tmux attach -t work:shell" Enter
+Type "docker exec -it $FIRST_LOOK_BOX tmux attach -t work:shell" Enter
 Sleep 1500ms
 Show
 Sleep 700ms

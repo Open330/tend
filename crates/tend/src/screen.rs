@@ -1004,6 +1004,15 @@ working = ['CUSTOM-SPINNER']
                     "{name}\n{answered}"
                 );
             }
+            // A narrower pane wraps the header.
+            if screen.contains("✔ Submit  →") {
+                let wrapped = screen.replace("✔ Submit", "✔\nSubmit");
+                assert_eq!(
+                    claude.classify(&wrapped),
+                    Some(ScreenState::Blocked),
+                    "{name}\n{wrapped}"
+                );
+            }
             // The cursor on a later answer is still the same question.
             if screen.contains(" ❯ 1. Yes") {
                 let moved = screen
@@ -1025,6 +1034,9 @@ working = ['CUSTOM-SPINNER']
             "⏺ Would you like to proceed?\n  1. Yes, rename it\n  2. No",
             "⏺ Ask  the team first:\n  1. Which database?\n  2. Press esc to cancel",
             "  Would you like to proceed?\n  1. Yes\n  2. No",
+            "  Would you like to proceed?\n  1. Yes\n  2. No\n  Esc to cancel",
+            "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Answered: Yes",
+            "  Ask · Database\n  Which one?\n  1. Postgres\n  2. SQLite\n  esc to cancel",
         ] {
             assert_ne!(claude.classify(said), Some(ScreenState::Blocked), "{said}");
             let resting = format!("{said}\n────────\n❯ \n────────\n  ? for shortcuts");
