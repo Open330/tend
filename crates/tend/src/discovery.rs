@@ -578,6 +578,8 @@ fn pane_identity_matches(
     }
 }
 
+/// Whether one word of `name` is the CLI's: `my-codex` is Codex, `magyar` is
+/// not `agy`.
 fn names_agent(name: &str, kind: AgentKind) -> bool {
     let words: &[&str] = match kind {
         AgentKind::ClaudeCode => &["claude"],
@@ -587,8 +589,8 @@ fn names_agent(name: &str, kind: AgentKind) -> bool {
         AgentKind::Copilot => &["copilot"],
         AgentKind::Task | AgentKind::Unknown => &[],
     };
-    let name = name.to_ascii_lowercase();
-    words.iter().any(|word| name.contains(word))
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| words.iter().any(|word| part.eq_ignore_ascii_case(word)))
 }
 
 /// Whether `row` is about an agent of `kind`. A screen-detected row keeps kind
@@ -1338,6 +1340,15 @@ mod tests {
         ));
         assert!(!pane_identity_matches(Some("%42"), Some("amux"), &default,));
         assert!(!pane_identity_matches(Some("%42"), None, &default));
+    }
+
+    #[test]
+    fn a_label_names_an_agent_by_a_whole_word() {
+        assert!(names_agent("OpenCode CLI", AgentKind::Opencode));
+        assert!(names_agent("Claude Code", AgentKind::ClaudeCode));
+        assert!(names_agent("agy", AgentKind::Antigravity));
+        assert!(!names_agent("magyar-codex", AgentKind::Antigravity));
+        assert!(!names_agent("", AgentKind::Codex));
     }
 
     #[test]
