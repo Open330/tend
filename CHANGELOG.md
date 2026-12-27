@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent without Tend's hooks that waits on a question, or works, no longer turns idle for about two seconds every 30 seconds. Looking for new agents announced it again each time and reset its state, so it left Your turn and could be notified about again.
 - A question of several lines to an external participant is sent after you approve it. It was refused at that point, because its line breaks did not fit the task record. The participant reads the text as written. A question that could not be sent for another reason, such as the same criterion twice or Windows line endings between its lines, is refused before you are asked.
 - `tend external outbound` and the dashboard's external participants settings say why a request to an external participant was refused, or closed without an answer. They showed only that it was.
+- When a prompt you sent from a phone or a connected app expires because other work held the same files, the notice in Your turn says `files held` and points to `tend msg hold`. It only said `expired unsent`.
 
 ## [0.10.93] - 2026-12-27
 

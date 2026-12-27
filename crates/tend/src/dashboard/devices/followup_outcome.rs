@@ -475,8 +475,12 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
     // Refused for scope: the device that sent it may no longer read it
     // back, so the words say why instead of pointing at get_followup.
     let refused = alert.cause == AlertCause::Failed && what == "revoked";
+    // Other work on that host held its files at the last try: the person can
+    // look at what does, and end it, there.
+    let held = alert.cause == AlertCause::Expired && followup.conflict.is_some();
     let happened = match alert.cause {
         _ if refused => "was refused: follow-ups off or device not operate".to_owned(),
+        AlertCause::Expired if held => "expired unsent: files held".to_owned(),
         AlertCause::Expired => "expired unsent".to_owned(),
         AlertCause::Failed => format!("failed ({what})"),
         AlertCause::NotCompleted => format!("was answered {what}"),
@@ -494,7 +498,11 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
             .ok()
         })
         .unwrap_or_default();
-    let details = if refused { "" } else { "See get_followup; " };
+    let details = match alert.cause {
+        _ if refused => "",
+        _ if held => "See tend msg hold there; ",
+        _ => "See get_followup; ",
+    };
     // Kept under 256 bytes: it has to fit a mailbox's message limit
     // (16 KiB by default; one below 256 bytes is not supported, and the
     // alert then stays recorded on the follow-up, unraised).
@@ -786,5 +794,25 @@ mod body {
                 "{body}"
             );
         }
+        // Held files: named, with the command that shows what holds them.
+        followup.conflict = serde_json::from_value(serde_json::json!({
+            "since": 0, "attempts": 54, "retry_at": 0
+        }))
+        .unwrap();
+        let expired = super::OwnerAlert {
+            cause: super::AlertCause::Expired,
+            at: 0,
+            what: None,
+            item: None,
+            raised_at: None,
+            tries: 0,
+            retry_at: 0,
+        };
+        let body = super::alert_body(&followup, &expired);
+        assert!(body.len() <= 256, "{} bytes: {body}", body.len());
+        assert!(
+            body.contains("files held") && body.contains("tend msg hold there"),
+            "{body}"
+        );
     }
 }

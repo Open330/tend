@@ -252,6 +252,83 @@ async fn an_expired_follow_up_raises_one_alert_across_restarts_and_is_never_rese
     assert_eq!(hub.host.lock().unwrap().attempts, 0, "never sent");
 }
 
+/// A follow-up that expired while other work held its files says so. Its
+/// alert raised in the earlier words before a stop is found, not raised
+/// again; another request under its dispatch id is not taken for it.
+#[tokio::test]
+async fn an_alert_for_held_files_names_them_and_finds_one_raised_in_earlier_words() {
+    use crate::collaboration::{
+        HumanAction, NewRequest, Participant, RoomId, WorkMode, CONSOLE_PANE,
+    };
+    let console = Participant::console(RoomId {
+        host: CONSOLE_PANE.into(),
+        socket: None,
+        window_id: CONSOLE_PANE.into(),
+    });
+    for case in ["new", "earlier words", "another request"] {
+        let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+        let state = hub.start().await;
+        let (app, token) = pair(&state).await;
+        hub.host.lock().unwrap().refuse = Some(super::followup_tests::overlap_refusal());
+        let key = uuid::Uuid::new_v4().to_string();
+        let (_, out) = send(&app, &token, &key, "deploy").await;
+        assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+        let id = out["id"].as_str().unwrap();
+        state.devices.age_followup(id, super::followup::TTL + 1);
+
+        let mut before = state.devices.followup(id).unwrap();
+        before.conflict = None;
+        let expired: super::followup_outcome::OwnerAlert =
+            serde_json::from_value(json!({"cause": "expired", "at": 0})).unwrap();
+        let earlier = super::followup_outcome::alert_body(&before, &expired);
+        assert!(earlier.contains("expired unsent; not resent"), "{earlier}");
+        let body = match case {
+            "earlier words" => Some(earlier),
+            "another request" => Some("something else".to_owned()),
+            _ => None,
+        };
+        let mut there = None;
+        if let Some(body) = body {
+            let request = NewRequest {
+                dispatch_id: Some(super::followup_outcome::alert_dispatch_id(id)),
+                human_action: Some(HumanAction::Information),
+                body,
+                expects_reply: true,
+                work_mode: WorkMode::ReadOnly,
+                ..NewRequest::default()
+            };
+            let row = state
+                .collaboration
+                .create(console.clone(), console.clone(), request)
+                .await
+                .unwrap();
+            there = Some(row.id);
+        }
+
+        super::followup::reconcile(&state).await;
+        let now = view(&state, &out["id"]);
+        assert_eq!(now["reason"], "expired", "{case}: {now}");
+        let shown = alerts(&state, &out["id"]).await;
+        match case {
+            "new" => {
+                assert_eq!(shown.len(), 1);
+                let body = shown[0].to_string();
+                assert!(body.contains("files held"), "{body}");
+                assert!(body.contains("tend msg hold there"), "{body}");
+                assert!(!body.contains("/w/api"), "no paths: {body}");
+            }
+            "earlier words" => {
+                assert_eq!(shown.len(), 1);
+                assert_eq!(now["alert"]["item_id"], json!(there), "{now}");
+            }
+            _ => {
+                assert_eq!(now["alert"]["raised"], false, "{now}");
+                assert!(now["alert"]["item_id"].is_null(), "{now}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_item() {
     let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
