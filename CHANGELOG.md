@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An external participant whose events have all aged out is told once to read its state again, not on every `ext_events` call.
 - The approval card of a send to an external participant goes away when its engagement expires or is revoked before you answer. It stayed on Home, though approving it could no longer send anything.
 - `tend external engagements` says `expired` for an engagement past its end. It said `live`.
+- Desktop notifications on Linux use zbus 6.9, which fixes RUSTSEC-2026-0724: a D-Bus message with an unknown header field could cut a program off from the bus.
 
 ## [0.10.92] - 2026-12-27
 
