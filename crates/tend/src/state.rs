@@ -1974,8 +1974,9 @@ enum Admission {
 /// What a `Started` for a synthetic id means for the row already under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaceholderStart {
-    /// The row is that same agent, still running: nothing started.
-    Known,
+    /// The row is that same agent, still running, or no placeholder at all
+    /// (a task may carry any name): leave it.
+    Keeps,
     /// The row is about another agent, which left.
     Replaces,
     /// Mint or revive as any start does.
@@ -1989,19 +1990,20 @@ enum PlaceholderStart {
 /// agent's question, and its kind would make discovery announce this one on
 /// every pass.
 fn placeholder_start(agents: &HashMap<String, Agent>, id: &AgentId) -> PlaceholderStart {
-    let row = agents.get(&id.session_id).filter(|row| {
-        is_synthetic(&row.session_id)
-            && row.kind != AgentKind::Task
-            && id
-                .pane
-                .as_deref()
-                .is_some_and(|pane| same_pane_identity(row, pane, id.tmux_socket.as_deref()))
-    });
-    match row {
+    if !is_synthetic(&id.session_id) {
+        return PlaceholderStart::Starts;
+    }
+    let same_pane = |row: &Agent| {
+        id.pane
+            .as_deref()
+            .is_some_and(|pane| same_pane_identity(row, pane, id.tmux_socket.as_deref()))
+    };
+    match agents.get(&id.session_id) {
         None => PlaceholderStart::Starts,
+        Some(row) if row.kind == AgentKind::Task || !same_pane(row) => PlaceholderStart::Keeps,
         Some(row) if !crate::discovery::row_is_agent(row, id.kind) => PlaceholderStart::Replaces,
         Some(row) if row.state == AgentState::Stopped => PlaceholderStart::Starts,
-        Some(_) => PlaceholderStart::Known,
+        Some(_) => PlaceholderStart::Keeps,
     }
 }
 
@@ -2612,7 +2614,7 @@ impl Store {
         if let Some(pane) = id.pane.as_deref() {
             if matches!(ev, AgentEvent::Started { .. }) {
                 let start = placeholder_start(&agents, id);
-                if start == PlaceholderStart::Known {
+                if start == PlaceholderStart::Keeps {
                     return;
                 }
                 if !reconcile_pane_for_started(
@@ -8076,6 +8078,21 @@ mod tests {
         }
     }
 
+    /// How the screen detector names a row's agent.
+    fn named(kind: AgentKind, at: OffsetDateTime) -> AgentEvent {
+        AgentEvent::Heartbeat {
+            id: placeholder(kind),
+            model: Some("codex".into()),
+            context_used_pct: None,
+            cost_usd: None,
+            rate_limit_5h_pct: None,
+            rate_limit_5h_resets_at: None,
+            rate_limit_7d_pct: None,
+            rate_limit_7d_resets_at: None,
+            at,
+        }
+    }
+
     /// Discovery names what runs in the pane; it knows nothing of a session's
     /// state. A row the screen detector keeps (kind `Unknown`) or one of the
     /// same kind stays as it is.
@@ -8092,6 +8109,7 @@ mod tests {
                     at: now,
                 })
                 .await;
+            store.apply(&named(kind, now)).await;
             let before = store.snapshot().await;
             assert_eq!(before[0].state, AgentState::WaitingInput);
             let mut transitions = store.subscribe();
@@ -8131,19 +8149,7 @@ mod tests {
                     at: now,
                 })
                 .await;
-            store
-                .apply(&AgentEvent::Heartbeat {
-                    id: placeholder(AgentKind::Unknown),
-                    model: Some("codex".into()),
-                    context_used_pct: None,
-                    cost_usd: None,
-                    rate_limit_5h_pct: None,
-                    rate_limit_5h_resets_at: None,
-                    rate_limit_7d_pct: None,
-                    rate_limit_7d_resets_at: None,
-                    at: now,
-                })
-                .await;
+            store.apply(&named(AgentKind::Unknown, now)).await;
             store
                 .apply(&AgentEvent::Started {
                     id: placeholder(found),
@@ -8158,26 +8164,27 @@ mod tests {
 
     /// A task may be registered under any name, a placeholder's included.
     #[tokio::test]
-    async fn a_placeholder_start_never_drops_a_task_or_another_panes_row() {
+    async fn a_placeholder_start_leaves_a_task_of_that_name_alone() {
         let now = datetime!(2026-04-24 12:00:00 UTC);
-        for (kind, pane) in [(AgentKind::Task, "%1"), (AgentKind::Codex, "%2")] {
-            let mut agents = HashMap::new();
-            agents.insert(
-                "synthetic-%1".to_owned(),
-                Agent::new(
-                    kind,
-                    "synthetic-%1".into(),
-                    None,
-                    Some(pane.into()),
-                    None,
-                    now,
-                ),
-            );
-            assert_eq!(
-                placeholder_start(&agents, &placeholder(AgentKind::ClaudeCode)),
-                PlaceholderStart::Starts
-            );
-        }
+        let store = Store::shared();
+        let working = AgentEvent::ToolStarted {
+            id: placeholder(AgentKind::Task),
+            tool: "build".into(),
+            subagent: None,
+            command: None,
+            at: now,
+        };
+        store.apply(&working).await;
+        store
+            .apply(&AgentEvent::Started {
+                id: placeholder(AgentKind::ClaudeCode),
+                at: now + time::Duration::seconds(30),
+            })
+            .await;
+        let rows = store.snapshot().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, AgentKind::Task);
+        assert_eq!(rows[0].state, AgentState::Working);
     }
 
     /// Another agent in the pane is another session, whether or not the end

@@ -578,15 +578,31 @@ fn pane_identity_matches(
     }
 }
 
+fn names_agent(name: &str, kind: AgentKind) -> bool {
+    let words: &[&str] = match kind {
+        AgentKind::ClaudeCode => &["claude"],
+        AgentKind::Codex => &["codex"],
+        AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::Opencode => &["opencode"],
+        AgentKind::Copilot => &["copilot"],
+        AgentKind::Task | AgentKind::Unknown => &[],
+    };
+    let name = name.to_ascii_lowercase();
+    words.iter().any(|word| name.contains(word))
+}
+
 /// Whether `row` is about an agent of `kind`. A screen-detected row keeps kind
-/// `Unknown` and names its agent in `model`; one not named yet is taken as it.
+/// `Unknown` and names its agent in `model`: a manifest's name (`codex`, a
+/// custom `my-codex`) or a host's label (`OpenCode CLI`). One that names no
+/// agent, or another, is not it: such a row is minted once more, while a wrong
+/// match could hold a question of an agent that left.
 pub(crate) fn row_is_agent(row: &crate::Agent, kind: AgentKind) -> bool {
     row.kind == kind
         || (row.kind == AgentKind::Unknown
             && row
                 .model
                 .as_deref()
-                .is_none_or(|name| classify_command(name) == Some(kind)))
+                .is_some_and(|name| names_agent(name, kind)))
 }
 
 /// Whether the live row `agent` already stands for `d`: the same kind of
@@ -1342,22 +1358,26 @@ mod tests {
             );
             row.tmux_socket = Some("default".into());
             row.state = state;
+            row.model = Some("codex".into());
             row
         };
         let screen = synthetic_session_id(&found.pane);
         let waiting = crate::AgentState::WaitingInput;
         assert!(already_known(
-            &row(AgentKind::Unknown, &screen, waiting),
-            &found
-        ));
-        assert!(already_known(
             &row(AgentKind::Codex, "real", waiting),
             &found
         ));
-        for (name, known) in [("codex", true), ("claude", false)] {
+        for (name, known) in [
+            (Some("codex"), true),
+            (Some("my-codex"), true),
+            (Some("Codex CLI"), true),
+            (Some("claude"), false),
+            (Some("cursor"), false),
+            (None, false),
+        ] {
             let mut named = row(AgentKind::Unknown, &screen, waiting);
-            named.model = Some(name.into());
-            assert_eq!(already_known(&named, &found), known, "{name}");
+            named.model = name.map(str::to_owned);
+            assert_eq!(already_known(&named, &found), known, "{name:?}");
         }
         assert!(!already_known(
             &row(AgentKind::Unknown, "other", waiting),
