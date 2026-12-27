@@ -32,6 +32,8 @@ use crate::Command;
 /// Light ink for the dimmed rooms and the working room.
 const INK: [u8; 3] = [0xE8, 0xE6, 0xE3];
 const OPEN_REQUEST: &str = "open-request";
+/// The tag of the one toast that says why Home did not open.
+const HOME_PROBLEM: &str = "home-problem";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 enum UserEvent {
@@ -205,28 +207,50 @@ fn answer(
     }
 }
 
-#[allow(clippy::too_many_lines)] // one builder chain
+/// Open Home, or say on screen why it did not open: this answers a click.
 fn open_home(
     target: &EventLoopWindowTarget<UserEvent>,
     home: &mut Option<Home>,
     item: Option<&str>,
+    toasts: &mut toast::Toasts,
+    events: &EventLoopProxy<UserEvent>,
 ) {
+    let Err(why) = try_open_home(target, home, item) else {
+        toasts.withdraw(HOME_PROBLEM);
+        return;
+    };
+    log(&format!("home not opened: {why}"));
+    let events = events.clone();
+    let shown = toasts.show(
+        HOME_PROBLEM,
+        "Home did not open",
+        &why,
+        identity::DISPLAY_NAME,
+        move || {
+            let _ = events.send_event(UserEvent::Open(None));
+        },
+    );
+    if let Err(error) = shown {
+        log(&format!("toast failed {HOME_PROBLEM}: {error}"));
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one builder chain
+fn try_open_home(
+    target: &EventLoopWindowTarget<UserEvent>,
+    home: &mut Option<Home>,
+    item: Option<&str>,
+) -> Result<(), String> {
     let url = home_url(item);
     if let Some(open) = home {
         let _ = open.webview.load_url(&url);
         open.window.set_minimized(false);
         open.window.set_focus();
         log(&format!("home focused {}", item.unwrap_or("")));
-        return;
+        return Ok(());
     }
-    let dashboard = match settings::load() {
-        Ok(dashboard) => dashboard,
-        Err(error) => {
-            log(&format!("home not opened: {error}"));
-            return;
-        }
-    };
-    let Ok(window) = WindowBuilder::new()
+    let dashboard = settings::load().map_err(|error| error.to_string())?;
+    let window = WindowBuilder::new()
         .with_title(identity::DISPLAY_NAME)
         .with_inner_size(tao::dpi::LogicalSize::new(520.0, 860.0))
         // The app icon on the taskbar: every room lit in its state colour,
@@ -249,9 +273,7 @@ fn open_home(
             .ok(),
         )
         .build(target)
-    else {
-        return;
-    };
+        .map_err(|error| error.to_string())?;
     let addr = dashboard.addr;
     let jobs = spawn_workers(Arc::new(Client::new(dashboard)));
     let mut context = WebContext::new(Some(identity::state_dir().join("webview2")));
@@ -303,6 +325,7 @@ fn open_home(
             open_in_browser(&format!("http://{addr}/home"));
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines, clippy::option_option)] // one event loop
@@ -375,17 +398,23 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
                     .build()
                     .ok();
                 if let Some(item) = pending_open.take() {
-                    open_home(target, &mut home, item.as_deref());
+                    open_home(
+                        target,
+                        &mut home,
+                        item.as_deref(),
+                        &mut toasts,
+                        &proxy_events,
+                    );
                 }
             }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            })) => open_home(target, &mut home, None),
+            })) => open_home(target, &mut home, None, &mut toasts, &proxy_events),
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == open_item.id() {
-                    open_home(target, &mut home, None);
+                    open_home(target, &mut home, None, &mut toasts, &proxy_events);
                 } else if event.id == autostart_item.id() {
                     let on = autostart_item.is_checked();
                     if let Err(error) = autostart::set(&exe, on) {
@@ -399,7 +428,13 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
                 }
             }
             Event::UserEvent(UserEvent::Open(item)) => {
-                open_home(target, &mut home, item.as_deref());
+                open_home(
+                    target,
+                    &mut home,
+                    item.as_deref(),
+                    &mut toasts,
+                    &proxy_events,
+                );
             }
             Event::UserEvent(UserEvent::Poll(report)) => {
                 if let Some(tray) = &tray {

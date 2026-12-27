@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, Tend sees your panes when rmux is installed after it. The daemon looked for rmux only when it started, and only on the `Path` it started with. In the order the installer suggests (Tend, then `winget install Helvesec.RMUX`) `tend status` said nothing needed you until you signed in again; `tend daemon restart` did not help.
 - The Windows installer sets up the dashboard that Tend for Windows reads when rmux is not there yet. That step stopped at `neither tmux nor zellij found on PATH`, which now names rmux on Windows.
 - On Windows, questions of an rmux server that has ended leave Your turn within about a minute. Every restarted rmux server gets a new name there, so the ones from before a restart stayed for good.
+- Tend for Windows says why Home did not open. When the dashboard was off, clicking the tray icon or the Start menu entry did nothing; the reason was only in the app's log and the tray icon's tooltip. It is now a notification with the command that fixes it.
 
 ## [0.10.94] - 2026-12-28
 

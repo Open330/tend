@@ -59,7 +59,7 @@ impl fmt::Display for SettingsError {
                 write!(f, "cannot read {}: {error}", path.display())
             }
             Self::Disabled => f.write_str(
-                "the dashboard is off; run `tend init --component dashboard`, then restart tendd",
+                "the dashboard is off; run `tend init --component dashboard`, then `tend daemon restart`",
             ),
             Self::AuthOff => f.write_str(
                 "the dashboard runs without authentication (auth = \"none\"); set auth = \"token\" with a token",
