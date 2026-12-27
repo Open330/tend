@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Codex that asks you a question with choices reaches Your turn, with the question. With Tend's hooks it was shown as working, and without them as idle, so `tend status` said nothing needed you while Codex waited. The same goes for the notice about a newer model before a session starts. Checked on Codex 0.180.0.
 - An external participant (Muse, Dots) is told that text limits count bytes, and a text that is too long is refused with its size, the limit and what to do. A Korean answer over about 1,365 characters was within the length the tool gave and was refused without either. The limits are the same.
 - An external participant whose events have all aged out is told once to read its state again, not on every `ext_events` call.
+- Desktop notifications on Linux use zbus 6.9, which fixes RUSTSEC-2026-0724: a D-Bus message with an unknown header field could cut a program off from the bus.
 
 ## [0.10.92] - 2026-12-27
 
