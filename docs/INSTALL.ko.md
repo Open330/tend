@@ -205,6 +205,10 @@ systemd user service. 설치된 `tendd` 위치와 지금 쉘의 `PATH`를 넣어
 tend init --component tendd-systemd
 ```
 
+Tend 0.10.94 이하에서 등록한 서비스 파일로는 tendd가 시작되지 않습니다. 설치 스크립트로
+업데이트하면 직접 고치지 않은 파일을 새로 바꿔 줍니다. 다른 방법으로 업데이트했다면
+`tend status`가 위 명령을 다시 실행하라고 알려 줍니다.
+
 로그인할 때 시작하고 마지막 세션이 끝나면 멈춥니다. 부팅 때부터 돌리려면
 `loginctl enable-linger`로 lingering을 켜세요. 바탕이 되는 유닛 파일은
 [examples/tendd.service](../examples/tendd.service)입니다.

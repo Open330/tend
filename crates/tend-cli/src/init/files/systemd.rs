@@ -116,6 +116,26 @@ pub fn outdated(unit: &str) -> bool {
     })
 }
 
+/// What to do about an installed unit that keeps tendd from working, starting
+/// with the file systemd uses; `None` when there is nothing to do.
+pub fn outdated_advice() -> Option<String> {
+    // systemd reads the legacy location first.
+    let legacy = legacy_unit_path().filter(|path| path.exists());
+    let remove = if legacy.is_some() {
+        "remove it and "
+    } else {
+        ""
+    };
+    let used = legacy.or_else(default_unit_path)?;
+    let unit = std::fs::read_to_string(&used).ok()?;
+    outdated(&unit).then(|| {
+        format!(
+            "{} — {remove}run `tend init --component tendd-systemd`",
+            used.display()
+        )
+    })
+}
+
 /// Is `systemctl --user` even usable on this host? On macOS, in
 /// containers, or in CI without a session bus the whole component is
 /// a non-starter and we should fall back to the shellrc autostart.
