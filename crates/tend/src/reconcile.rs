@@ -2036,11 +2036,13 @@ mod tests {
             "a host is not given up on before the window elapses",
         );
         tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Dated ahead, so a machine that takes over a second to get to the next
+        // tick does not age this row out too.
         store
             .apply(&started(
                 "herdr-fresh",
                 "herdr:p2",
-                time::OffsetDateTime::now_utc(),
+                time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             ))
             .await;
         r.reconcile_once().await;
