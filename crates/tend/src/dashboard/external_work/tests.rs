@@ -3800,6 +3800,91 @@ async fn the_receipt_reflects_a_decision_made_before_reload() {
     );
 }
 
+/// An objective and criteria of several lines go out once approved, and the
+/// participant reads them as written.
+#[tokio::test]
+async fn an_assignment_of_several_lines_is_sent_as_written() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let objective = "Compare these:\n\n1.\tpaper\n2.\tscreen";
+    let criterion = "One pick\nand why";
+    let (status, receipt) = env
+        .post(
+            "/api/external/assignments",
+            TOKEN,
+            &json!({
+                "engagement": engagement.id,
+                "objective": objective,
+                "acceptance_criteria": [criterion],
+                "inputs": [],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    let id = row.request_id.unwrap();
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.task_contract.unwrap().objective,
+        "Compare these: 1. paper 2. screen"
+    );
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    assert_eq!(view["objective"], objective);
+    assert_eq!(view["acceptance_criteria"], json!([criterion]));
+}
+
+/// An assignment the mailbox would refuse at the send is refused before the
+/// owner is asked.
+#[tokio::test]
+async fn an_assignment_that_could_not_be_sent_never_asks_the_owner() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, reply) = env
+        .post(
+            "/api/external/assignments",
+            TOKEN,
+            &json!({
+                "engagement": engagement.id,
+                "objective": "Pick one",
+                "acceptance_criteria": ["One pick\nand why", "One pick and why"],
+                "inputs": [],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("duplicate"),
+        "{reply}"
+    );
+    assert!(env
+        .state
+        .outbound
+        .in_state(State::AwaitingApproval)
+        .unwrap()
+        .is_empty());
+}
+
 /// Round-8 finding 1: a proposal whose rendered approval card exceeds the
 /// mailbox message cap is refused SYNCHRONOUSLY at propose time (no row
 /// inserted), not accepted as "queued" and retried forever against the frozen

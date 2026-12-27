@@ -135,6 +135,15 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// `text` with its lines (and tabs) joined by single spaces.
+fn one_line(text: &str) -> String {
+    text.split(['\n', '\r', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Reject a checkout-relative path with any `..`, absolute root, or `.git`
 /// component. See [`crate::excerpt::reject_unsafe_path`].
 fn reject_unsafe_excerpt_path(path: &str) -> Result<(), String> {
@@ -366,10 +375,17 @@ impl Payload {
                 "the payload is {size} bytes; P1 sends at most {MAX_PAYLOAD_BYTES} (no uploads yet)"
             ));
         }
+        // What the mailbox would refuse at the send is refused now, before the
+        // owner is asked. A row id is always this long.
+        if let Self::Assignment { .. } = self {
+            self.contract(&format!("xo_{}", uuid::Uuid::nil().simple()))?;
+        }
         Ok(())
     }
 
     /// The task contract an assignment is dispatched with.
+    /// A contract field is one line, so line breaks and tabs become spaces
+    /// here; the participant is served the payload's own text.
     fn contract(&self, task_id: &str) -> Result<TaskContract, String> {
         let Self::Assignment {
             objective,
@@ -384,8 +400,8 @@ impl Payload {
         let mut contract = json!({
             "version": 1,
             "task_id": task_id,
-            "objective": objective,
-            "acceptance_criteria": acceptance_criteria,
+            "objective": one_line(objective),
+            "acceptance_criteria": acceptance_criteria.iter().map(|c| one_line(c)).collect::<Vec<_>>(),
             "inputs": inputs.iter().map(Input::evidence).collect::<Vec<_>>(),
         });
         if let Some(revision) = basis_revision {
