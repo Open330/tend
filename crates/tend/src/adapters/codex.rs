@@ -195,6 +195,23 @@ impl HookAdapter for CodexAdapter {
                 prompt: truncate(input.prompt.unwrap_or_default(), 4_000),
                 at,
             },
+            // Codex's own question: it waits for the person, not for a tool.
+            // `PostToolUse` follows the answer; an interrupted one ends in the
+            // rollout as `turn_aborted`.
+            Event::PreToolUse if input.tool_name.as_deref() == Some("request_user_input") => {
+                let question = input
+                    .tool_input
+                    .as_ref()
+                    .and_then(|asked| asked.pointer("/questions/0/question")?.as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("codex asked a question");
+                AgentEvent::NotificationFired {
+                    id,
+                    level: NotificationLevel::NeedsChoice,
+                    message: truncate(question.to_owned(), 4_000),
+                    at,
+                }
+            }
             Event::PreToolUse => AgentEvent::ToolStarted {
                 id,
                 command: shell_command(input.tool_input.as_ref()),
@@ -249,6 +266,55 @@ mod tests {
 
     fn stop(payload: serde_json::Value) -> AgentEvent {
         CodexAdapter::normalize(Event::Stop, serde_json::from_value(payload).unwrap(), None)
+    }
+
+    /// The payload Codex 0.180.0 sends when it asks the person something.
+    #[test]
+    fn a_question_waits_for_the_person_until_it_is_answered() {
+        let hook = |event, payload| {
+            CodexAdapter::normalize(event, serde_json::from_value(payload).unwrap(), None)
+        };
+        let asked = |input: serde_json::Value| {
+            hook(
+                Event::PreToolUse,
+                serde_json::json!({
+                    "session_id": "s", "tool_name": "request_user_input", "tool_input": input
+                }),
+            )
+        };
+        let question = serde_json::json!({"questions": [
+            {"id": "old", "header": "Old column", "question": "Drop the old column now?",
+             "options": [{"label": "Keep it", "description": "Safe to roll back."}]},
+            {"id": "checks", "header": "Checks", "question": "Which checks?"}
+        ]});
+        for (input, says) in [
+            (question, "Drop the old column now?"),
+            (
+                serde_json::json!({"questions": []}),
+                "codex asked a question",
+            ),
+            (serde_json::Value::Null, "codex asked a question"),
+        ] {
+            let event = asked(input);
+            assert!(
+                matches!(&event, AgentEvent::NotificationFired {
+                    level: NotificationLevel::NeedsChoice, message, ..
+                } if message == says),
+                "{event:?}"
+            );
+        }
+        let payload = serde_json::json!({"session_id": "s", "tool_name": "request_user_input"});
+        assert!(matches!(
+            hook(Event::PostToolUse, payload),
+            AgentEvent::ToolCompleted { .. }
+        ));
+        let payload = serde_json::json!({
+            "session_id": "s", "tool_name": "Bash", "tool_input": {"command": "make test"}
+        });
+        assert!(matches!(
+            hook(Event::PreToolUse, payload),
+            AgentEvent::ToolStarted { command: Some(command), .. } if command == "make test"
+        ));
     }
 
     #[test]

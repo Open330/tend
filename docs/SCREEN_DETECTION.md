@@ -166,6 +166,11 @@ asks to trust them and needs a restart). For these panes:
   `blocked`, and the composer with its mode footer as `working`
   (`esc to interrupt`) or `idle`, so an answered question leaves Your turn
   even when the composer holds a suggestion.
+- **The bundled `codex` manifest** reads Codex's questions
+  (`request_user_input`), its approvals and the choices it shows before a
+  session starts as `blocked`, tested on real screens of 0.180.0
+  (`crates/tend/src/screen/fixtures/codex-dialogs.txt`). With hooks the
+  question arrives as `PreToolUse` instead, with its text.
 
 Claude rewords these dialogs between versions. The rules are tested on real
 screens of 2.1.335 and 2.1.358 at two widths
