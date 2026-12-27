@@ -2406,10 +2406,14 @@ async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
             .unwrap(),
         )
         .await;
+    // `None` is the default path: the store of whoever runs the tests.
+    let devices = Devices::open(Some(directory.path().join("devices.sqlite3")))
+        .await
+        .unwrap();
     let (runtime, _commands) = crate::fleet::FleetRuntime::new(store);
     let mut state = state(Some(TOKEN))
         .with_fleet(Some(runtime))
-        .with_devices(Devices::open(None).await.unwrap());
+        .with_devices(devices);
     let cfg = Arc::make_mut(&mut state.config);
     cfg.allow_work_start = true;
     cfg.work_projects.clone_from(&folders);
