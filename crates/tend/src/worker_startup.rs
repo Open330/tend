@@ -451,6 +451,11 @@ fn prepare_with(
                     .into(),
             ),
         ),
+        // Its cursor row reads like a draft. The exact message lets the
+        // screen release the row once the person has answered.
+        _ if kind == AgentKind::Codex && codex_model_notice(&last.borrow()) => {
+            (State::Blocked, Some(CODEX_MODEL.into()))
+        }
         Resume::Ready
             if turn_running(&last.borrow())
                 || composer_draft(&last.borrow(), kind)
@@ -567,6 +572,9 @@ fn settled_step(
              (tend does not trust hooks for you)"
                 .into(),
         );
+    }
+    if kind == AgentKind::Codex && codex_model_notice(screen) {
+        return blocked(CODEX_MODEL.into());
     }
     if let Some(dialog) = pending_dialog(screen, STARTUP_DIALOGS, answered) {
         if !may_answer(kind, screen, bypass_requested) {
@@ -1212,6 +1220,49 @@ mod tests {
             "{result:?}"
         );
         assert!(result.answered.is_empty());
+    }
+
+    #[test]
+    fn codex_model_notice_is_a_named_blocker_and_never_answered() {
+        let notices: Vec<_> = include_str!("screen/fixtures/codex-dialogs.txt")
+            .split("=== ")
+            .filter_map(|shot| shot.split_once('\n'))
+            .filter(|(name, _)| name.ends_with("model notice"))
+            .collect();
+        assert_eq!(notices.len(), 2);
+        for (name, screen) in notices {
+            // Launched with its first prompt, with and without bypass.
+            for bypass in [true, false] {
+                assert!(
+                    matches!(
+                        settled_step(AgentKind::Codex, screen, &[], bypass, false, &mut || true),
+                        Step::Done(State::Blocked, Some(reason)) if reason == CODEX_MODEL
+                    ),
+                    "{name}"
+                );
+            }
+            for fresh in [true, false] {
+                let clock = FakeClock {
+                    base: Instant::now(),
+                    elapsed: Cell::new(Duration::ZERO),
+                };
+                let result = prepare_with(
+                    &clock,
+                    AgentKind::Codex,
+                    || Some(screen.into()),
+                    || true,
+                    |_| panic!("must not answer a model notice"),
+                    false,
+                    fresh,
+                    Duration::from_secs(1),
+                    Duration::from_millis(100),
+                    Duration::from_millis(25),
+                );
+                assert_eq!(result.state, State::Blocked, "{name}");
+                assert_eq!(result.reason.as_deref(), Some(CODEX_MODEL), "{name}");
+                assert!(result.answered.is_empty());
+            }
+        }
     }
 
     #[test]
