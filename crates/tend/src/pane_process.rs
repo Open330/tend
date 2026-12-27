@@ -343,12 +343,13 @@ mod tests {
     #[test]
     fn one_read_for_many_panes_matches_a_read_per_pane() {
         let mut root = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            // Far longer than two reads take on a busy machine; killed below.
+            .args(["-c", "sleep 600 & sleep 600 & wait"])
             .spawn()
             .expect("spawn a pane-like tree");
         let pid = root.id();
         // Both children up.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while pane_processes(pid).len() < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
