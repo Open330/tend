@@ -1695,6 +1695,29 @@ async fn feed_events_age_out_in_the_periodic_prune_and_set_snapshot_needed() {
         stale.snapshot_needed,
         "a cursor behind the advanced floor must re-snapshot"
     );
+    // Told once: resuming just before the oldest retained event, as the tool
+    // has it do, is current although nothing is retained, and misses nothing.
+    let resumed = stale.oldest_retained - 1;
+    let next = store
+        .external_events(&endpoint, resumed, 256)
+        .await
+        .unwrap();
+    assert!(!next.snapshot_needed, "asked to re-snapshot again");
+    store
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
+        .await
+        .unwrap();
+    let next = store
+        .external_events(&endpoint, resumed, 256)
+        .await
+        .unwrap();
+    assert_eq!(next.events.len(), 1);
+    assert!(!next.snapshot_needed);
 }
 
 /// Finding 3: a reused update key is a replay only when the FULL payload
