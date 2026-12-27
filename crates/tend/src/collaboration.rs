@@ -14866,6 +14866,8 @@ mod purpose_promote_tests;
 pub mod queue_expiry;
 #[cfg(test)]
 mod recipient_slot_tests;
+#[cfg(all(test, unix))]
+mod reused_window_tests;
 mod recovery;
 mod recovery_page;
 pub mod redact;
