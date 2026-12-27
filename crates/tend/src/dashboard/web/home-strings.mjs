@@ -938,7 +938,7 @@ const KO = {
   externalCheckFailed: "글을 검사하지 못함",
   externalStanding: {
     off: "텍스트만 있는 질문: 새 질문마다 승인을 기다립니다.",
-    on: (until, used, limit) => `텍스트만 있는 질문은 ${until}까지 묻지 않고 나감 · 최근 24시간에 ${limit}개 중 ${used}개 보냄`,
+    on: (until, used, limit) => `텍스트만 있는 질문은 ${until}까지 묻지 않고 나감 · 최근 24시간 한도 ${limit}개 중 ${used}개 사용`,
     unavailable: "텍스트만 있는 질문이 묻지 않고 나가는지 불러오지 못했습니다.",
     turnOn: "묻지 않고 보내기…",
     change: "바꾸기…",

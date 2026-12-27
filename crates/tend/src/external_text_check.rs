@@ -139,7 +139,7 @@ pattern!(
 );
 pattern!(
     INTERNAL,
-    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|\b[a-z][a-z-]*\d+:\d{2,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?:[^0-9a-z]|$)"
+    r"(?i)\blocalhost\b|\b[a-z][a-z0-9-]*:\d{4,5}\b|\b[a-z][a-z-]*\d+:\d{2,5}\b|[\p{L}\p{N}-]+\.(?:local|localdomain|internal|intranet|corp|lan|home|arpa|test|ts\.net|svc)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}:){3,}[0-9a-f:]*|(?:^|[^0-9a-z:]|[^:]:)(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::[0-9a-f]{1,4}(?:[^0-9a-z]|$)|(?:^|[^0-9a-z:]|[^:]:)[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*::(?:[^0-9a-z:]|$)"
 );
 pattern!(
     LINK,
@@ -449,6 +449,8 @@ mod tests {
             ("주소는fe80::1ff:fe23에", InternalAddress),
             ("on ::1", InternalAddress),
             ("ip:fe80::1", InternalAddress),
+            ("on fe80:: now", InternalAddress),
+            ("fd12:3456::/32", InternalAddress),
             ("주소:fe80::1", InternalAddress),
             ("mac:aa:bb:cc:dd:ee:ff", InternalAddress),
             ("db01:80", InternalAddress),
@@ -507,5 +509,9 @@ mod tests {
             []
         );
         assert_eq!(kinds("공일공 일이삼사 오육칠팔로 전화하세요"), []);
+        // A token without a digit, a few words into a Korean sentence, reads
+        // like any other word there.
+        assert_eq!(kinds("토큰은 실제로 abcdef 입니다"), []);
+        assert_eq!(kinds("토큰은 보통 Redis에 저장하나요?"), []);
     }
 }
