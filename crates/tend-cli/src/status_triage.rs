@@ -96,6 +96,9 @@ fn waiting_since(agent: &Agent) -> OffsetDateTime {
         .map_or(agent.state_entered_at, |asked| asked.since)
 }
 
+/// The most waits the default screen lists one by one under their groups.
+const FEW_WAITS: usize = 5;
+
 /// Decisions from tendd's queue the status view lists, and what it only
 /// counts.
 #[derive(Debug, Default)]
@@ -155,6 +158,15 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
             .filter(|note| !note.is_empty())
         {
             let marked = note.starts_with(tend::worker_startup::LAUNCH_NOTICE);
+            // The row already names the agent and marks a question.
+            let note = note
+                .strip_prefix(tend::screen::SCREEN_QUESTION)
+                .filter(|_| {
+                    agent
+                        .session_id
+                        .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+                })
+                .unwrap_or(note);
             return format!("{}{note}", if marked { "⚠ " } else { "? " });
         }
     }
@@ -299,7 +311,9 @@ pub(crate) fn render_triage(
         .map(|board| {
             crate::turn_batch::groups(board, decisions.expand_turn, |card| card["local"] == true)
         });
-    if here > 0 && (groups.is_none() || raw) {
+    // A few waits fit under their groups: which window asks what is the point.
+    let few = (1..=FEW_WAITS).contains(&(asks.len() + waiting.len()));
+    if here > 0 && (groups.is_none() || raw || few) {
         for filter in [TurnFilter::Questions, TurnFilter::Approvals] {
             let asks = asks
                 .iter()
@@ -880,6 +894,50 @@ mod tests {
         assert!(out.contains("? Claude needs your permission"), "{out}");
         assert!(out.contains("tend your-turn --filter results"), "{out}");
         assert!(out.contains("1 FYI (not your turn)"), "{out}");
+    }
+
+    /// Grouped by project, a few waits still say which window asks what; a
+    /// long list stays folded.
+    #[test]
+    fn a_few_waits_are_listed_under_their_groups() {
+        let now = OffsetDateTime::now_utc();
+        let render = |count: usize| {
+            let agents: Vec<_> = (0..count)
+                .map(|n| {
+                    let id = format!("synthetic-{n}");
+                    let mut waiting =
+                        agent(&id, AgentState::WaitingInput, Duration::minutes(4), "go");
+                    waiting.last_notification = Some(format!("Claude asks: Which database {n}?"));
+                    waiting
+                })
+                .collect();
+            let cards: serde_json::Map<_, _> = (0..count)
+                .map(|n| {
+                    let card = serde_json::json!({
+                        "local": true, "counted": true, "lane": "needs_you",
+                        "session_id": format!("synthetic-{n}"), "project": "shop", "host": "local"
+                    });
+                    (format!("card{n}"), card)
+                })
+                .collect();
+            let decisions = Decisions {
+                board: Some(serde_json::json!({
+                    "batch_triage": true, "cards": cards, "counts": {"your_turn": count}
+                })),
+                ..Decisions::default()
+            };
+            render_triage(&agents, &[], &decisions, now, CliTheme::plain(), 120, false)
+        };
+        let few = render(FEW_WAITS);
+        assert!(few.contains("shop · local (5)"), "{few}");
+        assert!(few.contains("? Which database 0?"), "{few}");
+        assert!(few.contains("? Which database 4?"), "{few}");
+        let mut hooked = agent("h", AgentState::WaitingInput, Duration::minutes(4), "go");
+        hooked.last_notification = Some("Claude asks: Deploy?".into());
+        assert_eq!(row_text(&hooked, false), "? Claude asks: Deploy?");
+        let many = render(FEW_WAITS + 1);
+        assert!(many.contains("shop · local (6)"), "{many}");
+        assert!(!many.contains("Which database"), "{many}");
     }
 
     #[test]

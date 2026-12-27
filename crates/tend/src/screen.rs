@@ -46,6 +46,9 @@ use std::sync::OnceLock;
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
 
+mod question;
+pub use question::{claude_question, SCREEN_QUESTION};
+
 /// The inferred agent state for one pane capture. A deliberately small set:
 /// screen inference can reliably tell "busy" from "waiting on me" from "idle
 /// prompt", but not the richer states hooks provide.

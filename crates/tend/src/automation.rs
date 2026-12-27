@@ -1071,6 +1071,24 @@ pub struct AutomationSubject {
     pub last_activity_at: OffsetDateTime,
 }
 
+/// The notification a rule may match. A question read off a Claude screen
+/// ([`crate::screen::claude_question`]) is for people to read: a rule that
+/// presses a key on such words was written for what an agent reports, so for
+/// that row it stays the generic wait it always was. The text itself says
+/// where it came from, whatever the row's state or model has become since.
+fn actionable_notification(agent: &Agent) -> Option<String> {
+    let message = agent.last_notification.as_deref()?;
+    let read_off_screen = agent
+        .session_id
+        .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX)
+        && message.starts_with(crate::screen::SCREEN_QUESTION);
+    Some(if read_off_screen {
+        "claude is waiting".to_owned()
+    } else {
+        message.to_owned()
+    })
+}
+
 impl AutomationSubject {
     #[must_use]
     pub fn from_agent(agent: &Agent) -> Self {
@@ -1086,7 +1104,7 @@ impl AutomationSubject {
             workspace: None,
             work: None,
             state: agent.state,
-            last_notification: agent.last_notification.clone(),
+            last_notification: actionable_notification(agent),
             rate_limit_scope: agent.rate_limit_scope,
             rate_limit_source: agent.rate_limit_source,
             rate_limited_until: agent.rate_limited_until,

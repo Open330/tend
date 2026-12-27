@@ -147,24 +147,53 @@ fn observable_hook_owners(occupants: &[tend::Agent]) -> (Option<tend::Agent>, Op
     (owner(AgentKind::Codex), owner(AgentKind::ClaudeCode))
 }
 
-/// Read a named startup menu or the manifest's general state rules.
-fn classify_capture(
-    manifest: &AgentManifest,
-    raw: &str,
-) -> Option<(ScreenState, Option<&'static str>)> {
-    let prepared = tend::screen::prepare_capture(raw, CAPTURE_TAIL_LINES);
-    if let Some(message) = tend::discovery::classify_command(&manifest.name)
-        .and_then(|kind| tend::worker_startup::operator_startup_prompt(kind, &prepared))
-    {
-        return Some((ScreenState::Blocked, Some(message)));
+/// What one capture says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Observation {
+    state: ScreenState,
+    /// A named startup menu.
+    startup: Option<&'static str>,
+    /// What a Claude dialog asks. Only a row this detector owns carries it:
+    /// a hooked row's message stays the one its hooks reported.
+    question: Option<String>,
+}
+
+impl Observation {
+    /// The message a synthetic row shows for this capture.
+    fn message(&self) -> Option<&str> {
+        self.startup.or(self.question.as_deref())
     }
-    manifest.classify(&prepared).map(|state| (state, None))
+}
+
+/// Read a named startup menu or the manifest's general state rules.
+fn classify_capture(manifest: &AgentManifest, raw: &str) -> Option<Observation> {
+    let prepared = tend::screen::prepare_capture(raw, CAPTURE_TAIL_LINES);
+    let kind = tend::discovery::classify_command(&manifest.name);
+    if let Some(message) =
+        kind.and_then(|kind| tend::worker_startup::operator_startup_prompt(kind, &prepared))
+    {
+        return Some(Observation {
+            state: ScreenState::Blocked,
+            startup: Some(message),
+            question: None,
+        });
+    }
+    let state = manifest.classify(&prepared)?;
+    let question = (state == ScreenState::Blocked && kind == Some(AgentKind::ClaudeCode))
+        .then(|| tend::screen::claude_question(&prepared))
+        .flatten();
+    Some(Observation {
+        state,
+        startup: None,
+        question,
+    })
 }
 
 fn attention_events(
     id: AgentId,
     owner_state: AgentState,
-    (state, startup_message): (ScreenState, Option<&'static str>),
+    state: ScreenState,
+    startup_message: Option<&'static str>,
     name: &str,
     occupants: &[tend::Agent],
 ) -> Vec<AgentEvent> {
@@ -256,7 +285,7 @@ struct ScreenDetector {
     /// pane id → last classified state. A capture that classifies to the same
     /// state is a no-op; a classification of `None` (unknown screen) leaves the
     /// entry untouched — the "unknown transitions are dropped" rule.
-    last_state: HashMap<String, (ScreenState, Option<&'static str>)>,
+    last_state: HashMap<String, Observation>,
     /// Panes we currently own a synthetic row for. When a tracked pane stops
     /// being a candidate (its foreground command changed away from the agent),
     /// its synthetic row is stopped so it doesn't freeze.
@@ -527,13 +556,14 @@ impl ScreenDetector {
         }
 
         // `None` = unknown screen → keep previous state, no change.
-        let Some(observation @ (state, startup_message)) = classify_capture(manifest, &raw) else {
+        let Some(observation) = classify_capture(manifest, &raw) else {
             return recap_changed;
         };
-        if self.already_applied(&pane_id, observation, &ownership, &occupants) {
+        if self.already_applied(&pane_id, &observation, &ownership, &occupants) {
             return recap_changed; // no state or message change since last capture
         }
-        self.last_state.insert(pane_id.clone(), observation);
+        self.last_state.insert(pane_id.clone(), observation.clone());
+        let state = observation.state;
 
         if let synthetic::PaneOwnership::AttentionBlind {
             id,
@@ -544,7 +574,14 @@ impl ScreenDetector {
             // gets the attention signal ONLY — applied to the real row, and
             // never tracked: `tracked` drives the stop-sweep, and a real row is
             // not ours to stop.
-            let events = attention_events(id, owner_state, observation, &manifest.name, &occupants);
+            let events = attention_events(
+                id,
+                owner_state,
+                state,
+                observation.startup,
+                &manifest.name,
+                &occupants,
+            );
             if events.is_empty() {
                 return recap_changed;
             }
@@ -565,7 +602,7 @@ impl ScreenDetector {
             id,
             to_synthetic(state),
             &manifest.name,
-            startup_message.map(str::to_owned),
+            observation.message().map(str::to_owned),
             OffsetDateTime::now_utc(),
         );
         synthetic::apply_if_unowned(&self.store, &pane_id, &events, StateSource::Screen).await;
@@ -580,14 +617,14 @@ impl ScreenDetector {
     fn already_applied(
         &self,
         pane_id: &str,
-        observation: (ScreenState, Option<&'static str>),
+        observation: &Observation,
         ownership: &synthetic::PaneOwnership,
         occupants: &[tend::Agent],
     ) -> bool {
-        self.last_state.get(pane_id) == Some(&observation)
+        self.last_state.get(pane_id) == Some(observation)
             && (matches!(ownership, synthetic::PaneOwnership::AttentionBlind { .. })
-                || synthetic_row_shows(occupants, observation.0))
-            && observation.1.is_none_or(|message| {
+                || synthetic_row_shows(occupants, observation.state))
+            && observation.message().is_none_or(|message| {
                 occupants
                     .iter()
                     .any(|agent| agent.last_notification.as_deref() == Some(message))
@@ -1021,6 +1058,60 @@ mod tests {
             store.by_pane("%1").await[0].state,
             AgentState::WaitingInput,
             "state unchanged by an unrecognized screen",
+        );
+    }
+
+    /// A Claude started by hand has no hooks: its row says what the dialog on
+    /// screen asks, and follows it to the next question.
+    #[tokio::test]
+    async fn a_claude_dialog_puts_its_question_on_the_row() {
+        let captures = Arc::new(Mutex::new(HashMap::new()));
+        let ask = |question: &str| {
+            format!("────────\n  Ask · Topic\n\n  {question}\n  ❯ 1. One\n    2. Two\n\n  enter to select · esc to cancel\n")
+        };
+        captures
+            .lock()
+            .unwrap()
+            .insert("%1".into(), ask("Which database?"));
+        let backend: SharedBackend = Arc::new(FakeBackend::tmux(
+            vec![pane("%1", "claude")],
+            captures.clone(),
+        ));
+        let store = Store::shared();
+        let mut det = detector(vec![backend], store.clone());
+        assert_eq!(det.run_tick().await, 1);
+        let row = store.by_pane("%1").await.remove(0);
+        assert_eq!(row.state, AgentState::WaitingInput);
+        assert_eq!(
+            row.last_notification.as_deref(),
+            Some("Claude asks: Which database?")
+        );
+        // No rule acts on words read off the screen, not even once the row has
+        // moved on or before its model is known.
+        for (state, model) in [
+            (row.state, row.model.clone()),
+            (AgentState::WaitingInput, None),
+            (AgentState::Idle, row.model.clone()),
+        ] {
+            let mut row = row.clone();
+            (row.state, row.model) = (state, model);
+            assert_eq!(
+                tend::automation::AutomationSubject::from_agent(&row)
+                    .last_notification
+                    .as_deref(),
+                Some("claude is waiting")
+            );
+        }
+        assert_eq!(det.run_tick().await, 0, "the same question is a no-op");
+        captures
+            .lock()
+            .unwrap()
+            .insert("%1".into(), ask("Which checks?"));
+        assert_eq!(det.run_tick().await, 1, "a new question replaces it");
+        let row = store.by_pane("%1").await.remove(0);
+        assert_eq!(
+            row.last_notification.as_deref(),
+            Some("Claude asks: Which checks?")
         );
     }
 
