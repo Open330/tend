@@ -413,16 +413,12 @@ impl ScreenDetector {
         // startup gate was never seen. Stopped rows are tombstones, not
         // occupants.
         let snapshot = self.store.snapshot().await;
-        let waiting_claude: HashSet<_> = snapshot
-            .iter()
-            .filter(|a| claude_dialog_recovery_candidate(a))
-            .filter_map(|a| a.pane.clone())
-            .collect();
-        let by_pane: HashMap<String, AgentKind> = snapshot
-            .into_iter()
-            .filter(|a| a.state != AgentState::Stopped)
-            .filter_map(|a| a.pane.clone().map(|pane| (pane, a.kind)))
-            .collect();
+        let mut by_pane: HashMap<&str, Vec<&tend::Agent>> = HashMap::new();
+        for agent in snapshot.iter().filter(|a| a.state != AgentState::Stopped) {
+            if let Some(pane) = agent.pane.as_deref() {
+                by_pane.entry(pane).or_default().push(agent);
+            }
+        }
 
         let backends = self.backends.clone();
         // `discover_from_panes` walks the process tree for wrapper panes, which
@@ -454,12 +450,22 @@ impl ScreenDetector {
         panes
             .into_iter()
             .filter_map(|(i, p, discovered)| {
-                if waiting_claude.contains(&p.pane_id) && discovered == Some(AgentKind::ClaudeCode)
+                let occupants = || {
+                    by_pane
+                        .get(p.pane_id.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| synthetic::on_endpoint(a, p.socket.as_deref()))
+                };
+                if discovered == Some(AgentKind::ClaudeCode)
+                    && occupants().any(|a| claude_dialog_recovery_candidate(a))
                 {
                     return Some((i, p, CLAUDE_WAIT_RECOVERY.clone()));
                 }
                 let direct = self.manifests.manifest_for_command(&p.current_command);
-                let registry_kind = by_pane.get(&p.pane_id).copied();
+                let registry_kind = occupants()
+                    .map(|a| a.kind)
+                    .find(|kind| *kind != AgentKind::Unknown);
                 // The registry knows which agent tend put on the pane; the
                 // foreground command only knows which process is in front, and
                 // for an npm install that is the `node` shim. So prefer the
