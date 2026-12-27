@@ -215,14 +215,15 @@ Background shell:
 tendd &
 ```
 
-systemd user service:
+systemd user service, with this install's `tendd` and your shell's `PATH`:
 
 ```bash
-mkdir -p ~/.local/share/systemd/user
-cp examples/tendd.service ~/.local/share/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now tendd.service
+tend init --component tendd-systemd
 ```
+
+It starts when you log in and stops with your last session. To have it run
+from boot, turn on lingering: `loginctl enable-linger`.
+[examples/tendd.service](../examples/tendd.service) is the unit it fills in.
 
 ## Manual tmux Wiring
 

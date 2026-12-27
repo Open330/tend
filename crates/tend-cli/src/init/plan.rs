@@ -41,7 +41,7 @@ pub enum Action {
     },
     /// Remove a bundle asset only if it still contains the installed bytes.
     RemoveOwnedFile { path: PathBuf, expected: String },
-    /// Run `systemctl --user enable --now tendd.service`.
+    /// Enable `tendd.service` and (re)start it.
     EnableSystemdUnit,
     /// Run `systemctl --user disable --now tendd.service`.
     DisableSystemdUnit,
@@ -626,7 +626,7 @@ fn plan_systemd(
                 return Ok(());
             }
             let before = read_to_string_opt(&path)?;
-            let (after, outcome) = files::systemd::upsert(before.as_deref());
+            let (after, outcome) = files::systemd::upsert(before.as_deref(), &files::systemd::render());
             actions.push(Action::EditFile {
                 component: c,
                 path,

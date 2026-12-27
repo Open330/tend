@@ -308,7 +308,7 @@ fn render_apply_steps(mode: Mode, report: &apply::ApplyReport) {
         ui::step(mode, &format!("backup → {}", backup.display()));
     }
     if report.systemd_enabled {
-        ui::step(mode, "systemctl --user enable --now tendd.service");
+        ui::step(mode, "systemctl --user enable tendd.service, then restart it");
     }
     if report.systemd_disabled {
         ui::step(mode, "systemctl --user disable --now tendd.service");

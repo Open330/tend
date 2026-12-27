@@ -652,7 +652,7 @@ pub fn render_dry_run(plan: &Plan) -> String {
                 let _ = writeln!(s, "  ✗ remove owned asset {}", path.display());
             }
             Action::EnableSystemdUnit => {
-                let _ = writeln!(s, "  ⚙ systemctl --user enable --now tendd.service");
+                let _ = writeln!(s, "  ⚙ systemctl --user enable tendd.service, then restart it");
             }
             Action::DisableSystemdUnit => {
                 let _ = writeln!(s, "  ⚙ systemctl --user disable --now tendd.service");

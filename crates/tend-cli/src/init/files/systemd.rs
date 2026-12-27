@@ -7,8 +7,9 @@
 //! that path first and the override wins.
 //!
 //! Two pieces:
-//!   1. Render the unit file (matches `examples/tendd.service`).
-//!   2. Drive `systemctl --user daemon-reload && enable --now`.
+//!   1. Render the unit file: `examples/tendd.service` with this install's
+//!      `tendd` and the installing shell's `PATH` filled in.
+//!   2. Drive `systemctl --user daemon-reload && enable && restart`.
 //!
 //! Step (1) is content-only and unit-tested. Step (2) shells out to
 //! `systemctl` and is invoked from `apply.rs`. We deliberately keep
@@ -21,7 +22,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 pub const UNIT_FILENAME: &str = "tendd.service";
-const UNIT_BODY: &str = include_str!("../../../../../examples/tendd.service");
+const UNIT_TEMPLATE: &str = include_str!("../../../../../examples/tendd.service");
 
 pub fn default_unit_path() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("systemd").join("user").join(UNIT_FILENAME))
@@ -34,15 +35,59 @@ pub fn legacy_unit_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("systemd").join("user").join(UNIT_FILENAME))
 }
 
+/// The unit for this host. A user manager's own `PATH` is minimal, and tendd
+/// finds the multiplexer and the agents it starts by name.
+pub fn render() -> String {
+    render_unit(
+        &super::launchd::locate_tendd(),
+        &std::env::var("PATH").unwrap_or_default(),
+    )
+}
+
+fn render_unit(tendd: &str, path: &str) -> String {
+    let mut unit = String::with_capacity(UNIT_TEMPLATE.len() + path.len());
+    for line in UNIT_TEMPLATE.lines() {
+        if line.starts_with("ExecStart=") {
+            // `$` expands in a command line, but not in `Environment=`.
+            let tendd = quoted(tendd).replace('$', "$$");
+            unit.push_str(&format!("ExecStart=\"{tendd}\""));
+        } else if line.starts_with("Environment=") {
+            unit.push_str(&format!("Environment=\"PATH={}\"", quoted(path)));
+        } else {
+            unit.push_str(line);
+        }
+        unit.push('\n');
+    }
+    unit
+}
+
+/// Text for inside a unit file's double quotes; `%` starts a specifier.
+fn quoted(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
 /// Compute the install outcome for the unit file given its current
 /// on-disk content (or `None` if the file doesn't exist). Pure.
-pub fn upsert(existing: Option<&str>) -> (String, Outcome) {
-    let want = UNIT_BODY.to_string();
-    match existing {
-        None => (want, Outcome::Inserted),
-        Some(prev) if prev == UNIT_BODY => (want, Outcome::Unchanged),
-        Some(_) => (want, Outcome::Replaced),
-    }
+pub fn upsert(existing: Option<&str>, want: &str) -> (String, Outcome) {
+    let outcome = match existing {
+        None => Outcome::Inserted,
+        Some(prev) if prev == want => Outcome::Unchanged,
+        Some(_) => Outcome::Replaced,
+    };
+    (want.to_string(), outcome)
+}
+
+/// Whether an installed unit is one tendd cannot work under: written by a
+/// Tend that assumed `~/.cargo/bin` and hid the home directory and `/tmp`.
+pub fn outdated(unit: &str) -> bool {
+    unit.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "ProtectHome=read-only" | "PrivateTmp=true" | "ProtectSystem=strict"
+        )
+    })
 }
 
 /// Is `systemctl --user` even usable on this host? On macOS, in
@@ -65,12 +110,26 @@ pub fn systemd_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Run `systemctl --user daemon-reload && enable --now tendd.service`.
+/// Enable the unit and have it, not a daemon started by hand, serve now.
+///
+/// `tend` starts a tendd of its own the first time it is used, and that one
+/// holds the socket: the unit's would exit on it and retry until systemd gave
+/// up. `restart` rather than `--now`, so a unit that was already running takes
+/// up the file just written.
 pub fn enable_service() -> Result<()> {
-    run_systemctl(&["--user", "daemon-reload"]).context("systemctl daemon-reload")?;
-    run_systemctl(&["--user", "enable", "--now", UNIT_FILENAME])
-        .context("systemctl enable --now tendd.service")?;
-    Ok(())
+    run_systemctl(&["--user", "daemon-reload"])?;
+    run_systemctl(&["--user", "enable", UNIT_FILENAME])?;
+    let tend = std::env::current_exe().context("finding this tend")?;
+    // The unit serves the default endpoint, whatever this shell points at.
+    let _ = Command::new(tend)
+        .args(["daemon", "stop"])
+        .env_remove("TEND_SOCKET")
+        .env_remove("TEND_CONFIG")
+        .output();
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", UNIT_FILENAME])
+        .output();
+    run_systemctl(&["--user", "restart", UNIT_FILENAME])
 }
 
 /// Reverse: `disable --now`. Best-effort — `disable` returns
@@ -107,19 +166,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_body_has_expected_shape() {
-        // Sanity: the bundled unit file still describes tendd.
-        assert!(UNIT_BODY.contains("ExecStart=%h/.cargo/bin/tendd"));
-        assert!(UNIT_BODY.contains("[Install]"));
+    fn the_unit_runs_the_installed_tendd_with_the_shells_path() {
+        let unit = render_unit("/home/a b/100%/$x/tendd", "/home/a b/.local/bin:/usr/bin");
+        assert!(
+            unit.contains("\nExecStart=\"/home/a b/100%%/$$x/tendd\"\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("\nEnvironment=\"PATH=/home/a b/.local/bin:/usr/bin\"\n"));
+        assert!(!unit.contains(".cargo/bin/tendd"));
+        assert!(unit.contains("\nKillMode=process\n"));
+        assert!(unit.ends_with("[Install]\nWantedBy=default.target\n"));
+    }
+
+    /// tendd writes its state under the home directory and talks to tmux
+    /// through `/tmp`, so the unit must not take either away.
+    #[test]
+    fn the_unit_leaves_tendd_its_home_and_tmp() {
+        assert!(!outdated(&render_unit("/usr/bin/tendd", "/usr/bin")));
+        assert!(outdated("[Service]\nPrivateTmp=true\n"));
+        assert!(outdated("[Service]\nProtectHome=read-only\n"));
     }
 
     #[test]
     fn upsert_decides_outcome_correctly() {
-        assert!(matches!(upsert(None).1, Outcome::Inserted));
-        assert!(matches!(upsert(Some(UNIT_BODY)).1, Outcome::Unchanged));
-        assert!(matches!(
-            upsert(Some("[Unit]\nstale=1\n")).1,
-            Outcome::Replaced
-        ));
+        assert!(matches!(upsert(None, "a").1, Outcome::Inserted));
+        assert!(matches!(upsert(Some("a"), "a").1, Outcome::Unchanged));
+        assert!(matches!(upsert(Some("b"), "a").1, Outcome::Replaced));
     }
 }

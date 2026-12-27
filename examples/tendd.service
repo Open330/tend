@@ -1,25 +1,23 @@
 [Unit]
 Description=tend agent observability daemon
 Documentation=https://github.com/Open330/tend
-After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/tendd
+# `tend init --component tendd-systemd` writes the installed tendd's path and
+# your shell's PATH here. Copying this file by hand: check both lines.
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart="%h/.local/bin/tendd"
 Restart=on-failure
 RestartSec=2
+
+# A tmux server that tendd started keeps running when tendd stops.
+KillMode=process
 
 # Headroom above the default fd limit. The daemon caps concurrent IPC
 # handlers below this, so it's a safety margin rather than a hard reliance —
 # but a low ceiling is what let a burst of hung hook connections wedge accept().
 LimitNOFILE=4096
-
-# Hardening
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%t
 
 [Install]
 WantedBy=default.target

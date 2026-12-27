@@ -1339,6 +1339,15 @@ fn check_systemd_unit_file() -> CheckResult {
             p.display(),
             l.display()
         )),
+        (Some(p), _, true, _)
+            if std::fs::read_to_string(&p).is_ok_and(|unit| systemd_files::outdated(&unit)) =>
+        {
+            CheckResult::Fail(format!(
+                "Unit file from an older Tend keeps tendd from its files: {} — run \
+                 `tend init --component tendd-systemd`",
+                p.display()
+            ))
+        }
         (Some(p), _, true, _) => CheckResult::Ok(format!("Unit file present: {}", p.display())),
         (Some(p), Some(l), false, true) => CheckResult::Warn(format!(
             "Unit file at legacy location {} — move it to {} to match the current install layout",
