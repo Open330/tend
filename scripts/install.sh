@@ -6,7 +6,8 @@
 # Downloads the latest release for this computer, checks its published
 # SHA-256 and puts `tend` and `tendd` in ~/.local/bin (or where a copy under
 # your home folder already is). It needs no Rust and no root, and changes no
-# shell, tmux or agent settings.
+# shell, tmux or agent settings. An update also renews the systemd service an
+# older `tend init` set up, if that one cannot start tendd.
 #
 # Arguments go to `tend init`, which is run only when there are any:
 #
@@ -196,24 +197,55 @@ install_from_source() {
   install_dir=${CARGO_HOME:-$HOME/.cargo}/bin
 }
 
+# Up to v0.10.94 `tend init` wrote the same service file everywhere, one that
+# cannot run this tendd. Set it up again for whoever has it on and never edited
+# it; `tend status` tells the others what to do.
+is_old_unit() {
+  [ -f "$unit" ] && [ "$(cksum <"$unit")" = '2413458414 597' ]
+}
+renew_service() {
+  # tend, too, ignores a relative XDG_DATA_HOME.
+  case "${XDG_DATA_HOME:-}" in
+    /*) unit=$XDG_DATA_HOME/systemd/user/tendd.service ;;
+    *) unit=$HOME/.local/share/systemd/user/tendd.service ;;
+  esac
+  is_old_unit && systemctl --user is-enabled --quiet tendd.service 2>/dev/null || return 0
+  # A release from before the fix has nothing better to write, and without a
+  # user manager tend plans nothing.
+  "$install_dir/tend" init --component tendd-systemd --dry-run </dev/null 2>&1 |
+    grep -q '~ edit .*(tendd-systemd)' || return 0
+  say 'the service that starts tendd at login is from an older tend; setting it up again'
+  if "$install_dir/tend" init --component tendd-systemd --yes </dev/null >"$work_dir/service.log" 2>&1; then
+    say 'tendd now runs from that service, in this version'
+    had_tend=
+  else
+    cat "$work_dir/service.log" >&2 || :
+    say "that did not work. Try: $install_dir/tend init --component tendd-systemd"
+  fi
+}
+
 main() {
   case "$(uname -s 2>/dev/null)" in
     MINGW* | MSYS* | CYGWIN* | Windows_NT) windows_notice; exit 1 ;;
   esac
   work_dir=$(mktemp -d "${TMPDIR:-/tmp}/tend-install.XXXXXX")
 
+  had_tend=
   if [ -n "${TEND_FROM_SOURCE:-}${TEND_REPO_URL:-}${TEND_REPO_REF:-}" ]; then
     install_from_source
   else
     choose_dir
-    had_tend=
     [ ! -e "$install_dir/tend" ] || had_tend=1
     install_release
-    [ -z "$had_tend" ] || say 'updated. Restart a running daemon with: tend daemon restart'
   fi
   cli=$("$install_dir/tend" --version) || fail "$install_dir/tend does not run"
   "$install_dir/tendd" --version >/dev/null || fail "$install_dir/tendd does not run"
   say "installed $cli in $install_dir"
+  case " $* " in
+    *' --dry-run '*) ;; # asked to change no settings
+    *) renew_service ;;
+  esac
+  [ -z "$had_tend" ] || say 'updated. Restart a running daemon with: tend daemon restart'
 
   run=tend
   case ":$PATH:" in

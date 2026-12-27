@@ -42,14 +42,15 @@ curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.s
 스크립트는 이 컴퓨터(macOS 또는 glibc를 쓰는 Linux, arm64 또는 x86_64)에 맞는 최신
 릴리스를 받아 공개된 SHA-256을 확인하고, `tend`와 `tendd`를 `~/.local/bin`에 둡니다.
 홈 폴더 아래에 이미 설치된 것이 있으면 그 자리에 둡니다. 다시 실행하면 업데이트합니다.
-Rust가 필요 없고 설정도 바꾸지 않습니다. Homebrew로 설치한 Tend가 있으면
+Rust가 필요 없고 설정도 바꾸지 않습니다. 단, tendd를 시작하지 못하는 옛 systemd 서비스가
+켜져 있으면 새로 바꿉니다. Homebrew로 설치한 Tend가 있으면
 `TEND_INSTALL_DIR`를 정하지 않는 한 멈춥니다.
 `TEND_VERSION=v0.10.91`로 릴리스를, `TEND_INSTALL_DIR`로 폴더를 고르고(`PATH`에서
 다른 `tend`가 먼저 잡히면 알려 줍니다),
 `TEND_FROM_SOURCE=1`이면 cargo로 빌드합니다.
 
 그다음 `tend status`를 실행하세요. `tend init`은 선택 사항이며 tmux, agent hook,
-systemd, dashboard를 연결합니다. 스크립트는 `sh -s --` 뒤에 flag를 줄 때만 이를
+systemd, dashboard를 연결합니다. 위의 서비스 교체 말고는, 스크립트는 `sh -s --` 뒤에 flag를 줄 때만 이를
 실행합니다:
 
 ```bash
@@ -204,6 +205,10 @@ systemd user service. 설치된 `tendd` 위치와 지금 쉘의 `PATH`를 넣어
 ```bash
 tend init --component tendd-systemd
 ```
+
+Tend 0.10.94 이하에서 등록한 서비스로는 tendd가 시작되지 않을 수 있습니다. 서비스가 켜져
+있고 파일을 직접 고치지 않았다면 설치 스크립트로 업데이트할 때 새로 바꿔 줍니다. 그 밖에는
+터미널에서 `tend status`를 실행하면 위 명령을 다시 실행하라고 알려 줍니다.
 
 로그인할 때 시작하고 마지막 세션이 끝나면 멈춥니다. 부팅 때부터 돌리려면
 `loginctl enable-linger`로 lingering을 켜세요. 바탕이 되는 유닛 파일은

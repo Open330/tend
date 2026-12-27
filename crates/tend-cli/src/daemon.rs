@@ -440,6 +440,23 @@ fn systemd_unit_enabled() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Tell a person whose login service is one that could not run tendd. Nothing else would:
+/// `tend` starts a tendd of its own, so it looks fine until the next login.
+/// Asks systemd only once the file on disk is an old one.
+pub(crate) fn warn_of_outdated_service() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    if let Some(advice) =
+        systemd::renewal_advice(systemd::from_older_tend).filter(|_| systemd_unit_enabled())
+    {
+        eprintln!(
+            "The service that starts tendd when you log in is from an older Tend and may not \
+             work: {advice}"
+        );
+    }
+}
+
 pub(crate) fn socket_responding(socket: &Path) -> bool {
     tend::transport::endpoint_is_live(socket)
 }

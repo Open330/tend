@@ -43,13 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.s
 The script downloads the latest release for your computer (macOS or glibc
 Linux, arm64 or x86_64), checks its published SHA-256 and puts `tend` and
 `tendd` in `~/.local/bin`, or where a copy under your home folder already is.
-Run it again to update. It needs no Rust and changes no settings. It stops
+Run it again to update. It needs no Rust and changes no settings, except
+to renew an older Tend's systemd service that cannot start tendd. It stops
 if Homebrew manages Tend, unless you set `TEND_INSTALL_DIR`. `TEND_VERSION=v0.10.91` picks a release,
 `TEND_INSTALL_DIR` another folder (the script says so if your `PATH` finds
 another copy first), and `TEND_FROM_SOURCE=1` builds with cargo.
 
 Then run `tend status`. `tend init` is optional: it wires tmux, agent hooks,
-systemd and the dashboard. The script runs it only when you give it flags,
+systemd and the dashboard. Apart from renewing that service, the script runs it only when you give it flags,
 after `sh -s --`:
 
 ```bash
@@ -220,6 +221,10 @@ systemd user service, with this install's `tendd` and your shell's `PATH`:
 ```bash
 tend init --component tendd-systemd
 ```
+
+A service set up by Tend 0.10.94 or older may not start tendd. If it is on,
+updating with the install script renews a file you have not edited; otherwise
+`tend status` in a terminal tells you to run the command above again.
 
 It starts when you log in and stops with your last session. To have it run
 from boot, turn on lingering: `loginctl enable-linger`.

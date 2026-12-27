@@ -19,6 +19,7 @@ pub(super) async fn start_daemon_for_first_look(
     config_path: Option<&std::path::Path>,
     settle: bool,
 ) -> Result<()> {
+    crate::daemon::warn_of_outdated_service();
     if crate::daemon::socket_responding(socket) {
         return Ok(());
     }
