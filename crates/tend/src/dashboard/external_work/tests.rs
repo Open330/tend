@@ -5549,13 +5549,11 @@ async fn an_answer_committed_before_a_stop_is_recorded_after_the_engagement_expi
     let never = propose("v2", second_question).await;
     // The engagement expires before the restart.
     env.external.expire_engagement(&engagement.id, 7200);
+    // Both approved before a sweep, which takes back what is unanswered.
     for receipt in [&committed, &never] {
-        env.decide(
-            receipt["approval_request_id"].as_str().unwrap(),
-            ApprovalDecision::Approved,
-        )
-        .await;
+        approve_only(&env, receipt).await;
     }
+    env.relay().process_approvals().await;
     let outbound = |receipt: &Value| {
         env.state
             .outbound
