@@ -456,7 +456,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
                 .or_else(|| row["approval_request_id"].as_str())
                 .unwrap_or("-"),
             unasked(&row),
-            unsent(&row)
+            closed_because(&row)
         );
     }
     Ok(())
@@ -483,12 +483,13 @@ fn unasked(row: &Value) -> String {
 }
 
 /// Why a row was refused, or closed unanswered. The reason can quote other
-/// text, so it stays on the row's line. Empty for every other row.
-fn unsent(row: &Value) -> String {
+/// text, so it stays on the row's line. It does not say "not sent": an older
+/// build could refuse a row after its send. Empty for every other row.
+fn closed_because(row: &Value) -> String {
     let closed = matches!(row["state"].as_str(), Some("refused" | "expired"));
     match row["note"].as_str() {
         Some(note) if closed => format!(
-            "  not sent: {}",
+            "  reason: {}",
             crate::collaboration_output::sanitize_terminal(note)
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -848,20 +849,20 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_was_not_sent_says_why_on_one_line() {
+    fn a_refused_or_expired_row_says_why_on_one_line() {
         assert_eq!(
-            unsent(&json!({"state": "refused", "note": "the engagement\nended\u{1b}[2J"})),
-            "  not sent: the engagement ended\\x1b[2J"
+            closed_because(&json!({"state": "refused", "note": "the engagement\nended\u{1b}[2J"})),
+            "  reason: the engagement ended\\x1b[2J"
         );
         assert_eq!(
-            unsent(&json!({"state": "expired", "note": "the card closed"})),
-            "  not sent: the card closed"
+            closed_because(&json!({"state": "expired", "note": "the card closed"})),
+            "  reason: the card closed"
         );
-        assert_eq!(unsent(&json!({"state": "refused"})), "");
+        assert_eq!(closed_because(&json!({"state": "refused"})), "");
         // `sent` keeps a working note of its own; a decline explains itself.
-        assert_eq!(unsent(&json!({"state": "sent", "note": "dispatching"})), "");
+        assert_eq!(closed_because(&json!({"state": "sent", "note": "dispatching"})), "");
         assert_eq!(
-            unsent(&json!({"state": "declined", "note": "declined by the owner"})),
+            closed_because(&json!({"state": "declined", "note": "declined by the owner"})),
             ""
         );
     }
