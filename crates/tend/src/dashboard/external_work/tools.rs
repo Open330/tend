@@ -36,7 +36,7 @@ const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
 const MAX_EVIDENCE_TOTAL: usize = 8 * 1024;
 /// A submission's summary.
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
-/// An `ext_update` body, as the mailbox limits it.
+/// An `ext_update` body; a mailbox configured with less takes less.
 const MAX_UPDATE_BYTES: usize = 8 * 1024;
 const MAX_KEY_CHARS: usize = 128;
 /// What a stored locator starts with when the evidence is the submission's own
@@ -894,7 +894,7 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             fits(
                 "the body",
                 body.trim(),
-                MAX_UPDATE_BYTES,
+                MAX_UPDATE_BYTES.min(relay.collaboration.max_message_bytes()),
                 "message_too_large",
                 "Shorten it, or send it as several updates.",
             )?;
@@ -937,10 +937,19 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             let key = key(args)?;
             let body = arg(args, "body")?;
             let engagement = engagement(&relay, principal, engagement_id, &[Action::Converse])?;
+            // The mailbox stores it behind a label, which its cap covers too.
+            let label = endpoint(&engagement)
+                .external
+                .as_ref()
+                .map_or(0, |e| crate::collaboration::external_message_label(e).len());
+            let room = relay
+                .collaboration
+                .max_message_bytes()
+                .saturating_sub(label);
             fits(
                 "the body",
                 body.trim(),
-                crate::collaboration::MAX_EXTERNAL_MESSAGE_BYTES,
+                crate::collaboration::MAX_EXTERNAL_MESSAGE_BYTES.min(room),
                 "message_too_large",
                 "Shorten it, or send it as several messages.",
             )?;
@@ -1285,7 +1294,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "inline_evidence_too_large",
-                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all, and entries 0 to {n} have {total}; a Korean, Japanese or Chinese character takes 3"),
+                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all, and entries 0 to {n} have {total}; a Korean, Japanese or Chinese character takes 3. Shorten it."),
             ));
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n");
@@ -1319,6 +1328,14 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         )
     })?;
     let (_, engagement, request) = locate(relay, principal, id, &[Action::TextResult]).await?;
+    // The mailbox caps the answer and its report together.
+    fits(
+        "the summary, evidence and report together",
+        &format!("{}{}", body.trim(), json!(report)),
+        relay.collaboration.max_message_bytes(),
+        "message_too_large",
+        "Shorten them.",
+    )?;
     // The generation is required and taken as given: the participant must say
     // which generation it worked against, so a report prepared before an
     // intervening answer is fenced out by external_submit rather than silently

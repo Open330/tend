@@ -18,6 +18,7 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 pub use external::{ExternalEvent, ExternalEventKind, ExternalFeed};
+pub(crate) use external_relay::external_message_label;
 pub use external_relay::{
     ExternalOutbound, ExternalProposal, ExternalProposalKind, OutboundFuture, OutboundWait,
     MAX_EXTERNAL_MESSAGE_BYTES, NOT_CALLABLE_HERE, OUTBOUND_ID_PREFIX, UNKNOWN_OUTBOUND,

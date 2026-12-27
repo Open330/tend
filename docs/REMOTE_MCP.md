@@ -504,7 +504,8 @@ them:
 Lengths are counted in bytes of UTF-8, not characters: 4 KiB for a `summary`
 or one evidence text, 8 KiB for the body of `ext_update` and `ext_message`. A
 Korean, Japanese or Chinese character takes 3 bytes, so 4 KiB is about 1,365
-of them. A text over its limit is refused (`413`) with its size and what to do
+of them. A lower `collaboration.max_message_bytes` lowers these limits, and
+caps a submission's summary, evidence and report together. A text over its limit is refused (`413`) with its size and what to do
 instead, and the shorter call may use the same `key`.
 
 Every write takes the client's own idempotency `key`: the same key with the

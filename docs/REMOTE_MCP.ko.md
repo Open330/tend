@@ -248,7 +248,8 @@ public_url = "https://tend.example.com"
 
 길이는 글자 수가 아니라 UTF-8 바이트로 셉니다. `summary`와 증거 글 하나는 4 KiB,
 `ext_update`와 `ext_message`의 본문은 8 KiB까지입니다. 한글, 일본어, 한자는 한
-글자가 3바이트라 4 KiB는 약 1,365자입니다. 넘으면 실제 크기와 해결 방법을 알리며
+글자가 3바이트라 4 KiB는 약 1,365자입니다. `collaboration.max_message_bytes`를 더 낮게
+정했으면 그 값이 한도이고, 제출에서는 요약, 증거, 보고를 합쳐 셉니다. 넘으면 실제 크기와 해결 방법을 알리며
 거부하고(`413`), 줄인 호출은 같은 `key`로 다시 보낼 수 있습니다.
 
 모든 쓰기는 앱이 정한 idempotency `key`를 받습니다. 같은 key로 같은 내용을 다시
