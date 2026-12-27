@@ -1030,8 +1030,8 @@ working = ['CUSTOM-SPINNER']
         }
     }
 
-    /// Real screens of Codex 0.180.0, wide and narrow. Its hooks cover the
-    /// questions once installed; the notice comes before any hook.
+    /// Real screens of Codex 0.180.0, wide and narrow. The notice about a
+    /// newer model is a named startup menu, not a manifest rule.
     #[test]
     fn codex_dialogs_captured_from_real_sessions_are_blocked() {
         let codex = parse_manifest(include_str!("screen/agents/codex.toml")).unwrap();
@@ -1043,6 +1043,22 @@ working = ['CUSTOM-SPINNER']
         assert_eq!(screens.len(), 16);
         for (name, screen) in screens {
             let screen = prepare_capture(screen, 40);
+            if name.ends_with("model notice") {
+                let kind = crate::event::AgentKind::Codex;
+                assert!(
+                    crate::worker_startup::operator_startup_prompt(kind, &screen).is_some(),
+                    "{name}\n{screen}"
+                );
+                continue;
+            }
+            // A short or narrow pane leaves only the choices and the hints.
+            if let Some(title) = screen.find("  Question ") {
+                let cut = &screen[title..];
+                for skipped in 1..=5 {
+                    let cut = cut.splitn(skipped + 1, '\n').last().unwrap();
+                    assert_eq!(codex.classify(cut), Some(ScreenState::Blocked), "{cut}");
+                }
+            }
             assert_eq!(
                 codex.classify(&screen),
                 Some(ScreenState::Blocked),

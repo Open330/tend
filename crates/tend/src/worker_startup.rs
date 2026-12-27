@@ -99,6 +99,7 @@ const CLAUDE_SETUP: &str = "Claude needs first-run setup — open the agent to a
 const CODEX_TRUST: &str = "Codex is asking you to trust this folder — open the agent to answer";
 const CODEX_HOOKS: &str = "Codex is asking you to review hooks — open the agent to answer";
 const CODEX_SIGN_IN: &str = "Codex is asking you to sign in — open the agent to answer";
+const CODEX_MODEL: &str = "Codex is offering a newer model — open the agent to answer";
 const AGY_TRUST: &str = "Antigravity is asking you to trust this folder — open the agent to answer";
 
 /// One provider dialog a person may meet when an agent first starts, and the
@@ -181,7 +182,10 @@ pub fn first_run_guide(kind: AgentKind) -> &'static [FirstRunStep] {
 pub fn is_operator_startup_prompt(kind: AgentKind, message: &str) -> bool {
     match kind {
         AgentKind::ClaudeCode => matches!(message, CLAUDE_TRUST | CLAUDE_SETTINGS | CLAUDE_SETUP),
-        AgentKind::Codex => matches!(message, CODEX_TRUST | CODEX_HOOKS | CODEX_SIGN_IN),
+        AgentKind::Codex => matches!(
+            message,
+            CODEX_TRUST | CODEX_HOOKS | CODEX_SIGN_IN | CODEX_MODEL
+        ),
         AgentKind::Antigravity => message == AGY_TRUST,
         _ => false,
     }
@@ -234,6 +238,9 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
             if codex_hook_review(screen) {
                 return Some(CODEX_HOOKS);
             }
+            if codex_model_notice(screen) {
+                return Some(CODEX_MODEL);
+            }
             let tail = io::screen_tail(screen, 16);
             let compact = tail.split_whitespace().collect::<Vec<_>>().join(" ");
             let has = |text| compact.contains(text);
@@ -270,6 +277,25 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
         _ => {}
     }
     None
+}
+
+/// Codex's notice about a newer model, shown before a session exists: its two
+/// rows, one under the cursor, and the key hints last on screen.
+fn codex_model_notice(screen: &str) -> bool {
+    let tail = io::screen_tail(screen, 10);
+    let rows: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
+        .collect();
+    let [.., try_new, keep, footer] = rows.as_slice() else {
+        return false;
+    };
+    let text = |row: &str| row.trim_start_matches('›').trim_start().to_owned();
+    try_new.starts_with('›') != keep.starts_with('›')
+        && text(try_new) == "1. Try new model"
+        && text(keep) == "2. Use existing model"
+        && footer.starts_with("enter/esc confirm")
 }
 
 /// agy's folder-trust gate as the live menu at the bottom of the screen: its
@@ -816,6 +842,11 @@ mod tests {
         let codex = " > You are in /tmp/project\n\n  Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue";
         let current_codex = "  Folder access\n  /tmp/project\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your\n  permission settings. Folder settings can run code automatically, even\n  without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back";
         let signin = "Welcome to Codex, OpenAI's command-line coding agent\n\n  Choose how you want to use Codex.\n\n> 1. Sign in with ChatGPT\n     Usage included with Plus, Pro, Business, and Enterprise plans\n  2. Sign in with Device Code\n     Sign in from another device with a one-time code\n  3. Sign in another way\n     Use an API key or another provider\n  Press enter to continue";
+        // Codex 0.180.0.
+        let model = "  Meet GPT-6 Sol\n\n  Our latest Sol is more intelligent and\n  more efficient so your usage limits go\n  further.\n\n› 1. Try new model\n  2. Use existing model\n\n  enter/esc confirm · ^c quit";
+        let model_moved = model
+            .replace("› 1.", "  1.")
+            .replace("  2. Use", "› 2. Use");
         for (kind, screen, message) in [
             (
                 AgentKind::ClaudeCode,
@@ -838,6 +869,12 @@ mod tests {
                 "Codex is asking you to trust this folder",
             ),
             (AgentKind::Codex, signin, "Codex is asking you to sign in"),
+            (AgentKind::Codex, model, "Codex is offering a newer model"),
+            (
+                AgentKind::Codex,
+                model_moved.as_str(),
+                "Codex is offering a newer model",
+            ),
         ] {
             assert_eq!(
                 operator_startup_prompt(kind, screen),

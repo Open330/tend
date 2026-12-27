@@ -167,8 +167,9 @@ asks to trust them and needs a restart). For these panes:
   (`esc to interrupt`) or `idle`, so an answered question leaves Your turn
   even when the composer holds a suggestion.
 - **The bundled `codex` manifest** reads Codex's questions
-  (`request_user_input`), its approvals and the choices it shows before a
-  session starts as `blocked`, tested on real screens of 0.180.0
+  (`request_user_input`) and its approvals as `blocked`, tested on real
+  screens of 0.180.0; the menus before a session starts are named in
+  `worker_startup.rs`
   (`crates/tend/src/screen/fixtures/codex-dialogs.txt`). With hooks the
   question arrives as `PreToolUse` instead, with its text.
 

@@ -33,9 +33,9 @@ blocked = [
     # hints, which wrap in a narrow pane; then the check before leaving some
     # unanswered. Its `esc to interrupt` must not read as working.
     '(?m)^[ \t]*Question \d+/\d+(?: \(\d+ unanswered\))?[ \t]*\n(?:[^\n]*\n){1,40}[^\n]*\benter to submit (?:answer|all)\b[^\n]*(?:\n[^\n]*\b(?:to navigate questions|esc to interrupt)[ \t]*){0,2}\s*\z',
+    # The same with its title cut off: a choice, then the notes hint before it.
+    '(?m)^[ \t]*(?:[›❯>][ \t]*)?\d+\.[^\n]*\n(?:[^\n]*\n){0,12}[ \t]*tab (?:to add|or esc to clear) notes\b[^\n]*\n?[^\n]*\benter to submit (?:answer|all)\b[^\n]*(?:\n[^\n]*\b(?:to navigate questions|esc to interrupt)[ \t]*){0,2}\s*\z',
     '(?m)^[ \t]*Submit with unanswered questions\?[ \t]*\n(?:[^\n]*\n){1,12}[ \t]*Press enter to confirm or esc to go back\s*\z',
-    # A notice before the session starts, such as a newer model to try.
-    '(?m)^[ \t]*[›❯>][ \t]*\d+\.[^\n]*\n(?:[^\n]*\n){0,10}[ \t]*enter/esc confirm\b[^\n]*\s*\z',
 
     # The highlighted row of a numbered selection widget. Anchored to a
     # cursor marker AND the number, so ordinary prose and plain numbered
