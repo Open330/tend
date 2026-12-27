@@ -36,6 +36,8 @@ const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
 const MAX_EVIDENCE_TOTAL: usize = 8 * 1024;
 /// A submission's summary.
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
+/// An `ext_update` body, as the mailbox limits it.
+const MAX_UPDATE_BYTES: usize = 8 * 1024;
 const MAX_KEY_CHARS: usize = 128;
 /// What a stored locator starts with when the evidence is the submission's own
 /// text. Reserved: a caller writes it as kind `text` (see [`own_text`]).
@@ -72,6 +74,39 @@ struct Tool {
 fn key_schema() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS,
         "description": "Your idempotency key: a retry with the same key and arguments returns the first result; reusing it with other arguments is refused." })
+}
+
+/// What a tool that takes text says of its `maxLength`s: JSON Schema counts
+/// characters, the mailbox bytes, so a Korean text within one can be refused.
+macro_rules! in_bytes {
+    () => {
+        "Text limits are bytes: a Korean, Japanese or Chinese character is 3."
+    };
+}
+#[cfg(test)]
+pub(super) const IN_BYTES: &str = in_bytes!();
+
+/// Refuse a `what` over `max` bytes, with its size and `instead`: what to do
+/// about it. Before [`keyed`], so the shorter call may use the same key.
+fn fits(
+    what: &str,
+    text: &str,
+    max: usize,
+    reason: &'static str,
+    instead: &str,
+) -> Result<(), Refusal> {
+    if text.len() <= max {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        reason,
+        format!(
+            "{what} is {} bytes ({} characters); at most {max} bytes fit, and a Korean, Japanese or Chinese character takes 3. {instead}",
+            text.len(),
+            text.chars().count(),
+        ),
+    ))
 }
 
 /// [`TaskReport`]'s schema with the one evidence kind only `ext_submit` takes.
@@ -127,20 +162,22 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "ext_update",
         title: "Post progress or a question",
-        description: "A progress note or a question on an assignment. Pass the attempt and the generation from ext_get_assignment; an update against an older generation is refused (read again first). Set `question` true when the update asks the requester something that blocks progress — only then is an idle requester nudged; a plain progress note never wakes anyone. The requester's answer arrives as an updated event.",
+        description: concat!("A progress note or a question on an assignment. Pass attempt and generation from ext_get_assignment; a stale generation is refused: read again. Set `question` true when the update asks the requester something that blocks progress — only then is an idle requester nudged. The answer arrives as an updated event. ", in_bytes!()),
         read_only: false,
         schema: || json!({ "type": "object", "required": ["id", "attempt", "generation", "key", "body"], "properties": {
             "id": { "type": "string" }, "attempt": { "type": "string" },
             "generation": { "type": "integer", "minimum": 0 }, "key": key_schema(),
-            "body": { "type": "string", "minLength": 1, "maxLength": 8192 },
-            "question": { "type": "boolean", "default": false, "description": "True if this update is a question that blocks progress." },
+            "body": { "type": "string", "minLength": 1, "maxLength": MAX_UPDATE_BYTES },
+            "question": { "type": "boolean", "default": false },
         }, "additionalProperties": false }),
     },
     Tool {
         name: "ext_submit",
         title: "Submit a result",
         description: concat!(
-            "Your result for an attempt you claimed: a status, a short summary, a report (each acceptance criterion's outcome and evidence) and optional inline evidence (short text excerpts, at most 8 of 4 KiB, 8 KiB in all). A completed result needs every criterion passed with evidence. If the attempt has a basis_revision, copy it into report.basis_revision. Uploads are not available yet. ",
+            "Your result for an attempt you claimed: a status, a short summary, a report (each acceptance criterion's outcome and evidence) and optional inline evidence (at most 8 texts of 4 KiB, 8 KiB in all). ",
+            in_bytes!(),
+            " A completed result needs every criterion passed with evidence. If the attempt has a basis_revision, copy it into report.basis_revision. No uploads yet. ",
             "Locator by kind: text (your answer itself is the result) `summary` or `evidence:N`, the Nth inline entry from 0; commit the full commit id; artifact a URL or path; test_run the command or run URL; agent_event the event id. ",
             "Text-only example: ",
             text_submit!(),
@@ -148,7 +185,7 @@ const TOOLS: &[Tool] = &[
         read_only: false,
         schema: || json!({ "type": "object", "required": ["id", "attempt", "key", "generation", "report"], "properties": {
             "id": { "type": "string" }, "attempt": { "type": "string" }, "key": key_schema(),
-            "generation": { "type": "integer", "minimum": 0, "description": "The generation you worked against (from ext_get_assignment). A stale generation is refused — read again first." },
+            "generation": { "type": "integer", "minimum": 0, "description": "The one you worked against, from ext_get_assignment. A stale one is refused: read again." },
             "status": { "enum": ["completed", "failed", "blocked"], "default": "completed" },
             "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES,
                 "description": "Outer space is ignored on retry." },
@@ -163,7 +200,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "ext_message",
         title: "Message the owner",
-        description: "A message to the person who engaged you, outside any assignment. Their answer arrives as a replied event; read it with ext_get_assignment on the returned id.",
+        description: concat!("A message to the person who engaged you, outside any assignment. Their answer arrives as a replied event; read it with ext_get_assignment on the returned id. ", in_bytes!()),
         read_only: false,
         schema: || json!({ "type": "object", "required": ["engagement", "key", "body"], "properties": {
             "engagement": { "type": "string" }, "key": key_schema(),
@@ -854,6 +891,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let (_, engagement, _) = locate(&relay, principal, id, &[Action::Converse]).await?;
+            fits(
+                "the body",
+                body.trim(),
+                MAX_UPDATE_BYTES,
+                "message_too_large",
+                "Shorten it, or send it as several updates.",
+            )?;
             let me = endpoint(&engagement);
             let payload = json!({ "id": id, "attempt": attempt, "generation": generation, "body": body, "question": is_question });
             keyed(
@@ -893,6 +937,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             let key = key(args)?;
             let body = arg(args, "body")?;
             let engagement = engagement(&relay, principal, engagement_id, &[Action::Converse])?;
+            fits(
+                "the body",
+                body.trim(),
+                crate::collaboration::MAX_EXTERNAL_MESSAGE_BYTES,
+                "message_too_large",
+                "Shorten it, or send it as several messages.",
+            )?;
             let key_id = format!("{}:{}:{key}", engagement.id, principal.participant_id);
             keyed(
                 &relay,
@@ -1174,13 +1225,13 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         .filter(|summary| !summary.trim().is_empty())
         .unwrap_or("");
     // Whitespace around it is not counted: the mailbox limits what is stored.
-    if summary.trim().len() > MAX_SUMMARY_BYTES {
-        return Err(refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "summary_too_large",
-            format!("summary is longer than {MAX_SUMMARY_BYTES} bytes"),
-        ));
-    }
+    fits(
+        "the summary",
+        summary.trim(),
+        MAX_SUMMARY_BYTES,
+        "summary_too_large",
+        &format!("Shorten it, or put the rest in `evidence` (up to {MAX_EVIDENCE_ITEMS} entries of {MAX_EVIDENCE_BYTES} bytes, {MAX_EVIDENCE_TOTAL} in all)."),
+    )?;
     let evidence = args
         .get("evidence")
         .and_then(Value::as_array)
@@ -1215,17 +1266,18 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
             .unwrap_or("")
             .trim();
         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-        if label.is_empty()
-            || text.is_empty()
-            || label.len() > 128
-            || text.len() > MAX_EVIDENCE_BYTES
-        {
+        fits(
+            &format!("evidence {n}'s text"),
+            text,
+            MAX_EVIDENCE_BYTES,
+            "inline_evidence_too_large",
+            &format!("Split it over more entries (up to {MAX_EVIDENCE_ITEMS}, {MAX_EVIDENCE_TOTAL} bytes in all)."),
+        )?;
+        if label.is_empty() || text.is_empty() || label.len() > 128 {
             return Err(refuse(
                 StatusCode::BAD_REQUEST,
                 "inline_evidence_invalid",
-                format!(
-                    "evidence entries need a label (≤128) and text (≤{MAX_EVIDENCE_BYTES} bytes)"
-                ),
+                "evidence entries need a label (≤128 bytes) and text",
             ));
         }
         total += text.len();
@@ -1233,7 +1285,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "inline_evidence_too_large",
-                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all"),
+                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all, and entries 0 to {n} have {total}; a Korean, Japanese or Chinese character takes 3"),
             ));
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n");
