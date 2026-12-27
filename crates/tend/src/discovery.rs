@@ -578,6 +578,17 @@ fn pane_identity_matches(
     }
 }
 
+/// Whether the live row `agent` already stands for `d`: the same kind of
+/// agent in the pane, or the pane's screen-detected row, whose kind is always
+/// `Unknown`.
+fn already_known(agent: &crate::Agent, d: &Discovered) -> bool {
+    agent.state != crate::AgentState::Stopped
+        && pane_identity_matches(agent.pane.as_deref(), agent.tmux_socket.as_deref(), &d.pane)
+        && (agent.kind == d.kind
+            || (agent.kind == AgentKind::Unknown
+                && agent.session_id == synthetic_session_id(&d.pane)))
+}
+
 /// Build a synthetic `AgentEvent::Started` for one discovered pane.
 ///
 /// `cwd` is intentionally `None`: tmux doesn't expose the pane's working
@@ -663,15 +674,9 @@ pub async fn run_discovery(
     let now = OffsetDateTime::now_utc();
 
     for d in discovered {
-        // Skip panes that already have a non-stopped agent of the same kind.
         // The store's apply logic does the same check, but doing it here too
         // keeps the summary count honest.
-        let already_known = snapshot.iter().any(|a| {
-            a.kind == d.kind
-                && pane_identity_matches(a.pane.as_deref(), a.tmux_socket.as_deref(), &d.pane)
-                && a.state != crate::AgentState::Stopped
-        });
-        if already_known {
+        if snapshot.iter().any(|agent| already_known(agent, &d)) {
             report.skipped_known += 1;
             continue;
         }
@@ -1308,6 +1313,50 @@ mod tests {
         ));
         assert!(!pane_identity_matches(Some("%42"), Some("amux"), &default,));
         assert!(!pane_identity_matches(Some("%42"), None, &default));
+    }
+
+    #[test]
+    fn a_screen_detected_row_is_already_known() {
+        let mut found = Discovered {
+            pane: pane("%1", "codex"),
+            kind: AgentKind::Codex,
+        };
+        found.pane.socket = Some("default".into());
+        let row = |kind, session: &str, state| {
+            let mut row = crate::Agent::new(
+                kind,
+                session.into(),
+                None,
+                Some("%1".into()),
+                None,
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            row.tmux_socket = Some("default".into());
+            row.state = state;
+            row
+        };
+        let screen = synthetic_session_id(&found.pane);
+        let waiting = crate::AgentState::WaitingInput;
+        assert!(already_known(
+            &row(AgentKind::Unknown, &screen, waiting),
+            &found
+        ));
+        assert!(already_known(
+            &row(AgentKind::Codex, "real", waiting),
+            &found
+        ));
+        assert!(!already_known(
+            &row(AgentKind::Unknown, "other", waiting),
+            &found
+        ));
+        assert!(!already_known(
+            &row(AgentKind::ClaudeCode, &screen, waiting),
+            &found
+        ));
+        assert!(!already_known(
+            &row(AgentKind::Unknown, &screen, crate::AgentState::Stopped),
+            &found
+        ));
     }
 
     #[test]
