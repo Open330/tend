@@ -115,6 +115,48 @@ fn pane_is_live(
     }
 }
 
+/// The endpoint of a row that sits in an rmux pane; `None` for any other row,
+/// and for one whose process, not its pane, says whether it lives.
+fn rmux_row_endpoint(agent: &Agent) -> Option<&str> {
+    let pane = agent.pane.as_deref().filter(|_| agent.pid.is_none())?;
+    (crate::backend::pane_id_host_kind(pane) == Some(HostKind::Rmux))
+        .then_some(agent.tmux_socket.as_deref())
+        .flatten()
+}
+
+/// Remove the rows `keep` refuses. Returns how many, and the `Stopped`
+/// transition of each that was not stopped yet, to send once unlocked.
+fn reap_rows(
+    agents: &mut HashMap<String, Agent>,
+    keep: impl Fn(&Agent) -> bool,
+) -> (usize, Vec<Transition>) {
+    let reaped_at = OffsetDateTime::now_utc();
+    let mut transitions = Vec::new();
+    let before = agents.len();
+    agents.retain(|_, a| {
+        let keep = keep(a);
+        if !keep && a.state != AgentState::Stopped {
+            let mut stopped = a.clone();
+            let from = stopped.state;
+            stopped.state = AgentState::Stopped;
+            stopped.state_source = Some(advance_state(
+                &stopped,
+                StateSource::PaneInventory,
+                reaped_at,
+            ));
+            stopped.state_entered_at = reaped_at;
+            stopped.last_activity_at = reaped_at;
+            transitions.push(Transition {
+                from,
+                to: AgentState::Stopped,
+                agent: Arc::new(stopped),
+            });
+        }
+        keep
+    });
+    (before - agents.len(), transitions)
+}
+
 fn normalize_hydrated_agent(mut agent: Agent) -> Agent {
     if is_legacy_claude_idle_prompt_wait(&agent) {
         agent.state = AgentState::Idle;
@@ -4366,6 +4408,38 @@ impl Store {
         bound
     }
 
+    /// The rmux endpoints that live, pane-bound rows name.
+    pub(crate) async fn rmux_endpoints(&self) -> HashSet<String> {
+        let agents = self.agents.read().await;
+        agents
+            .values()
+            .filter_map(|agent| rmux_row_endpoint(agent).map(str::to_owned))
+            .collect()
+    }
+
+    /// Drop the rows of rmux servers that no longer exist. A pane list only
+    /// speaks for the servers it reached ([`pane_is_live`]), and on Windows a
+    /// restarted server has a new endpoint, so nothing else ends these rows:
+    /// their questions would stay in Your turn for good.
+    pub(crate) async fn reap_ended_rmux_servers(&self, gone: &HashSet<String>) -> usize {
+        if gone.is_empty() {
+            return 0;
+        }
+        let mut agents = self.agents.write().await;
+        let (reaped, transitions) = reap_rows(&mut agents, |agent| {
+            rmux_row_endpoint(agent).is_none_or(|endpoint| !gone.contains(endpoint))
+        });
+        drop(agents);
+        for transition in transitions {
+            let _ = self.transitions.send(transition);
+        }
+        if reaped > 0 {
+            self.dirty.notify_one();
+            self.changes.send_replace(());
+        }
+        reaped
+    }
+
     /// Converge against a complete pane set observed by `observing_kind`.
     ///
     /// The `observing_kind` is the host that produced `live_panes`. It gates
@@ -4395,31 +4469,10 @@ impl Store {
             }
         }
 
-        let reaped_at = OffsetDateTime::now_utc();
-        let mut stale_transitions = Vec::new();
-        let before = agents.len();
-        agents.retain(|_, a| {
-            let keep = pane_is_live(a, &panes_by_id, &observed_endpoints, observing_kind);
-            if !keep && a.state != AgentState::Stopped {
-                let mut stopped = a.clone();
-                let from = stopped.state;
-                stopped.state = AgentState::Stopped;
-                stopped.state_source = Some(advance_state(
-                    &stopped,
-                    StateSource::PaneInventory,
-                    reaped_at,
-                ));
-                stopped.state_entered_at = reaped_at;
-                stopped.last_activity_at = reaped_at;
-                stale_transitions.push(Transition {
-                    from,
-                    to: AgentState::Stopped,
-                    agent: Arc::new(stopped),
-                });
-            }
-            keep
+        let (reaped, stale_transitions) = reap_rows(&mut agents, |a| {
+            pane_is_live(a, &panes_by_id, &observed_endpoints, observing_kind)
         });
-        report.stale_panes_reaped = before - agents.len();
+        report.stale_panes_reaped = reaped;
 
         // NOTE: paneless-codex correlation is NOT done here. In a multi-host
         // daemon each backend's observation reconciles separately, and a

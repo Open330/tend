@@ -82,6 +82,10 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 # Operator sign-in and viewer accounts for a published dashboard.
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# The PATH an installer saved after this process started (backend/rmux.rs).
+winreg = "0.55"
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # Windows has neither `/proc` nor `ps`; sysinfo reads the process table
 # (pid, parent, argv) through safe bindings, so `unsafe_code` stays forbidden.

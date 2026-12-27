@@ -207,6 +207,23 @@ impl<B: crate::backend::PaneBackend> LivenessSource for B {
     }
 }
 
+/// The rmux endpoints that answered this pass; `None` when rmux is not
+/// observed at all, so its rows are not this daemon's to judge.
+fn rmux_answers(observations: &[(HostKind, PaneObservation)]) -> Option<HashSet<String>> {
+    let mut observed = false;
+    let mut answered = HashSet::new();
+    for (_, observation) in observations.iter().filter(|(k, _)| *k == HostKind::Rmux) {
+        observed = true;
+        answered.extend(
+            observation
+                .panes
+                .iter()
+                .filter_map(|pane| pane.socket.clone()),
+        );
+    }
+    observed.then_some(answered)
+}
+
 /// Periodic control loop that converges the [`Store`](crate::state::Store)
 /// against a [`LivenessSource`].
 ///
@@ -262,6 +279,12 @@ pub struct Reconciler<L: LivenessSource> {
     /// has to stay unanswered for the whole inactivity window — one timed-out
     /// `tmux list-panes` under load must not stop every long-idle tmux agent.
     last_protected: std::sync::Mutex<HashMap<HostKind, Instant>>,
+    /// The rmux endpoints that did not exist at the last pass. Rows go only
+    /// when the next pass finds the same, since a Windows server may have no
+    /// pipe listed for a moment between two clients.
+    gone_rmux: std::sync::Mutex<HashSet<String>>,
+    /// [`crate::backend::rmux::endpoint_gone`]; tests stand in for it.
+    rmux_gone: fn(&str) -> bool,
     agent_directory: Option<Arc<crate::agent_directory::AgentDirectory>>,
     /// Reads a fingerprint of what a candidate's own pane shows, for the
     /// unverified-Working sweep ([`Self::with_pane_output_reader`]). `None`
@@ -471,6 +494,8 @@ impl<L: LivenessSource> Reconciler<L> {
             #[cfg(test)]
             process_source: || Some(process_tree::ProcessSource::capture()),
             pane_outputs: std::sync::Mutex::new(HashMap::new()),
+            gone_rmux: std::sync::Mutex::default(),
+            rmux_gone: crate::backend::rmux::endpoint_gone,
             last_protected: std::sync::Mutex::new(
                 kinds
                     .into_iter()
@@ -911,6 +936,39 @@ impl<L: LivenessSource> Reconciler<L> {
             .collect()
     }
 
+    /// Drop the rows of rmux servers whose endpoint was missing at the last
+    /// pass and still is. Needs no pane list: after the last server ends there
+    /// is none to ask. One that did answer under a recorded endpoint is alive
+    /// whatever its pipe is called now (a daemon pinned to one server keeps
+    /// the endpoint it was given across that server's restarts).
+    async fn sweep_ended_rmux_servers(&self, answered: HashSet<String>) -> usize {
+        let mut endpoints = self.store.rmux_endpoints().await;
+        endpoints.retain(|endpoint| !answered.iter().any(|a| a.eq_ignore_ascii_case(endpoint)));
+        let is_gone = self.rmux_gone;
+        let gone: HashSet<String> = if endpoints.is_empty() {
+            HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                endpoints
+                    .into_iter()
+                    .filter(|endpoint| is_gone(endpoint))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let twice = {
+            let mut last = self
+                .gone_rmux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let twice = gone.intersection(&last).cloned().collect();
+            *last = gone;
+            twice
+        };
+        self.store.reap_ended_rmux_servers(&twice).await
+    }
+
     /// Run a single reconciliation pass on demand. Useful for tests, for
     /// surfacing a "force reconcile" CLI command later, and for triggering
     /// a pass right after startup discovery so the user doesn't wait a full
@@ -1085,6 +1143,14 @@ impl<L: LivenessSource> Reconciler<L> {
             report.synthetic_demoted += r.synthetic_demoted;
             report.duplicates_collapsed += r.duplicates_collapsed;
         }
+        let ended = match rmux_answers(&observations) {
+            Some(answered) => self.sweep_ended_rmux_servers(answered).await,
+            None => 0,
+        };
+        if ended > 0 {
+            tracing::info!(rows = ended, "dropped agent rows of ended rmux servers");
+        }
+        report.stale_panes_reaped += ended;
         let workload_changed = if complete_kinds.is_empty() || !processes_read {
             0
         } else {
@@ -1536,6 +1602,63 @@ mod tests {
         fn observe_panes(&self) -> PaneObservation {
             self.0.observe_panes()
         }
+    }
+
+    /// A restarted rmux server on Windows has a new endpoint, and after the
+    /// last one ends there is no pane list at all: neither says anything about
+    /// the old server's rows, which used to stay in Your turn for good.
+    #[tokio::test]
+    async fn rows_of_an_ended_rmux_server_go_on_the_second_pass_that_misses_it() {
+        let row = |session: &str, pane: &str, socket: &str| AgentEvent::Started {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: session.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                tmux_socket: Some(socket.into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        };
+        let store = Store::shared();
+        store.apply(&row("old", "rmux:%0", "ended")).await;
+        store.apply(&row("live", "rmux:%0", "running")).await;
+        store.apply(&row("tmux", "%0", "ended")).await;
+        let runner = |source: FakeLiveness| {
+            let mut runner = Reconciler::new(store.clone(), source, Duration::from_secs(1));
+            runner.rmux_gone = |endpoint| endpoint == "ended";
+            runner
+        };
+
+        // Not this daemon's to judge: it observes no rmux.
+        let tmux_only = runner(FakeLiveness::incomplete(Vec::new()));
+        // Its server answers under the endpoint it was pinned to.
+        let mut answering = pane("rmux:%0");
+        answering.socket = Some("Ended".into());
+        let pinned = runner(FakeLiveness::incomplete(vec![answering]).with_kind(HostKind::Rmux));
+        for spared in [&tmux_only, &pinned] {
+            for _ in 0..3 {
+                assert_eq!(spared.reconcile_once().await.stale_panes_reaped, 0);
+            }
+        }
+
+        let mut runner = runner(FakeLiveness::incomplete(Vec::new()).with_kind(HostKind::Rmux));
+        let mut transitions = store.subscribe();
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        // It is back for one pass: missing twice means twice in a row.
+        runner.rmux_gone = |_| false;
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        runner.rmux_gone = |endpoint| endpoint == "ended";
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 1);
+        assert!(store.by_session("old").await.is_none());
+        assert!(store.by_session("live").await.is_some());
+        assert!(store.by_session("tmux").await.is_some());
+        let gone = transitions.try_recv().unwrap();
+        assert_eq!(
+            (gone.agent.session_id.as_str(), gone.to),
+            ("old", AgentState::Stopped)
+        );
     }
 
     #[tokio::test]

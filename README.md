@@ -216,8 +216,8 @@ unit for `tendd`.
 
 ### Windows
 
-Windows 11 (x64) gets the CLI, the daemon and the tray app from each release
-after v0.10.23, per user and without administrator rights:
+Windows 11 (x64) gets the CLI, the daemon and the tray app from each release,
+per user and without administrator rights:
 
 ```powershell
 irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1
@@ -229,7 +229,6 @@ tend-app with Windows. Run it again to upgrade, or with `-Uninstall` to
 remove it. The binaries are not code-signed yet, and there is no winget
 package. See [docs/WINDOWS.md](docs/WINDOWS.md#install-a-release) for what
 Windows shows about that, and for rmux, which tend needs to see panes.
-Until that release, build from source on Windows as that page describes.
 
 ### From source
 

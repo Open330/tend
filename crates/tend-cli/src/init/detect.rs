@@ -163,7 +163,11 @@ impl Detection {
             blockers.push("`cargo` not found on PATH (we need it to install tend)");
         }
         if self.tmux.is_none() && self.zellij.is_none() {
-            blockers.push("neither tmux nor zellij found on PATH — install one first");
+            blockers.push(if cfg!(windows) {
+                "rmux not found on PATH — install it first: winget install Helvesec.RMUX"
+            } else {
+                "neither tmux nor zellij found on PATH — install one first"
+            });
         }
         blockers
     }
@@ -311,6 +315,6 @@ mod tests {
         let d = Detection::default();
         let blockers = d.blockers();
         assert!(blockers.iter().any(|m| m.contains("cargo")));
-        assert!(blockers.iter().any(|m| m.contains("tmux")));
+        assert!(blockers.iter().any(|m| m.contains("mux")));
     }
 }

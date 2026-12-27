@@ -48,7 +48,7 @@ Options: `-Version v0.10.24` for a given release (default the latest),
 and `-Archive <zip>` to install a zip you already have (its `.sha256` next to
 it). The installed copy remembers its folder and whether it has the app and
 the shortcut. It warns when rmux is missing (`winget install Helvesec.RMUX`); tendd
-runs without it but sees no panes. Then run `tend init` from an rmux pane for
+runs without it and sees panes once it is installed, with no restart. Then run `tend init` from an rmux pane for
 agent hooks and key bindings (see *Native install* below).
 
 **Upgrade**: run the installed copy again, with `-Version` for anything

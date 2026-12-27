@@ -150,8 +150,9 @@ pub mod worktree_receipt;
 // ---------------------------------------------------------------------------
 
 pub use backend::{
-    active_backends, default_backend, identity_backend, rmux::RmuxBackend, tmux::TmuxBackend,
-    zellij::ZellijBackend, BackendCaps, HostKind, PaneBackend, SharedBackend, TextSend,
+    active_backends, daemon_backends, default_backend, identity_backend, rmux::RmuxBackend,
+    tmux::TmuxBackend, zellij::ZellijBackend, BackendCaps, HostKind, PaneBackend, SharedBackend,
+    TextSend,
 };
 pub use config::Config;
 pub use error::CoreError as Error;

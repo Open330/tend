@@ -662,8 +662,7 @@ const UNREACHABLE_SOCKET: &str = "/nonexistent/tend-not-the-users-daemon/rmux";
 /// and draws a fresh nonce every time the server starts, so an endpoint
 /// recorded before a restart — in a snapshot, or by `tend reload` across its
 /// own `kill-server` — names a pipe that no longer exists. The rest of the
-/// name is the same user and socket label, which is the server meant. The
-/// pipe directory is only listed, never opened, so no server sees a client.
+/// name is the same user and socket label, which is the server meant.
 #[must_use]
 pub fn live_endpoint(endpoint: &str) -> String {
     if !cfg!(windows) {
@@ -672,22 +671,18 @@ pub fn live_endpoint(endpoint: &str) -> String {
     let Some(name) = endpoint.strip_prefix(r"\\.\pipe\") else {
         return endpoint.to_owned();
     };
-    let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") else {
+    let Some(names) = pipe_names() else {
         return endpoint.to_owned();
     };
-    let names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
     restarted_pipe(name, &names)
         .map_or_else(|| endpoint.to_owned(), |live| format!(r"\\.\pipe\{live}"))
 }
 
 /// Pure half of [`live_endpoint`]: `None` while `name` itself is listed (or
 /// it has no nonce to replace), else the one listed pipe that differs from it
-/// only in its final `-<nonce>`.
+/// only in its final `-<nonce>`. Windows ignores the case of a pipe name.
 fn restarted_pipe<'a>(name: &str, listed: &'a [String]) -> Option<&'a str> {
-    if listed.iter().any(|pipe| pipe == name) {
+    if listed.iter().any(|pipe| pipe.eq_ignore_ascii_case(name)) {
         return None;
     }
     let (stem, nonce) = name.rsplit_once('-')?;
@@ -695,8 +690,9 @@ fn restarted_pipe<'a>(name: &str, listed: &'a [String]) -> Option<&'a str> {
         return None;
     }
     let mut candidates = listed.iter().filter(|pipe| {
-        pipe.strip_prefix(stem)
-            .and_then(|rest| rest.strip_prefix('-'))
+        pipe.split_at_checked(stem.len())
+            .filter(|(start, _)| start.eq_ignore_ascii_case(stem))
+            .and_then(|(_, rest)| rest.strip_prefix('-'))
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
     });
     let live = candidates.next()?;
@@ -733,21 +729,29 @@ pub(crate) fn activity_listing(
     Ok(Some((sessions, clients)))
 }
 
-fn rmux_binary() -> &'static Path {
-    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        if Command::new("rmux")
-            .arg("-V")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            return PathBuf::from("rmux");
-        }
+/// The rmux CLI to run. Only one that was found is remembered: until then
+/// each call looks again, so a daemon that started before rmux was installed
+/// finds it without a restart.
+fn rmux_binary() -> PathBuf {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return found.clone();
+    }
+    let found = if Command::new("rmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        Some(PathBuf::from("rmux"))
+    } else {
         rmux_fallback_candidates(dirs::home_dir().as_deref())
             .into_iter()
             .find(|path| path.is_file())
-            .unwrap_or_else(|| PathBuf::from("rmux"))
-    })
+    };
+    match found {
+        Some(found) => FOUND.get_or_init(|| found).clone(),
+        None => PathBuf::from("rmux"),
+    }
 }
 
 fn rmux_fallback_candidates(home: Option<&Path>) -> Vec<PathBuf> {
@@ -762,7 +766,83 @@ fn rmux_fallback_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin/rmux"));
     candidates.push(PathBuf::from("/usr/local/bin/rmux"));
+    #[cfg(windows)]
+    candidates.extend(
+        saved_path_dirs()
+            .into_iter()
+            .map(|directory| directory.join(program)),
+    );
     candidates
+}
+
+/// The `Path` a new terminal would get, from the registry. winget and
+/// installers add to it, and a running process keeps the one it started with.
+/// The machine's comes first, as in a terminal.
+#[cfg(windows)]
+fn saved_path_dirs() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
+    ]
+    .into_iter()
+    .filter_map(|(root, key)| {
+        winreg::RegKey::predef(root)
+            .open_subkey(key)
+            .ok()?
+            .get_value::<String, _>("Path")
+            .ok()
+    })
+    .flat_map(|path| path_dirs(&path, |name| std::env::var(name).ok()))
+    .collect()
+}
+
+/// The absolute directories of a saved Windows `Path`, `%NAME%` expanded. An
+/// entry with a name that is not set is left out: without it the rest would
+/// name another directory.
+#[cfg(any(windows, test))]
+fn path_dirs(path: &str, env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    path.split(';')
+        .filter_map(|entry| {
+            let mut parts = entry.trim().trim_matches('"').split('%');
+            let mut expanded = parts.next()?.to_owned();
+            while let Some(name) = parts.next() {
+                expanded.push_str(&env(name)?);
+                expanded.push_str(parts.next()?);
+            }
+            Some(PathBuf::from(expanded))
+        })
+        .filter(|directory| directory.is_absolute())
+        .collect()
+}
+
+/// Whether the Windows server behind a recorded `endpoint` is certainly gone:
+/// its pipe no longer exists. Every start of a server draws a new pipe name
+/// (see [`live_endpoint`]), so nothing later speaks for the one before it.
+/// Elsewhere a restarted server keeps its socket path and a missing file
+/// proves less (another mount namespace), so this is always `false` there, as
+/// it is for a daemon that is not the user's.
+#[must_use]
+pub fn endpoint_gone(endpoint: &str) -> bool {
+    if !cfg!(windows) || !crate::tmux::scanner::ambient_mux_allowed() {
+        return false;
+    }
+    let Some(name) = endpoint.strip_prefix(r"\\.\pipe\") else {
+        return false;
+    };
+    pipe_names().is_some_and(|names| !names.iter().any(|pipe| pipe.eq_ignore_ascii_case(name)))
+}
+
+/// Every named pipe now, or `None` when they could not all be listed. The
+/// pipe directory is only listed, never opened, so no server sees a client.
+fn pipe_names() -> Option<Vec<String>> {
+    std::fs::read_dir(r"\\.\pipe\")
+        .ok()?
+        .map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
 }
 
 fn successful_stdout(command: Command) -> Option<String> {
@@ -990,6 +1070,30 @@ mod tests {
         assert_eq!(candidates[1], home.join(".cargo").join("bin").join(program));
     }
 
+    // Its absolute paths are unix ones; the splitting is the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_windows_path_expands_names_and_skips_what_is_not_a_directory() {
+        let env = |name: &str| (name == "HOME_DIR").then(|| "/home/me".to_owned());
+        assert_eq!(
+            path_dirs(
+                r#"/a/bin;;"/b c";%HOME_DIR%/links;relative;/d/%NONE%/bin;/e%f"#,
+                env
+            ),
+            ["/a/bin", "/b c", "/home/me/links"].map(PathBuf::from)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_that_is_not_listed_is_gone() {
+        let names = pipe_names().unwrap();
+        let listed = format!(r"\\.\pipe\{}", names.first().unwrap().to_uppercase());
+        assert!(!endpoint_gone(&listed));
+        assert!(endpoint_gone(r"\\.\pipe\rmux-tend-test-never-made-0"));
+        assert!(!endpoint_gone("default"));
+    }
+
     #[test]
     fn a_restarted_windows_server_is_found_by_its_label() {
         let old = "rmux-S-1-5-21-1001-il-high-g-a2e5d6-e896b048";
@@ -1005,6 +1109,10 @@ mod tests {
             restarted_pipe(old, &pipes),
             Some("rmux-S-1-5-21-1001-il-high-g-a2e5d6-ad57aac8")
         );
+        // Windows ignores the case of a pipe name.
+        let upper = old.to_uppercase();
+        assert_eq!(restarted_pipe(&upper, &listed(&[old])), None);
+        assert_eq!(restarted_pipe(&upper, &pipes), Some(pipes[0].as_str()));
         // Another label, or two candidates, is not a guess worth making.
         assert_eq!(
             restarted_pipe(old, &listed(&["rmux-S-1-5-21-1001-il-high-g-ffff00-0001"])),

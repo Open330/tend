@@ -210,8 +210,7 @@ Homebrew 없이 설치하려면 [위의](#시작하기) 설치 스크립트를 �
 
 ### Windows
 
-v0.10.23 다음 릴리스부터 Windows 11(x64)용 CLI, 데몬, 트레이 앱이 함께
-배포됩니다. 관리자 권한 없이 현재 사용자에게만 설치합니다.
+릴리스마다 Windows 11(x64)용 CLI, 데몬, 트레이 앱이 함께 배포됩니다. 관리자 권한 없이 현재 사용자에게만 설치합니다.
 
 ```powershell
 irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1
@@ -223,8 +222,7 @@ Windows가 시작할 때 tend-app을 실행하도록 등록합니다. 다시 실
 업그레이드하고, `-Uninstall`을 붙이면 제거합니다. 바이너리는 아직 코드 서명이
 되어 있지 않고 winget 패키지도 없습니다. 이 때문에 Windows가 무엇을 표시하는지,
 그리고 Tend가 pane을 보려면 필요한 rmux는
-[docs/WINDOWS.md](docs/WINDOWS.md#install-a-release)에 정리했습니다. 그 릴리스가
-나오기 전에는 같은 문서에 따라 Windows에서 소스로 빌드합니다.
+[docs/WINDOWS.md](docs/WINDOWS.md#install-a-release)에 정리했습니다.
 
 ### 소스에서 설치
 

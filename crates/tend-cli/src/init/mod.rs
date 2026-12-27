@@ -145,15 +145,7 @@ pub(crate) async fn run_for_start(
     ui::intro(mode);
 
     let detect = Detection::run();
-    // Config-only wiring also works with prebuilt binaries, outside tmux.
-    let config_only = !args.component.is_empty()
-        && args.component.iter().all(|component| {
-            matches!(
-                component.as_str(),
-                "ask" | "automation" | "agent-instructions" | "agent-skills" | "agent-mcp"
-            )
-        });
-    if !preflight_ok(mode, &detect, args.uninstall, config_only) {
+    if !preflight_ok(mode, &detect, args.uninstall, config_only(&args.component)) {
         anyhow::bail!("pre-flight blockers");
     }
 
@@ -257,6 +249,24 @@ pub(crate) async fn run_for_start(
 
 /// Render pre-flight, surface warnings, and signal whether we should
 /// proceed. `false` means a hard blocker fired (caller bails).
+/// Whether every requested component only writes tend's or an agent's own
+/// config. That works with prebuilt binaries and before a multiplexer is
+/// installed, as when the Windows installer sets up the app's dashboard.
+fn config_only(components: &[String]) -> bool {
+    !components.is_empty()
+        && components.iter().all(|component| {
+            matches!(
+                component.as_str(),
+                "ask"
+                    | "automation"
+                    | "agent-instructions"
+                    | "agent-skills"
+                    | "agent-mcp"
+                    | "dashboard"
+            )
+        })
+}
+
 fn preflight_ok(
     mode: Mode,
     detect: &Detection,
@@ -440,6 +450,14 @@ mod tests {
                 | Component::OpencodeHooks
                 | Component::CopilotHooks
         )
+    }
+
+    #[test]
+    fn the_dashboard_alone_needs_no_multiplexer() {
+        let components = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(config_only(&components(&["dashboard"])));
+        assert!(!config_only(&components(&["dashboard", "tmux-popup"])));
+        assert!(!config_only(&[]));
     }
 
     #[test]
