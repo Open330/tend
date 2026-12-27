@@ -726,6 +726,16 @@ async fn disengage(cfg: &Config, engagement: &str) -> Result<()> {
     Ok(())
 }
 
+/// What the list says about an engagement at `now` (unix seconds).
+fn engagement_state(engagement: &Value, now: i64) -> String {
+    let at = |key: &str| engagement.get(key).and_then(Value::as_i64);
+    match (at("revoked_at"), at("expires_at")) {
+        (Some(revoked), _) => format!("revoked {}", when(revoked)),
+        (None, Some(expires)) if expires <= now => "expired".to_owned(),
+        _ => "live".to_owned(),
+    }
+}
+
 async fn engagements(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/engagements", None).await?;
     let engagements = value["engagements"].as_array().cloned().unwrap_or_default();
@@ -747,10 +757,7 @@ async fn engagements(cfg: &Config) -> Result<()> {
                     .join(",")
             })
             .unwrap_or_default();
-        let state = match e.get("revoked_at").and_then(Value::as_i64) {
-            Some(at) => format!("revoked {}", when(at)),
-            None => "live".to_owned(),
-        };
+        let state = engagement_state(&e, time::OffsetDateTime::now_utc().unix_timestamp());
         let work = format!(
             "{}/{}",
             e["workspace_id"].as_str().unwrap_or("?"),
@@ -774,6 +781,19 @@ async fn engagements(cfg: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_engagement_past_its_end_is_not_listed_live() {
+        assert_eq!(engagement_state(&json!({"expires_at": 100}), 99), "live");
+        assert_eq!(
+            engagement_state(&json!({"expires_at": 100}), 100),
+            "expired"
+        );
+        assert!(
+            engagement_state(&json!({"expires_at": 100, "revoked_at": 50}), 200)
+                .starts_with("revoked ")
+        );
+    }
 
     #[test]
     fn inputs_parse_and_excerpts_send_only_their_path() {

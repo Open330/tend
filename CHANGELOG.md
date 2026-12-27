@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The approval card of a send to an external participant goes away when its engagement expires or is revoked before you answer. It stayed on Home, though approving it could no longer send anything.
+- `tend external engagements` says `expired` for an engagement past its end. It said `live`.
+
 ## [0.10.93] - 2026-12-27
 
 ### Changed

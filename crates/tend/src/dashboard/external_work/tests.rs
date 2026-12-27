@@ -5,7 +5,10 @@
 // The mailbox's reply path makes large futures; boxing every test call
 // would only hide what each test does.
 #![allow(clippy::large_futures)]
-use super::{relay_console, Input, Payload, Relay, State, OUTBOUND_SESSION};
+use super::{
+    outbound_sender, relay_console, Input, Payload, Relay, State, CARD_CLOSED_WITH_ENGAGEMENT,
+    OUTBOUND_SESSION,
+};
 use crate::collaboration::{
     ApprovalCredential, ApprovalDecision, CollaborationOptions, CollaborationStore,
     ExternalProposal, ExternalProposalKind, NewRequest, OperatorApproval, Participant,
@@ -633,6 +636,92 @@ async fn an_approval_for_a_revoked_engagement_is_not_sent() {
         .unwrap()
         .events
         .is_empty());
+}
+
+/// An unanswered card whose engagement expired or was revoked is taken back
+/// by the sweep. One on a live engagement stays, also while a send on it would
+/// be refused (this dashboard cannot tell its own host) or its revoke is not
+/// committed. A stop right after the card closed keeps the reason.
+#[tokio::test]
+async fn an_unanswered_card_goes_with_its_engagement() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let (muse, _) = env.participant("muse");
+    let mut cards = Vec::new();
+    for participant in [&pid, &pid, &pid, &pid, &muse] {
+        let engagement = env.engage(participant, "node-local", WORK, InputLevel::Excerpts);
+        let (_, receipt) = env.assign(&engagement.id, json!([])).await;
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        cards.push((engagement.id, receipt));
+    }
+    let card_id = |n: usize| cards[n].1["approval_request_id"].as_str().unwrap();
+    env.external.expire_engagement(&cards[0].0, 7200);
+    env.external.revoke_engagement(&cards[1].0).unwrap();
+    env.external.expire_engagement(&cards[2].0, 7200);
+    // Closed by a sweep that stopped before it recorded the row.
+    env.state
+        .collaboration
+        .cancel_for(&outbound_sender(), card_id(2))
+        .await
+        .unwrap();
+    let _ = env.external.begin_revoke_participant(&muse);
+    let mut lost = env.state.clone();
+    lost.proof_node = None;
+    Relay::from_state(&lost).process_approvals().await;
+    for (n, (_, receipt)) in cards.iter().enumerate() {
+        let row = env
+            .state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let card = env
+            .state
+            .collaboration
+            .peek_for(&relay_console(), card_id(n))
+            .await
+            .unwrap();
+        if n < 3 {
+            assert_eq!(row.state, State::Expired, "card {n}");
+            assert_eq!(row.note.as_deref(), Some(CARD_CLOSED_WITH_ENGAGEMENT));
+            assert!(card.status.is_terminal(), "{card:?}");
+        } else {
+            assert_eq!(row.state, State::AwaitingApproval, "card {n}");
+            assert!(!card.status.is_terminal(), "{card:?}");
+        }
+    }
+}
+
+/// Recovery of a lost link keeps the card of a live engagement too when only
+/// this dashboard's own host is unknown.
+#[tokio::test]
+async fn recovery_keeps_a_card_when_only_the_host_is_unknown() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "node-local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env.assign(&engagement.id, json!([])).await;
+    let card_id = receipt["approval_request_id"].as_str().unwrap();
+    env.state
+        .outbound
+        .execute_for_test("UPDATE outbound SET approval_request_id = NULL");
+    let mut lost = env.state.clone();
+    lost.proof_node = None;
+    Relay::from_state(&lost).process_approvals().await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, State::AwaitingApproval);
+    assert_eq!(row.approval_request_id.as_deref(), Some(card_id));
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), card_id)
+        .await
+        .unwrap();
+    assert!(!card.status.is_terminal(), "{card:?}");
 }
 
 #[tokio::test]
@@ -5460,13 +5549,11 @@ async fn an_answer_committed_before_a_stop_is_recorded_after_the_engagement_expi
     let never = propose("v2", second_question).await;
     // The engagement expires before the restart.
     env.external.expire_engagement(&engagement.id, 7200);
+    // Both approved before a sweep, which takes back what is unanswered.
     for receipt in [&committed, &never] {
-        env.decide(
-            receipt["approval_request_id"].as_str().unwrap(),
-            ApprovalDecision::Approved,
-        )
-        .await;
+        approve_only(&env, receipt).await;
     }
+    env.relay().process_approvals().await;
     let outbound = |receipt: &Value| {
         env.state
             .outbound

@@ -627,6 +627,9 @@ fn different_request(id: &str) -> SendFailure {
     ))
 }
 
+/// The note of a row whose card closed unanswered, on an engagement that ended.
+const CARD_CLOSED_WITH_ENGAGEMENT: &str =
+    "the approval card closed without a decision; the engagement has ended";
 /// The refusal of an assignment the mailbox committed already cancelled.
 const EXPIRED_BEFORE_SENT: &str = "the engagement, or the time it could go without asking, ended before the assignment could be sent";
 
@@ -2548,18 +2551,22 @@ impl Relay {
                         blocked.block(&row.engagement_id);
                         return;
                     };
-                    // The card may already exist in the mailbox (created before a
-                    // crash that lost the link). Cancel it FIRST so the owner can
-                    // no longer act on an approval that could only fail, THEN mark
-                    // the row Refused. If the cancel itself fails (not merely
-                    // "already gone"), leave the row AwaitingApproval for the next
-                    // sweep to retry — never Refuse behind a still-actionable card.
-                    if !self.cancel_dangling_card(row).await {
-                        blocked.block(&row.engagement_id);
+                    // Any other refusal may pass: the owner still gets the
+                    // card, and approving it checks again.
+                    if self.external.engagement_ended(&row.engagement_id) {
+                        // The card may already exist in the mailbox (created before a
+                        // crash that lost the link). Cancel it FIRST so the owner can
+                        // no longer act on an approval that could only fail, THEN mark
+                        // the row Refused. If the cancel itself fails (not merely
+                        // "already gone"), leave the row AwaitingApproval for the next
+                        // sweep to retry — never Refuse behind a still-actionable card.
+                        if !self.cancel_dangling_card(row).await {
+                            blocked.block(&row.engagement_id);
+                            return;
+                        }
+                        self.refuse_awaiting(row, &error, blocked);
                         return;
                     }
-                    self.refuse_awaiting(row, &error, blocked);
-                    return;
                 }
             }
             if let Some(card) = card_request(row) {
@@ -2746,6 +2753,67 @@ impl Relay {
         }
     }
 
+    /// Take back the unanswered card of a row whose engagement has ended:
+    /// approving it could only fail. `true` when the card is closed now; an
+    /// answer that got in first is left for the next sweep.
+    async fn withdraw_dead_card(&self, row: &Row, approval_id: &str) -> bool {
+        // Only an ended engagement: any other reason a send would fail may
+        // pass. An unbound row's card is what opens its engagement.
+        if row.engagement_id.is_empty() || !self.external.engagement_ended(&row.engagement_id) {
+            return false;
+        }
+        match self
+            .collaboration
+            .cancel_for(&outbound_sender(), approval_id)
+            .await
+        {
+            Ok(_) => true,
+            Err(collaboration::CollaborationError::AlreadyTerminal(_)) => false,
+            Err(error) => {
+                tracing::warn!(%error, row = %row.id, "withdrawing an ended engagement's approval card failed; leaving the row for the next sweep");
+                false
+            }
+        }
+    }
+
+    /// Expire a row whose card the owner has not answered, if the card is
+    /// `closed` already or its engagement has ended; otherwise it waits on.
+    async fn expire_unanswered(
+        &self,
+        row: &Row,
+        approval_id: &str,
+        closed: bool,
+        blocked: &mut Blocked,
+    ) {
+        if !closed && !self.withdraw_dead_card(row, approval_id).await {
+            return;
+        }
+        // Terminal with no owner decision — the card was withdrawn,
+        // superseded, or expired. Record `Expired`, NOT `Declined`, so the
+        // receipt never attributes it to an owner decline. The reason is read
+        // here, so a stop after the withdrawal does not lose it.
+        let ended = self.external.engagement_ended(&row.engagement_id);
+        let note = if ended {
+            CARD_CLOSED_WITH_ENGAGEMENT
+        } else {
+            "the approval card closed without a decision"
+        };
+        let expired = self.store.transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Expired,
+            None,
+            Some(note),
+            now_unix(),
+        );
+        let recorded = blocked.hold(&row.engagement_id, "record a closed card", expired);
+        if recorded.is_some() && ended {
+            let mut done = row.clone();
+            done.state = State::Expired;
+            self.audit(&done, "relay", "card_expired").await;
+        }
+    }
+
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
@@ -2836,21 +2904,11 @@ impl Relay {
                         self.audit(&done, "owner", "declined").await;
                     }
                 }
-                None if card.status.is_terminal() => {
-                    // Terminal with no owner decision — the card was withdrawn,
-                    // superseded, or expired. Record `Expired`, NOT `Declined`,
-                    // so the receipt never attributes it to an owner decline.
-                    let expired = self.store.transition(
-                        &row.id,
-                        State::AwaitingApproval,
-                        State::Expired,
-                        None,
-                        Some("the approval card closed without a decision"),
-                        now_unix(),
-                    );
-                    blocked.hold(&row.engagement_id, "record a closed card", expired);
+                None => {
+                    let closed = card.status.is_terminal();
+                    self.expire_unanswered(&row, approval_id, closed, &mut blocked)
+                        .await;
                 }
-                None => {}
             }
         }
     }
