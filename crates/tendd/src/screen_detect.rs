@@ -1082,14 +1082,26 @@ mod tests {
         assert_eq!(det.run_tick().await, 1);
         let row = store.by_pane("%1").await.remove(0);
         assert_eq!(row.state, AgentState::WaitingInput);
-        assert_eq!(row.last_notification.as_deref(), Some("Which database?"));
         assert_eq!(
-            tend::automation::AutomationSubject::from_agent(&row)
-                .last_notification
-                .as_deref(),
-            Some("claude is waiting"),
-            "no rule acts on words read off the screen"
+            row.last_notification.as_deref(),
+            Some("Claude asks: Which database?")
         );
+        // No rule acts on words read off the screen, not even once the row has
+        // moved on or before its model is known.
+        for (state, model) in [
+            (row.state, row.model.clone()),
+            (AgentState::WaitingInput, None),
+            (AgentState::Idle, row.model.clone()),
+        ] {
+            let mut row = row.clone();
+            (row.state, row.model) = (state, model);
+            assert_eq!(
+                tend::automation::AutomationSubject::from_agent(&row)
+                    .last_notification
+                    .as_deref(),
+                Some("claude is waiting")
+            );
+        }
         assert_eq!(det.run_tick().await, 0, "the same question is a no-op");
         captures
             .lock()
@@ -1097,7 +1109,10 @@ mod tests {
             .insert("%1".into(), ask("Which checks?"));
         assert_eq!(det.run_tick().await, 1, "a new question replaces it");
         let row = store.by_pane("%1").await.remove(0);
-        assert_eq!(row.last_notification.as_deref(), Some("Which checks?"));
+        assert_eq!(
+            row.last_notification.as_deref(),
+            Some("Claude asks: Which checks?")
+        );
     }
 
     /// The live failure: a Codex pane kept showing `Working (13m • esc to

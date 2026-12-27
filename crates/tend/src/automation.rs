@@ -1074,17 +1074,14 @@ pub struct AutomationSubject {
 /// The notification a rule may match. A question read off a Claude screen
 /// ([`crate::screen::claude_question`]) is for people to read: a rule that
 /// presses a key on such words was written for what an agent reports, so for
-/// that row it stays the generic wait it always was.
+/// that row it stays the generic wait it always was. The text itself says
+/// where it came from, whatever the row's state or model has become since.
 fn actionable_notification(agent: &Agent) -> Option<String> {
     let message = agent.last_notification.as_deref()?;
     let read_off_screen = agent
         .session_id
         .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX)
-        && agent.model.as_deref() == Some("claude")
-        && agent
-            .state_source
-            .is_some_and(|provenance| provenance.source == crate::provenance::StateSource::Screen)
-        && !crate::worker_startup::is_operator_startup_prompt(AgentKind::ClaudeCode, message);
+        && message.starts_with(crate::screen::SCREEN_QUESTION);
     Some(if read_off_screen {
         "claude is waiting".to_owned()
     } else {

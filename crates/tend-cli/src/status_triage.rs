@@ -158,6 +158,10 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
             .filter(|note| !note.is_empty())
         {
             let marked = note.starts_with(tend::worker_startup::LAUNCH_NOTICE);
+            // The row already names the agent and marks a question.
+            let note = note
+                .strip_prefix(tend::screen::SCREEN_QUESTION)
+                .unwrap_or(note);
             return format!("{}{note}", if marked { "⚠ " } else { "? " });
         }
     }
@@ -898,7 +902,7 @@ mod tests {
                     let id = format!("q{n}");
                     let mut waiting =
                         agent(&id, AgentState::WaitingInput, Duration::minutes(4), "go");
-                    waiting.last_notification = Some(format!("Which database {n}?"));
+                    waiting.last_notification = Some(format!("Claude asks: Which database {n}?"));
                     waiting
                 })
                 .collect();

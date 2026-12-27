@@ -5,19 +5,32 @@
 //! already classified the capture as [`super::ScreenState::Blocked`]; this
 //! never decides state.
 //!
-//! The line travels to lists, notifications and paired devices, so only the
-//! question itself is taken: never the command or file body above it, nor an
-//! answer below. Anything that is not exactly where a known dialog has it
-//! gives `None`, and the row stays generic.
+//! The line travels to lists, notifications and paired devices. Only a
+//! question Claude put to the person is quoted. A permission or a plan gets a
+//! fixed sentence, because the dialog around it shows a command or a file.
+//! Anything that is not where a known dialog has it gives `None`, and the row
+//! stays generic.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 const MAX_CHARS: usize = 200;
-const PERMISSION: &str = "Claude asks for permission. Do you want to proceed?";
-const PLAN: &str =
-    "Claude has written up a plan and is ready to execute. Would you like to proceed?";
+
+/// How every line from here starts, so that one can be told from a message an
+/// agent reported ([`crate::automation`] gives rules the generic wait).
+pub const SCREEN_QUESTION: &str = "Claude asks: ";
+const PERMISSIONS: [(&str, &str); 5] = [
+    ("Do you want to create ", "May I create a file?"),
+    ("Do you want to make this edit ", "May I edit a file?"),
+    ("Do you want to overwrite ", "May I overwrite a file?"),
+    (
+        "Do you want to allow Claude to fetch ",
+        "May I fetch a page?",
+    ),
+    ("Do you want to ", "May I go on? (permission)"),
+];
+const PLAN: &str = "A plan is ready. Would you like to proceed?";
 const SUBMIT: &str = "Submit your answers?";
 
 /// A dialog edge: a line of nothing but a horizontal rule.
@@ -46,6 +59,10 @@ fn answer(line: &str) -> Option<(usize, &str, &str)> {
 /// What the dialog at the end of a prepared Claude capture asks.
 #[must_use]
 pub fn claude_question(text: &str) -> Option<String> {
+    asked(text).map(|question| format!("{SCREEN_QUESTION}{question}"))
+}
+
+fn asked(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     // A plan's own numbered steps come before the answers, so the last list
     // that starts at 1 and goes on to 2 in the same column wins.
@@ -82,16 +99,26 @@ pub fn claude_question(text: &str) -> Option<String> {
     asked.reverse();
     let asks = above.find(|line| !line.is_empty()).is_some_and(is_header);
     let question = asked.join(" ");
-    let question = match question.as_str() {
-        "" => return None,
-        "Do you want to proceed?" => return Some(PERMISSION.into()),
-        "Would you like to proceed?" | PLAN => return Some(PLAN.into()),
-        permission if permission.starts_with("Do you want to ") && permission.ends_with('?') => {
-            question
+    if question.is_empty() {
+        return None;
+    }
+    if !asks {
+        if question.ends_with("Would you like to proceed?") {
+            return Some(PLAN.into());
         }
-        _ if asks => question,
-        _ => return None,
-    };
+        return PERMISSIONS
+            .iter()
+            .find(|(start, _)| question.starts_with(start))
+            .map(|(_, says)| (*says).to_owned());
+    }
+    // A permission whose answer echoes a command that looks like a question.
+    if lines[..at]
+        .iter()
+        .filter_map(|line| answer(line))
+        .any(|(_, number, text)| number == "1" && text.starts_with("Yes"))
+    {
+        return None;
+    }
     // An external row's id is hidden from paired devices by its shape, which
     // a wrapped line breaks and joining it back does not restore.
     if ["\n", " ", ""]
@@ -127,7 +154,7 @@ mod tests {
             .skip(1)
         {
             let (name, screen) = screen.split_once('\n').unwrap();
-            let question = claude_question(&crate::screen::prepare_capture(screen, 40));
+            let question = asked(&crate::screen::prepare_capture(screen, 40));
             let expected: &[&str] = match name.split_whitespace().last().unwrap() {
                 "twoquestions" => &[
                     "Which database?",
@@ -135,9 +162,9 @@ mod tests {
                     "Submit your answers?",
                 ],
                 "migrate" => &["Drop the old total column now, or keep it for one release?"],
-                "runbash" => &[PERMISSION],
-                "writefile" => &["Do you want to create orders.sql?"],
-                "fetchpage" => &["Do you want to allow Claude to fetch this content?"],
+                "runbash" => &["May I go on? (permission)"],
+                "writefile" => &["May I create a file?"],
+                "fetchpage" => &["May I fetch a page?"],
                 "planit" => &[PLAN],
                 other => panic!("a new dialog needs its question here: {other}"),
             };
@@ -171,7 +198,7 @@ mod tests {
             " cat <<X\n ────────────\n export TOKEN=DEMO\n╌",
         );
         assert!(body.contains("TOKEN"));
-        assert_eq!(claude_question(&body).as_deref(), Some(PERMISSION));
+        assert_eq!(asked(&body).as_deref(), Some("May I go on? (permission)"));
         // An answer that names the command and wraps like a list.
         for wrapped in ["      1. more *", "      1. more\n      2. less *"] {
             let answers = screen.replace(
@@ -179,31 +206,58 @@ mod tests {
                 &format!("for: echo TOKEN=DEMO\n{wrapped}"),
             );
             assert!(answers.contains("TOKEN"));
-            let question = claude_question(&answers);
+            let question = asked(&answers);
             assert!(
-                question.as_deref().is_none_or(|q| q == PERMISSION),
+                question
+                    .as_deref()
+                    .is_none_or(|q| q == "May I go on? (permission)"),
                 "{question:?}"
             );
         }
         // Text above the question with no blank line between is not part of it.
         let glued = "  export TOKEN=DEMO\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n";
-        assert_eq!(claude_question(glued), None);
+        assert_eq!(asked(glued), None);
+        // A whole question and list inside the echoed command, and one glued on.
+        for header in ["", "      Ask · Topic\n"] {
+            let nested = screen.replace(
+                "for: make migrate-test *",
+                &format!("for: echo\n      ────────\n{header}      Do you want to print TOKEN=DEMO?\n      1. more\n      2. less *"),
+            );
+            let question = asked(&nested).unwrap_or_default();
+            assert!(!question.contains("TOKEN"), "{question}");
+        }
+        let two = screen.replace(
+            " Do you want to proceed?",
+            " Do you want to print TOKEN=DEMO?\n Do you want to proceed?",
+        );
+        assert_eq!(asked(&two).as_deref(), Some("May I go on? (permission)"));
         // The same dialog with its top scrolled off reads the same.
         let cropped = &screen[screen.find(" make migrate-test\n╌").unwrap()..];
-        assert_eq!(claude_question(cropped).as_deref(), Some(PERMISSION));
+        assert_eq!(asked(cropped).as_deref(), Some("May I go on? (permission)"));
+    }
+
+    #[test]
+    fn a_question_worded_like_a_permission_is_quoted() {
+        for words in ["Would you like to proceed?", "Do you want to proceed?"] {
+            let screen = captured("2.1.358 n110 twoquestions\n").replace("Which database?", words);
+            assert_eq!(
+                claude_question(&screen),
+                Some(format!("Claude asks: {words}"))
+            );
+        }
     }
 
     #[test]
     fn only_the_real_submit_step_asks_to_submit() {
         let later =
             captured("2.1.358 n110 twoquestions\n").replace("Postgres", "Submit answers later");
-        assert_eq!(claude_question(&later).as_deref(), Some("Which database?"));
+        assert_eq!(asked(&later).as_deref(), Some("Which database?"));
     }
 
     #[test]
     fn text_that_could_mislead_or_name_an_external_row_is_not_passed_on() {
         let ask = |question: &str| {
-            claude_question(&format!(
+            asked(&format!(
                 "  Ask · Topic\n\n  {question}\n  ❯ 1. Yes\n    2. No\n  esc to cancel"
             ))
         };
@@ -221,14 +275,14 @@ mod tests {
             "  Ask · Topic\n\n  {}?\n  ❯ 1. Yes\n    2. No\n  esc to cancel",
             "왜 ".repeat(300)
         );
-        let cut = claude_question(&long).unwrap();
+        let cut = asked(&long).unwrap();
         assert!(
             cut.ends_with('…') && cut.chars().count() <= MAX_CHARS + 1,
             "{cut}"
         );
-        assert_eq!(claude_question("  Which one?\n  esc to cancel"), None);
+        assert_eq!(asked("  Which one?\n  esc to cancel"), None);
         assert_eq!(
-            claude_question("  Ask · Topic\n  ❯ 1. Yes\n    2. No\n  esc to cancel"),
+            asked("  Ask · Topic\n  ❯ 1. Yes\n    2. No\n  esc to cancel"),
             None
         );
     }
