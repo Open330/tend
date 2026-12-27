@@ -970,4 +970,65 @@ working = ['CUSTOM-SPINNER']
             assert_ne!(codex.classify(&format!("{gate}\n› Ask Codex to do anything\n100% context left")), Some(ScreenState::Blocked));
         }
     }
+
+    /// Real screens of Claude Code 2.1.335 and 2.1.358, wide and narrow, for
+    /// each dialog a person must answer. Without hooks this is all Tend sees.
+    #[test]
+    fn claude_dialogs_captured_from_real_sessions_are_blocked() {
+        let claude = parse_manifest(include_str!("screen/agents/claude.toml")).unwrap();
+        let screens: Vec<_> = include_str!("screen/fixtures/claude-dialogs.txt")
+            .split("=== ")
+            .skip(1)
+            .map(|s| s.split_once('\n').unwrap())
+            .collect();
+        assert_eq!(screens.len(), 40);
+        for (name, screen) in screens {
+            let screen = prepare_capture(screen, 40);
+            assert_eq!(
+                claude.classify(&screen),
+                Some(ScreenState::Blocked),
+                "{name}\n{screen}"
+            );
+            // Answered: the same text in the transcript, the composer last.
+            for (footer, state) in [
+                ("⏸ manual mode on · ? for shortcuts", ScreenState::Idle),
+                ("⏸ manual mode on · esc to interrupt", ScreenState::Working),
+            ] {
+                let answered = format!(
+                    "{}\n\n────────\n❯ \n────────\n  {footer}",
+                    screen.trim_end()
+                );
+                assert_eq!(
+                    claude.classify(&answered),
+                    Some(state),
+                    "{name}\n{answered}"
+                );
+            }
+            // The cursor on a later answer is still the same question.
+            if screen.contains(" ❯ 1. Yes") {
+                let moved = screen
+                    .replace(" ❯ 1. Yes", "   1. Yes")
+                    .replace("   3. ", " ❯ 3. ");
+                assert_eq!(
+                    claude.classify(&moved),
+                    Some(ScreenState::Blocked),
+                    "{name}\n{moved}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_answers_that_look_like_a_dialog_are_not_blocked() {
+        let claude = parse_manifest(include_str!("screen/agents/claude.toml")).unwrap();
+        for said in [
+            "⏺ Would you like to proceed?\n  1. Yes, rename it\n  2. No",
+            "⏺ Ask  the team first:\n  1. Which database?\n  2. Press esc to cancel",
+            "  Would you like to proceed?\n  1. Yes\n  2. No",
+        ] {
+            assert_ne!(claude.classify(said), Some(ScreenState::Blocked), "{said}");
+            let resting = format!("{said}\n────────\n❯ \n────────\n  ? for shortcuts");
+            assert_eq!(claude.classify(&resting), Some(ScreenState::Idle), "{said}");
+        }
+    }
 }

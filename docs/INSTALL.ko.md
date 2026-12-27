@@ -39,9 +39,16 @@ tmux를 사용할 수 없을 때 `tend onboard --print`로 written guide를 볼 
 curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
 ```
 
-스크립트는 `tend`, `tendd`를 build/install 한 뒤 `tend init`으로 tmux,
-agent hook, optional systemd, optional dashboard를 연결합니다. wizard에
-flag를 넘길 때는 `sh -s --`를 사용합니다:
+스크립트는 이 컴퓨터(macOS 또는 glibc를 쓰는 Linux, arm64 또는 x86_64)에 맞는 최신
+릴리스를 받아 공개된 SHA-256을 확인하고, `tend`와 `tendd`를 `~/.local/bin`에 둡니다.
+홈 폴더 아래에 이미 설치된 것이 있으면 그 자리에 둡니다. 다시 실행하면 업데이트합니다.
+Rust가 필요 없고 설정도 바꾸지 않습니다. Homebrew로 설치한 Tend가 있으면 멈춥니다.
+`TEND_VERSION=v0.10.91`로 릴리스를, `TEND_INSTALL_DIR`로 폴더를 고르고,
+`TEND_FROM_SOURCE=1`이면 cargo로 빌드합니다.
+
+그다음 `tend status`를 실행하세요. `tend init`은 선택 사항이며 tmux, agent hook,
+systemd, dashboard를 연결합니다. 스크립트는 `sh -s --` 뒤에 flag를 줄 때만 이를
+실행합니다:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh -s -- --preset standard --yes

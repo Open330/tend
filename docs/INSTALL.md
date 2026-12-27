@@ -40,9 +40,16 @@ live tour, or `tend onboard --print` when tmux is unavailable.
 curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
 ```
 
-The script builds and installs `tend` and `tendd`, then runs `tend init`
-to wire tmux, agent hooks, optional systemd, and the optional dashboard.
-Forward flags to the wizard with `sh -s --`:
+The script downloads the latest release for your computer (macOS or glibc
+Linux, arm64 or x86_64), checks its published SHA-256 and puts `tend` and
+`tendd` in `~/.local/bin`, or where a copy under your home folder already is.
+Run it again to update. It needs no Rust and changes no settings. It stops
+if Homebrew manages Tend. `TEND_VERSION=v0.10.91` picks a release,
+`TEND_INSTALL_DIR` another folder, and `TEND_FROM_SOURCE=1` builds with cargo.
+
+Then run `tend status`. `tend init` is optional: it wires tmux, agent hooks,
+systemd and the dashboard. The script runs it only when you give it flags,
+after `sh -s --`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh -s -- --preset standard --yes

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `scripts/install.sh` installs the latest release instead of building from source, so it needs no Rust and takes seconds. It checks the published SHA-256, puts `tend` and `tendd` in `~/.local/bin` (or where a copy under your home folder already is), and says what to add if that is not on your `PATH`. It no longer opens `tend init` on its own: give it `init` flags, or run `tend init` yourself. `TEND_FROM_SOURCE=1` builds with cargo as before, and so does setting `TEND_REPO_URL` or `TEND_REPO_REF`.
+
+### Fixed
+- A Claude Code you started yourself, without Tend's hooks, reaches Your turn when it asks a question with choices, wants a permission or has a plan to approve. Claude Code changed the wording of these dialogs, so `tend status` said nothing needed you and `tend go` had nowhere to go while the agent waited. Checked on Claude Code 2.1.335 and 2.1.358.
+
 ## [0.10.91] - 2026-12-27
 
 ### Added
