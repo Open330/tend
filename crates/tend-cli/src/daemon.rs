@@ -360,15 +360,12 @@ impl ServiceManager {
     /// caller aimed anywhere else (tests, a second instance) keeps the
     /// detached spawn.
     fn serves(socket: &Path, config_path: Option<&Path>) -> bool {
-        let default_config = tend::paths::default_config_file();
-        if config_path.is_some_and(|path| Some(path) != default_config.as_deref()) {
+        if config_path
+            .is_some_and(|path| Some(path) != tend::paths::default_config_file().as_deref())
+        {
             return false;
         }
-        let service_socket = tend::config::Config::load_or_default(default_config.as_deref())
-            .ok()
-            .and_then(|cfg| cfg.socket)
-            .unwrap_or_else(tend::paths::default_socket);
-        service_socket == socket
+        service_socket() == socket
     }
 
     fn start(self) -> Result<()> {
@@ -413,6 +410,14 @@ impl ServiceManager {
             Self::Systemd => "check `journalctl --user -u tendd`",
         }
     }
+}
+
+/// The endpoint the installed service binds: it runs tendd with no arguments.
+pub(crate) fn service_socket() -> PathBuf {
+    tend::config::Config::load_or_default(tend::paths::default_config_file().as_deref())
+        .ok()
+        .and_then(|cfg| cfg.socket)
+        .unwrap_or_else(tend::paths::default_socket)
 }
 
 fn launchd_target() -> String {

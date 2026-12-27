@@ -18,8 +18,9 @@
 
 use crate::init::marker::Outcome;
 use anyhow::{anyhow, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub const UNIT_FILENAME: &str = "tendd.service";
 const UNIT_TEMPLATE: &str = include_str!("../../../../../examples/tendd.service");
@@ -39,7 +40,7 @@ pub fn legacy_unit_path() -> Option<PathBuf> {
 /// finds the multiplexer and the agents it starts by name.
 pub fn render() -> String {
     render_unit(
-        &super::launchd::locate_tendd(),
+        &installed_tendd().to_string_lossy(),
         &std::env::var("PATH").unwrap_or_default(),
     )
 }
@@ -48,9 +49,8 @@ fn render_unit(tendd: &str, path: &str) -> String {
     let mut unit = String::with_capacity(UNIT_TEMPLATE.len() + path.len());
     for line in UNIT_TEMPLATE.lines() {
         if line.starts_with("ExecStart=") {
-            // `$` expands in a command line, but not in `Environment=`.
-            let tendd = quoted(tendd).replace('$', "$$");
-            unit.push_str(&format!("ExecStart=\"{tendd}\""));
+            // `:` keeps systemd from expanding `$` in the command line.
+            unit.push_str(&format!("ExecStart=:\"{}\"", quoted(tendd)));
         } else if line.starts_with("Environment=") {
             unit.push_str(&format!("Environment=\"PATH={}\"", quoted(path)));
         } else {
@@ -59,6 +59,30 @@ fn render_unit(tendd: &str, path: &str) -> String {
         unit.push('\n');
     }
     unit
+}
+
+/// The `tendd` installed with this `tend`. A link on `PATH` to it is
+/// preferred over the file itself, which an upgrade may put elsewhere
+/// (Homebrew's versioned directories); another install's is not.
+fn installed_tendd() -> PathBuf {
+    let beside = std::env::current_exe()
+        .ok()
+        .map(|exe| tend::paths::canonicalize(&exe).unwrap_or(exe))
+        .map(|exe| exe.with_file_name("tendd"))
+        .filter(|path| path.is_file());
+    let on_path = which::which_all("tendd").into_iter().flatten();
+    choose_tendd(beside, on_path).unwrap_or_else(|| super::launchd::locate_tendd().into())
+}
+
+fn choose_tendd(
+    beside: Option<PathBuf>,
+    mut on_path: impl Iterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let beside = beside?;
+    let same = tend::paths::canonicalize(&beside).ok();
+    on_path
+        .find(|path| same.is_some() && tend::paths::canonicalize(path).ok() == same)
+        .or(Some(beside))
 }
 
 /// Text for inside a unit file's double quotes; `%` starts a specifier.
@@ -110,26 +134,109 @@ pub fn systemd_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// How long a stopped daemon may take to write its state and exit, and the
+/// new one to answer.
+const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Enable the unit and have it, not a daemon started by hand, serve now.
 ///
 /// `tend` starts a tendd of its own the first time it is used, and that one
 /// holds the socket: the unit's would exit on it and retry until systemd gave
-/// up. `restart` rather than `--now`, so a unit that was already running takes
-/// up the file just written.
-pub fn enable_service() -> Result<()> {
+/// up. `Ok` means the unit's own process answers. A unit that already does
+/// is left running unless its file `changed`.
+pub fn enable_service(unit: &Path, changed: bool) -> Result<()> {
     run_systemctl(&["--user", "daemon-reload"])?;
+    let effective = PathBuf::from(show("FragmentPath"));
+    if tend::paths::canonicalize(&effective).ok() != tend::paths::canonicalize(unit).ok() {
+        return Err(anyhow!(
+            "systemd uses {} instead of {}; remove that file and run this again",
+            effective.display(),
+            unit.display()
+        ));
+    }
     run_systemctl(&["--user", "enable", UNIT_FILENAME])?;
-    let tend = std::env::current_exe().context("finding this tend")?;
-    // The unit serves the default endpoint, whatever this shell points at.
-    let _ = Command::new(tend)
-        .args(["daemon", "stop"])
-        .env_remove("TEND_SOCKET")
-        .env_remove("TEND_CONFIG")
-        .output();
+
+    let socket = crate::daemon::service_socket();
+    if let Some(pid) = daemon_pid(&socket) {
+        if pid != main_pid() {
+            stop_daemon(&socket, pid)?;
+        } else if !changed {
+            return Ok(());
+        }
+    }
     let _ = Command::new("systemctl")
         .args(["--user", "reset-failed", UNIT_FILENAME])
         .output();
-    run_systemctl(&["--user", "restart", UNIT_FILENAME])
+    run_systemctl(&["--user", "restart", UNIT_FILENAME])?;
+    if within(TAKEOVER_TIMEOUT, || {
+        daemon_pid(&socket).is_some_and(|pid| pid == main_pid())
+    }) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "tendd.service does not answer at {}; check `journalctl --user -u tendd`",
+        socket.display()
+    ))
+}
+
+/// Stop the daemon `pid` and wait for it to exit: it lets go of the socket
+/// before it has written its last state, which its successor reads.
+fn stop_daemon(socket: &Path, pid: u32) -> Result<()> {
+    let tend = std::env::current_exe().context("finding this tend")?;
+    let stopped = Command::new(tend)
+        .arg("--socket")
+        .arg(socket)
+        .args(["daemon", "stop"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+        && within(TAKEOVER_TIMEOUT, || !tend::pane_process::is_alive(pid));
+    if stopped {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the tendd already running (pid {pid}) did not stop; end it and run this again"
+    ))
+}
+
+fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A property of the unit as systemd sees it; empty when it cannot say.
+fn show(property: &str) -> String {
+    Command::new("systemctl")
+        .args(["--user", "show", UNIT_FILENAME, "--value", "-p", property])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The unit's process, or 0 when it has none.
+fn main_pid() -> u32 {
+    show("MainPID").parse().unwrap_or(0)
+}
+
+/// The process listening on `socket`, if one is.
+#[cfg(target_os = "linux")]
+fn daemon_pid(socket: &Path) -> Option<u32> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let peer = getsockopt(&stream, PeerCredentials).ok()?;
+    u32::try_from(peer.pid()).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn daemon_pid(_socket: &Path) -> Option<u32> {
+    None
 }
 
 /// Reverse: `disable --now`. Best-effort — `disable` returns
@@ -169,7 +276,7 @@ mod tests {
     fn the_unit_runs_the_installed_tendd_with_the_shells_path() {
         let unit = render_unit("/home/a b/100%/$x/tendd", "/home/a b/.local/bin:/usr/bin");
         assert!(
-            unit.contains("\nExecStart=\"/home/a b/100%%/$$x/tendd\"\n"),
+            unit.contains("\nExecStart=:\"/home/a b/100%%/$x/tendd\"\n"),
             "{unit}"
         );
         assert!(unit.contains("\nEnvironment=\"PATH=/home/a b/.local/bin:/usr/bin\"\n"));
@@ -185,6 +292,36 @@ mod tests {
         assert!(!outdated(&render_unit("/usr/bin/tendd", "/usr/bin")));
         assert!(outdated("[Service]\nPrivateTmp=true\n"));
         assert!(outdated("[Service]\nProtectHome=read-only\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unit_names_this_installs_tendd() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| {
+            let path = dir.path().join(name).join("tendd");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        };
+        let (other, ours, link) = (at("cargo"), at("cellar/1.0"), at("bin"));
+        std::fs::write(&other, "old").unwrap();
+        std::fs::write(&ours, "new").unwrap();
+        std::os::unix::fs::symlink(&ours, &link).unwrap();
+        let choose = |on_path: &[&PathBuf]| {
+            choose_tendd(Some(ours.clone()), on_path.iter().map(|p| (*p).clone())).unwrap()
+        };
+        assert_eq!(choose(&[&other, &link]), link);
+        assert_eq!(choose(&[&other]), ours);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listening_process_is_known_by_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        assert_eq!(daemon_pid(&socket), None);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(daemon_pid(&socket), Some(std::process::id()));
     }
 
     #[test]
