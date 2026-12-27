@@ -566,6 +566,30 @@ test("a Fleet approval opens the exact request on its own authenticated dashboar
   await home.refresh();
 });
 
+test("approving an external participant's send allows that send only", async () => {
+  const saved = queue.hosts;
+  // An older host's offer to let later ones go is not taken up here.
+  const card = {
+    kind: "human_request", request_id: "req_ext", action: "approval", group: "external", body: "Send this to @dots?", created_at: recent,
+    text_allowance: { preset: 10, max: 25, recipient: "dots" },
+  };
+  queue.hosts = [{ alias: "mba", local: true, control: true, queue: { items: [card] } }];
+  status.home = 404;
+  layoutButtons[1].click();
+  window.location.hash = "#item=req_ext&host=mba";
+  await home.refresh();
+  const inspector = document.getElementById("inspector");
+  find(inspector, (n) => n.tag === "button" && /^Approve/.test(n.text.trim())).click();
+  assert.equal(find(inspector, (n) => n.tag === "input" && ["checkbox", "number"].includes(n.type)), null);
+  find(inspector, (n) => n.tag === "button" && n.text.trim() === "Approve").click();
+  await settle();
+  const sent = JSON.parse(posts.at(-1).init.body);
+  assert.equal(sent.approval, "approved");
+  assert.equal("allow_text" in sent, false);
+  queue.hosts = saved;
+  posts.length = 0;
+});
+
 test("a paired device with operate access approves another host's approval card here; an operator is told why not", async () => {
   const saved = queue.hosts;
   const card = { kind: "human_request", request_id: "req_far", action: "approval", body: "Change the config?", created_at: recent, generation: 2 };

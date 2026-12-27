@@ -97,9 +97,18 @@ enum ExternalCmd {
         /// The engagement id (from `tend external engagements`).
         engagement: String,
     },
+    /// Turn off sending text questions to a participant without asking: new
+    /// text asks you again (a text-only request identical to one you
+    /// approved still does not). Turning it on takes the dashboard, signed in in a browser.
+    EndStandingText {
+        /// The participant's id or name.
+        who: String,
+    },
     /// Send an assignment to an engagement's participant. The engagement's
-    /// first send, and any input outside its fixed input set, waits for
-    /// your approval in the decision queue (it shows the exact payload).
+    /// first send, new text, and anything with an input or a basis commit
+    /// wait for your approval in the decision queue (it shows the exact
+    /// payload). New text alone does not while the dashboard has text-only
+    /// questions to that participant going out without asking.
     Assign {
         /// The engagement id (`tend external engagements`).
         #[arg(long)]
@@ -334,6 +343,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
         }
         ExternalCmd::Engagements => engagements(cfg).await,
         ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
+        ExternalCmd::EndStandingText { who } => end_standing_text(cfg, &who).await,
         ExternalCmd::Assign {
             engagement,
             objective,
@@ -435,7 +445,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
     );
     for row in rows {
         println!(
-            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}",
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
             row["state"].as_str().unwrap_or("?"),
@@ -444,10 +454,48 @@ async fn outbound(cfg: &Config) -> Result<()> {
             row["request_id"]
                 .as_str()
                 .or_else(|| row["approval_request_id"].as_str())
-                .unwrap_or("-")
+                .unwrap_or("-"),
+            unasked(&row)
         );
     }
     Ok(())
+}
+
+/// What an outbound row adds about asking: that nobody was asked, or what in
+/// the text made it ask. Empty for every other row.
+fn unasked(row: &Value) -> String {
+    if row["unasked"] == true {
+        return "  sent without asking".to_owned();
+    }
+    let found: Vec<String> = row["ask_findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|finding| finding.replace('_', " "))
+        .collect();
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!("  asked because of: {}", found.join(", "))
+    }
+}
+
+/// A participant's standing text setting, for its row. Empty when it is off
+/// or its time is over (`now`).
+fn standing_text(participant: &Value, now: time::OffsetDateTime) -> String {
+    let standing = &participant["standing_text"];
+    let expires = standing["expires_at"].as_str().and_then(|at| {
+        time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+    });
+    match (expires, standing["daily_limit"].as_u64()) {
+        (Some(expires), Some(limit)) if standing["enabled"] == true && expires > now => format!(
+            "  text goes without asking until {} ({} of {limit} used in 24 hours)",
+            when(expires.unix_timestamp()),
+            standing["used_24h"].as_u64().unwrap_or(limit)
+        ),
+        _ => String::new(),
+    }
 }
 
 async fn list(cfg: &Config) -> Result<()> {
@@ -488,8 +536,11 @@ async fn list(cfg: &Config) -> Result<()> {
             p["name"].as_str().unwrap_or("?"),
             p["kind"].as_str().unwrap_or("?"),
             when(p["created_at"].as_i64().unwrap_or_default()),
-            state
+            state + &standing_text(&p, time::OffsetDateTime::now_utc())
         );
+    }
+    if value["standing_text_unavailable"] == true {
+        println!("whether text goes without asking could not be read");
     }
     Ok(())
 }
@@ -538,7 +589,28 @@ async fn link(cfg: &Config, device: &str, name: &str, kind: Kind) -> Result<()> 
 }
 
 async fn revoke(cfg: &Config, who: &str) -> Result<()> {
-    // Resolve a name to an id so the path route (which takes an id) is right.
+    let id = participant_id(cfg, who).await?;
+    let path = format!("/api/external/participants/{id}/revoke");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("revoked {id}");
+    Ok(())
+}
+
+async fn end_standing_text(cfg: &Config, who: &str) -> Result<()> {
+    let id = participant_id(cfg, who).await?;
+    let path = format!("/api/external/participants/{id}/end-standing-text");
+    let value = call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("new text to {id} asks you again");
+    if value["unsent_left"].as_u64() != Some(0) {
+        println!(
+            "some text not sent yet could not be made into an approval card; Tend still asks before it goes, but run this again before you go back to an older version"
+        );
+    }
+    Ok(())
+}
+
+/// The id of the participant named by id or name: the path routes take ids.
+async fn participant_id(cfg: &Config, who: &str) -> Result<String> {
     let value = call(
         cfg,
         reqwest::Method::GET,
@@ -550,16 +622,12 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let id = select_revoke_id(&participants, who)?;
-    let Some(id) = id else {
+    let Some(id) = select_revoke_id(&participants, who)? else {
         bail!(
             "no external participant with id or name {who:?}; list them with `tend external list`"
         );
     };
-    let path = format!("/api/external/participants/{id}/revoke");
-    call(cfg, reqwest::Method::POST, &path, None).await?;
-    println!("revoked {id}");
-    Ok(())
+    Ok(id)
 }
 
 /// Resolve the `tend external revoke <who>` argument to a single participant
@@ -727,6 +795,35 @@ mod tests {
         assert_eq!(grant["grant"], "key-1");
         assert!(parse_input("file=x").is_err());
         assert!(parse_input("nonsense").is_err());
+    }
+
+    #[test]
+    fn a_row_says_when_nobody_was_asked_and_why_one_was() {
+        assert_eq!(
+            unasked(&json!({"unasked": true, "ask_findings": []})),
+            "  sent without asking"
+        );
+        assert_eq!(
+            unasked(&json!({"ask_findings": ["email", "phone_or_id_number"]})),
+            "  asked because of: email, phone or id number"
+        );
+        assert_eq!(unasked(&json!({"state": "sent"})), "");
+    }
+
+    #[test]
+    fn a_standing_setting_shows_only_while_it_lets_text_go() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let row = |enabled: bool, expires: &str| {
+            json!({"standing_text": {
+                "enabled": enabled, "expires_at": expires, "daily_limit": 10, "used_24h": 3,
+            }})
+        };
+        let shown = standing_text(&row(true, "1970-02-01T00:00:00Z"), now);
+        assert!(shown.contains("without asking until"), "{shown}");
+        assert!(shown.contains("(3 of 10 used in 24 hours)"), "{shown}");
+        assert_eq!(standing_text(&row(true, "1970-01-02T00:00:00Z"), now), "");
+        assert_eq!(standing_text(&row(false, "1970-02-01T00:00:00Z"), now), "");
+        assert_eq!(standing_text(&json!({"standing_text": null}), now), "");
     }
 
     #[test]

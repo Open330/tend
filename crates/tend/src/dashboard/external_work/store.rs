@@ -8,6 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
+mod standing;
+pub(in crate::dashboard) use standing::{Charge, Standing, MAX_DAILY, MAX_DAYS};
+
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
 /// The current on-disk layout. This store holds only the outbound relay's own
@@ -15,7 +18,10 @@ const APPLICATION_ID: i64 = 0x4D58_454F;
 /// bookkeeping) — never the sole record of anything the owner must not lose. So
 /// an open against any *other* version simply drops and recreates the tables in
 /// one transaction (see [`Store::open`]); there is no migration to preserve the
-/// old rows. Bump this whenever a column, index, or table shape changes.
+/// old rows. Bump this whenever a column, index, or table shape changes in a
+/// way a released build could not work beside. A purely additive table or
+/// column does not bump it ([`standing`], [`add_relayed_identity`]): a bump
+/// would drop an installed host's rows on upgrade and again on rollback.
 const SCHEMA_VERSION: i64 = 4;
 /// The whole schema, created in one batch after any version reset.
 const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
@@ -176,6 +182,9 @@ pub(in crate::dashboard) struct Store {
     /// How many next budget reads ([`Self::sending_assignment_ids`]) fail.
     #[cfg(test)]
     fail_budget_reads: std::sync::atomic::AtomicUsize,
+    /// Held by a test to keep a mailbox write from finishing.
+    #[cfg(test)]
+    pub(in crate::dashboard) write_gate: tokio::sync::Mutex<()>,
     /// Makes the next [`Self::set_approval`] fail.
     #[cfg(test)]
     fail_set_approval: std::sync::atomic::AtomicBool,
@@ -186,7 +195,7 @@ impl Store {
     pub(in crate::dashboard) fn memory() -> Self {
         let connection = Connection::open_in_memory().expect("an in-memory sqlite opens");
         connection
-            .execute_batch(SCHEMA)
+            .execute_batch(&format!("{SCHEMA} {}", standing::SCHEMA))
             .expect("the outbound schema applies");
         add_relayed_identity(&connection).expect("the relay identity applies");
         connection
@@ -199,6 +208,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            write_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         }
@@ -251,9 +262,14 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(io::Error::other)?;
         let batch = if version == SCHEMA_VERSION {
-            format!("BEGIN; {SCHEMA} COMMIT;")
+            let repair = standing::repair(&connection)?;
+            format!("BEGIN; {SCHEMA} {} {repair} COMMIT;", standing::SCHEMA)
         } else {
-            format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
+            format!(
+                "BEGIN; {DROP_ALL} {} {SCHEMA} {} COMMIT;",
+                standing::DROP_ALL,
+                standing::SCHEMA
+            )
         };
         connection.execute_batch(&batch).map_err(io::Error::other)?;
         add_relayed_identity(&connection)?;
@@ -267,6 +283,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            write_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         })
@@ -499,10 +517,12 @@ impl Store {
     /// The dispatch of a row marked `Sent` ahead of it is confirmed, in one
     /// transaction: the engagement's inputs fixed (`fix_keys`, given for its
     /// first send; nothing changes when a set is already fixed), the payload
-    /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
+    /// remembered as approved, a charge to the standing text setting dated to
+    /// `at` (read after the mailbox had it), and last the row's [`DISPATCHING_NOTE`]
     /// cleared with `request_id` recorded (a retry may have found it under
-    /// the other id shape). A stop before the commit leaves all of it
-    /// undone and the row pending. `false` when the row was not pending.
+    /// the other id shape). Only a row with a linked card is remembered as
+    /// approved: the owner saw no other. A stop before the commit leaves all
+    /// of it undone and the row pending. `false` when the row was not pending.
     pub(in crate::dashboard) fn confirm_dispatch(
         &self,
         id: &str,
@@ -520,10 +540,12 @@ impl Store {
         transaction
             .execute(
                 "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
-                 VALUES (?1, ?2, ?3)",
-                params![engagement_id, payload_hash, at],
+                 SELECT ?1, ?2, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM outbound WHERE id = ?4 AND approval_request_id IS NOT NULL)",
+                params![engagement_id, payload_hash, at, id],
             )
             .map_err(io::Error::other)?;
+        standing::date_delivery(&transaction, id, at)?;
         let cleared = transaction
             .execute(
                 "UPDATE outbound SET note = NULL, request_id = ?3, updated_at = ?4 \
@@ -537,10 +559,13 @@ impl Store {
 
     /// Finish the approval bookkeeping of an engagement's confirmed sends,
     /// idempotently and in one transaction (the rule `confirm_dispatch`
-    /// keeps): every sent assignment's payload hash remembered as approved,
+    /// keeps): the payload hashes of the sent assignments the owner approved
+    /// (`payload_hashes`) remembered as such,
     /// and, when the engagement has no fixed input set yet, the first send's
     /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
-    /// so a stop in between left it undone.
+    /// so a stop in between left it undone. A payload that
+    /// only ever went out without asking is not remembered, and what a released
+    /// build recorded about it is removed ([`Self::unseen_hashes`]).
     pub(in crate::dashboard) fn repair_sent_bookkeeping(
         &self,
         engagement_id: &str,
@@ -548,15 +573,24 @@ impl Store {
         payload_hashes: &[String],
         at: i64,
     ) -> io::Result<()> {
+        let unseen = self.unseen_hashes(engagement_id)?;
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
         fix_set_once(&transaction, engagement_id, common_keys, at)?;
-        for hash in payload_hashes {
+        for hash in payload_hashes.iter().filter(|hash| !unseen.contains(*hash)) {
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
                      VALUES (?1, ?2, ?3)",
                     params![engagement_id, hash, at],
+                )
+                .map_err(io::Error::other)?;
+        }
+        for hash in &unseen {
+            transaction
+                .execute(
+                    "DELETE FROM approved_payloads WHERE engagement_id = ?1 AND payload_hash = ?2",
+                    params![engagement_id, hash],
                 )
                 .map_err(io::Error::other)?;
         }
@@ -978,11 +1012,16 @@ impl Store {
     }
 
     /// Whether this exact payload hash was approved on this engagement before.
+    /// One that ever went out without asking counts only with the
+    /// owner's own approval of it on record ([`Self::unseen_hashes`]).
     pub(in crate::dashboard) fn payload_approved(
         &self,
         engagement_id: &str,
         payload_hash: &str,
     ) -> io::Result<bool> {
+        if self.unseen_hashes(engagement_id)?.contains(payload_hash) {
+            return Ok(false);
+        }
         self.connection()
             .query_row(
                 "SELECT COUNT(*) FROM approved_payloads WHERE engagement_id = ?1 \

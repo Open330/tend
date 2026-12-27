@@ -2,7 +2,8 @@
 // open engagements only, and which devices can still be linked.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GENERAL_WORK, assignmentInputs, assignmentLines, engagementLines, externalParticipantRows, linkableDevices, openableWorks, parseWork, sendStatus } from "../src/dashboard/web/operators-admin.mjs";
+import { readFileSync } from "node:fs";
+import { GENERAL_WORK, askReason, assignmentInputs, assignmentLines, engagementLines, externalParticipantRows, linkableDevices, openableWorks, parseWork, sendStatus, standingTextState } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const now = 1_000_000;
@@ -109,6 +110,72 @@ test("an engagement lists its newest assignments with where each stands", () => 
   assert.deepEqual(assignmentLines(null, "e1", words), []);
   for (const state of ["awaiting_approval", "queued", "sent", "declined", "expired", "refused"]) {
     for (const said of [words, stringsFor("ko")]) assert.ok(said.externalSendStates[state] && said.externalAskResults[state], state);
+  }
+});
+
+test("a participant says whether text-only questions go out without asking, and what can be done", () => {
+  const at = Date.parse("2027-01-10T00:00:00Z");
+  const show = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 10);
+  const setting = { enabled: true, expires_at: "2027-01-12T00:00:00Z", daily_limit: 10, used_24h: 3 };
+  const row = (standing_text) => externalParticipantRows([{ ...participants[0], revoked_at: null, device: null, standing_text }], [], [], at / 1000)[0];
+  assert.equal(row(undefined).standingText, null);
+  for (const words of [stringsFor("en"), stringsFor("ko")]) {
+    const said = words.externalStanding;
+    const state = (standing, options = {}, change = {}) => standingTextState({ ...row(standing), ...change }, { canEnable: true, ...options }, words, show);
+    assert.deepEqual(state(setting), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: true });
+    assert.deepEqual(state(null), { text: said.off, on: false, canEnd: false, canSet: true });
+    assert.deepEqual(state({ ...setting, enabled: false }), { text: said.off, on: false, canEnd: false, canSet: true });
+    // The host's clock decides: past its end by this browser's clock, one the
+    // server calls on is still on and can be turned off, and the other way round.
+    const past = "2001-01-09T00:00:00Z", ahead = "2999-01-09T00:00:00Z";
+    assert.deepEqual(state({ ...setting, expires_at: past }), { text: said.on("2001-01-09", 3, 10), on: true, canEnd: true, canSet: true });
+    assert.deepEqual(state({ ...setting, enabled: false, expires_at: ahead }), { text: said.off, on: false, canEnd: false, canSet: true });
+    // Unreadable is not "off", and can still be turned off.
+    assert.deepEqual(state(null, { unavailable: true }), { text: said.unavailable, on: false, canEnd: true, canSet: false });
+    // The token, and a participant whose device is gone, can only turn it off.
+    assert.deepEqual(state(setting, { canEnable: false }), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: false });
+    assert.deepEqual(state(setting, {}, { state: "device_removed" }), { text: said.on("2027-01-12", 3, 10), on: true, canEnd: true, canSet: false });
+  }
+});
+
+test("a request says it went without asking, or why the text check asked", () => {
+  const en = stringsFor("en"), ko = stringsFor("ko");
+  const row = { engagement_id: "e1", created_at: 1, state: "sent", request_id: "r", approval_request_id: "a", payload: { type: "assignment", objective: "job" } };
+  assert.deepEqual(assignmentLines([{ ...row, unasked: true }], "e1", en), ["job — sent without asking you"]);
+  // Not on its way yet: not called sent.
+  assert.deepEqual(assignmentLines([{ ...row, unasked: true, request_id: null }], "e1", en), ["job — queued, not sent yet"]);
+  const waiting = { ...row, state: "awaiting_approval" };
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: ["secret", "email"] }], "e1", en),
+    ["job — waiting for your approval in Home (it looks like it has a password, key or token; an email address or account)"]);
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: ["check_failed"] }], "e1", ko), ["job — 홈에서 승인 대기 (글을 검사하지 못함)"]);
+  assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: [] }], "e1", en), ["job — waiting for your approval in Home"]);
+  // A kind this page does not know, even one named like an object's own.
+  assert.equal(askReason(["constructor", "later_kind"], en), "it looks like it has something the text check stops");
+});
+
+test("the page names every kind the text check finds and says its limits in its own words", () => {
+  const source = readFileSync(new URL("../src/external_text_check.rs", import.meta.url), "utf8");
+  const limits = source.match(/pub const LIMITS: &str = "([^"]*)"/)[1].replace(/\\\n\s*/g, "");
+  assert.equal(stringsFor("en").externalStanding.limits, limits);
+  const kinds = [...source.matchAll(/^\s+Self::(\w+) => "([^"]*)",$/gm)];
+  assert.equal(kinds.length, 11);
+  const key = (name) => name.replace(/(?!^)[A-Z]/g, (c) => `_${c}`).toLowerCase();
+  assert.deepEqual(stringsFor("en").externalFindingKinds, Object.fromEntries(kinds.map(([, name, label]) => [key(name), label])));
+  assert.deepEqual(Object.keys(stringsFor("ko").externalFindingKinds).sort(), kinds.map(([, name]) => key(name)).sort());
+});
+
+test("the standing setting is not said to stop, hold or guarantee more than it does", () => {
+  const en = stringsFor("en").externalStanding, ko = stringsFor("ko").externalStanding;
+  assert.match(en.turnedOff, /identical to a request you approved/);
+  assert.match(ko.turnedOff, /전에 승인한 요청과 내용이 똑같은 텍스트만 있는 질문/);
+  assert.match(en.covers, /before you see it, and cannot be taken back/);
+  assert.match(ko.covers, /내가 보기 전에 나가고, 나간 글은 되돌릴 수 없습니다/);
+  assert.match(ko.limits, /알아내지 못합니다/);
+  // Only new text this setting sends is checked.
+  assert.match(en.check, /^Each new text this setting would send is checked.*identical to a request you approved before goes out without this check/);
+  assert.match(ko.check, /^이 설정으로 보낼 새 글은.*전에 승인한 요청과 내용이 똑같은 텍스트만 있는 질문은 .*검사 없이 나갑니다/);
+  for (const said of [en, ko]) {
+    assert.doesNotMatch(Object.values(said).map(String).join(" "), /\bsafe|안전|every request|모든 요청/i);
   }
 });
 
