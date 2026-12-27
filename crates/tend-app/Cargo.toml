@@ -29,11 +29,13 @@ httparse = "1"
 
 [target.'cfg(windows)'.dependencies]
 # The shell: event loop and window, WebView2, the notification-area icon,
-# toasts through the WinRT projection (safe calls), and HKCU registry.
+# toasts through the WinRT projection (safe calls), HKCU registry,
+# and the message box (safe, as the workspace forbids unsafe code).
 tao = "0.37.2"
 wry = "0.53"
 tray-icon = "0.21"
 winreg = "0.55"
+rfd = { version = "0.15", default-features = false }
 windows = { version = "0.61", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications"] }
 
 [lints]

@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tao::event::{Event, StartCause, WindowEvent};
@@ -32,8 +33,6 @@ use crate::Command;
 /// Light ink for the dimmed rooms and the working room.
 const INK: [u8; 3] = [0xE8, 0xE6, 0xE3];
 const OPEN_REQUEST: &str = "open-request";
-/// The tag of the one toast that says why Home did not open.
-const HOME_PROBLEM: &str = "home-problem";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 enum UserEvent {
@@ -210,35 +209,34 @@ fn answer(
 /// Home's height on a screen this tall. Windows places a new window up to a
 /// few steps down from the top, and the title bar and taskbar need room too.
 fn home_height(screen: Option<f64>) -> f64 {
-    screen.map_or(860.0, |screen| (screen - 200.0).clamp(400.0, 860.0))
+    screen.map_or(860.0, |screen| (screen - 200.0).clamp(240.0, 860.0))
 }
 
-/// Open Home, or say on screen why it did not open: this answers a click.
+/// Open Home, or say on screen why it did not open. This answers a click, so
+/// it is a message box: Windows can hold a notification back (do not disturb).
 fn open_home(
     target: &EventLoopWindowTarget<UserEvent>,
     home: &mut Option<Home>,
     item: Option<&str>,
-    toasts: &mut toast::Toasts,
-    events: &EventLoopProxy<UserEvent>,
 ) {
+    /// One message box at a time, however often the icon is clicked.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
     let Err(why) = try_open_home(target, home, item) else {
-        toasts.withdraw(HOME_PROBLEM);
         return;
     };
     log(&format!("home not opened: {why}"));
-    let events = events.clone();
-    let shown = toasts.show(
-        HOME_PROBLEM,
-        "Home did not open",
-        &why,
-        identity::DISPLAY_NAME,
-        move || {
-            let _ = events.send_event(UserEvent::Open(None));
-        },
-    );
-    if let Err(error) = shown {
-        log(&format!("toast failed {HOME_PROBLEM}: {error}"));
+    if SHOWN.swap(true, Ordering::SeqCst) {
+        return;
     }
+    // On its own thread: the box waits for its button, the tray must not.
+    std::thread::spawn(move || {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(identity::DISPLAY_NAME)
+            .set_description(format!("Home did not open: {why}"))
+            .show();
+        SHOWN.store(false, Ordering::SeqCst);
+    });
 }
 
 #[allow(clippy::too_many_lines)] // one builder chain
@@ -410,23 +408,17 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
                     .build()
                     .ok();
                 if let Some(item) = pending_open.take() {
-                    open_home(
-                        target,
-                        &mut home,
-                        item.as_deref(),
-                        &mut toasts,
-                        &proxy_events,
-                    );
+                    open_home(target, &mut home, item.as_deref());
                 }
             }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            })) => open_home(target, &mut home, None, &mut toasts, &proxy_events),
+            })) => open_home(target, &mut home, None),
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id == open_item.id() {
-                    open_home(target, &mut home, None, &mut toasts, &proxy_events);
+                    open_home(target, &mut home, None);
                 } else if event.id == autostart_item.id() {
                     let on = autostart_item.is_checked();
                     if let Err(error) = autostart::set(&exe, on) {
@@ -440,13 +432,7 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
                 }
             }
             Event::UserEvent(UserEvent::Open(item)) => {
-                open_home(
-                    target,
-                    &mut home,
-                    item.as_deref(),
-                    &mut toasts,
-                    &proxy_events,
-                );
+                open_home(target, &mut home, item.as_deref());
             }
             Event::UserEvent(UserEvent::Poll(report)) => {
                 if let Some(tray) = &tray {
