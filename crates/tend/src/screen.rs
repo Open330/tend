@@ -981,7 +981,7 @@ working = ['CUSTOM-SPINNER']
             .skip(1)
             .map(|s| s.split_once('\n').unwrap())
             .collect();
-        assert_eq!(screens.len(), 40);
+        assert_eq!(screens.len(), 42);
         for (name, screen) in screens {
             let screen = prepare_capture(screen, 40);
             assert_eq!(
@@ -1037,6 +1037,7 @@ working = ['CUSTOM-SPINNER']
             "  Would you like to proceed?\n  1. Yes\n  2. No\n  Esc to cancel",
             "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Answered: Yes",
             "  Ask · Database\n  Which one?\n  1. Postgres\n  2. SQLite\n  esc to cancel",
+            "  Ask · Database\n  Which one?\n  1. Postgres\n  2. SQLite\n  > Press enter to select\n  esc to cancel",
         ] {
             assert_ne!(claude.classify(said), Some(ScreenState::Blocked), "{said}");
             let resting = format!("{said}\n────────\n❯ \n────────\n  ? for shortcuts");

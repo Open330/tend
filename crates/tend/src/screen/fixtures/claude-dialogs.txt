@@ -995,3 +995,47 @@ Review your answers
 ❯ 1. Submit answers
   2. Cancel
 
+=== 2.1.358 w110 next twoquestions
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   ~/shop
+
+❯ twoquestions now
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Database ✔   Checks   Submit
+
+  Which checks should run?
+    1. [ ] Unit
+           Fast
+    2. [ ] End to end
+           Slow
+    3. [ ] Type something else
+  ❯    Next
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+
+=== 2.1.335 w110 next twoquestions
+
+ ▐▛███▛█   Claude Code v2.1.335
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/shop
+
+❯ twoquestions now
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Database  ☐ Checks  ✔ Submit  →
+
+Which checks should run?
+
+  1. [ ] Unit
+         Fast
+  2. [ ] End to end
+         Slow
+  3. [ ] Type something
+❯    Submit
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

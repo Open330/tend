@@ -21,5 +21,7 @@ for s in w110 w44; do
   key $s:runbash Down; cap $s runbash
   key $s:migrate Down; cap $s migrate
   key $s:twoquestions Enter; cap $s twoquestions
+  for _ in 1 2 3; do key $s:twoquestions Down; done; cap $s twoquestions
+  for _ in 1 2 3; do key $s:twoquestions Up; done
   key $s:twoquestions Enter; key $s:twoquestions Right; cap $s twoquestions
 done

@@ -37,7 +37,8 @@ blocked = [
   # A question with choices, one or several: its header, the choices with the
   # cursor on one, and the hint last. "Ask · Topic" or "Ask  Topic  Submit"
   # (2.1.358); "☐ Topic" or "←  ☐ Topic  ✔ Submit  →" (2.1.335).
-  '(?m)^[ \t]*(?:Ask(?:[ \t]+·|[ \t]{2,})|(?:←[ \t]*)?[☐☒✔][ \t])[^\n]*\n(?:[^\n]*\n){1,36}?[ \t]*(?:[❯›>][ \t]*1\.[ \t][^\n]*\n|1\.[ \t][^\n]*\n(?:[^\n]*\n){0,30}?[ \t]*[❯›>][ \t]*\S[^\n]*\n)(?:[^\n]*\n){0,36}?(?:[^\n]*·)?[ \t]*[Ee]sc\s+to\s+cancel[ \t]*\s*\z',
+  # After choices that toggle, the cursor can be on "Next" or "Submit".
+  '(?m)^[ \t]*(?:Ask(?:[ \t]+·|[ \t]{2,})|(?:←[ \t]*)?[☐☒✔][ \t])[^\n]*\n(?:[^\n]*\n){1,36}?[ \t]*(?:[❯›>][ \t]*1\.[ \t][^\n]*\n|1\.[ \t][^\n]*\n(?:[^\n]*\n){0,30}?[ \t]*[❯›>][ \t]*(?:[2-9]\.[ \t][^\n]*|Next|Submit)[ \t]*\n)(?:[^\n]*\n){0,36}?(?:[^\n]*·)?[ \t]*[Ee]sc\s+to\s+cancel[ \t]*\s*\z',
   # 2.1.335 shows no hint under the last step of several questions.
   '(?m)^[ \t]*←[^✔]{1,300}✔\s+Submit\b[^\n]*\n(?:[^\n]*\n){1,36}?[ \t]*(?:❯[ \t]*1\.[ \t]*Submit answers[ \t]*\n[ \t]*2|1\.[ \t]*Submit answers[ \t]*\n[ \t]*❯[ \t]*2)\.[ \t]*Cancel\s*\z',
 ]
