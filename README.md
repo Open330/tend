@@ -2,12 +2,9 @@
 
 <img src="assets/logo.svg" alt="Tend logo" width="300" />
 
-**Start a task, see when it needs you, review the changes.**
-
-Tend starts coding agents (Claude Code, Codex, Antigravity CLI, opencode) on
-your own machines and follows the ones you already run, Copilot CLI
-included, without changing them. Give an agent a task in a project folder;
-Tend tells you when it needs you and takes you back to it.
+**You run several coding agents in tmux, and one has been waiting for your
+answer while you looked at another.** Tend tells you which one stopped and
+takes you to its pane.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -20,11 +17,61 @@ Tend tells you when it needs you and takes you back to it.
 
 ---
 
-> [!NOTE]
-> **Muxa is now Tend.** Coming from Muxa? Move your install over with
-> `scripts/migrate-from-muxa.py`. See [docs/MIGRATING_FROM_MUXA.md](docs/MIGRATING_FROM_MUXA.md).
+<div align="center">
+  <img src="docs/first-look.gif" alt="In tmux, `tend status` reports one agent in Your turn; `tend go` opens the window where Claude Code asks whether to drop a column, and answering lets it finish" width="860" />
+  <br />
+  <sub>Ten seconds, not sped up: real Claude Code and Tend, a sample project, canned model replies (<a href="scripts/first-look">how it was recorded</a>).</sub>
+</div>
 
 ## Get started
+
+You need tmux 3.x and an agent CLI you already use in it, such as Claude Code
+or Codex.
+
+**1. Install** (macOS or Linux, no Rust, no root)
+
+```bash
+brew install open330/tap/tend
+```
+
+Without Homebrew:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
+```
+
+It checks the release's SHA-256 and prints the line to add if `~/.local/bin`
+is not on your `PATH`.
+
+**2. See your agents**
+
+```bash
+tend status
+```
+
+The first run starts Tend's daemon and finds the Claude Code and Codex you
+started yourself. Nothing in your tmux is renamed or restarted, and no
+settings change.
+
+**3. Go to the one waiting for you**
+
+```bash
+tend go
+```
+
+`tend watch` keeps all of them on one screen. `tend new "Fix the login
+timeout"` starts a task in the current checkout.
+
+Without hooks Tend reads the agents' screens, so a new version of an agent
+can show a question Tend does not recognize yet. `tend init --component
+claude-hooks,codex-hooks` connects their hooks, which report questions
+directly; it shows every change and backs up the files first.
+
+To look around without installing or calling an agent, run
+[the tour](docs/INSTALL.md#try-before-installing). Windows and building from
+source: [More install options](#more-install-options). Your phone:
+[Tend on your phone](#tend-on-your-phone). Coming from Muxa, Tend's old name:
+[docs/MIGRATING_FROM_MUXA.md](docs/MIGRATING_FROM_MUXA.md).
 
 ### Tend for Mac
 
@@ -33,7 +80,8 @@ brew install --cask open330/tap/tend-app
 ```
 
 Open Tend and choose **Start task**. Describe what needs to get done,
-pick a project folder and an installed agent, then press **Start**. The agent starts with its own permission prompts; each one
+pick a project folder and an installed agent, then press **Start**. The agent
+starts with its own permission prompts; each one
 shows on Home as a card you answer with **Allow once** or **Deny**. Tick
 **Run unattended** only for a project where you want the agent to act
 without asking (Tend remembers it per project). Anything Start still needs
@@ -53,36 +101,21 @@ Guide (Help › Welcome Guide…) is there when you want a tour.
   <sub>▶ <a href="docs/demo-video/tend-demo.mp4">Watch the 70-second demo</a> — Tend for Mac, then iPhone and iPad (<a href="docs/demo-video/tend-demo-ko.mp4">한국어 자막</a>).</sub>
 </div>
 
-### Or from the terminal
-
-```bash
-brew install open330/tap/tend
-tend watch                      # watch existing agents
-tend new "Fix the login timeout" # start a task in the current checkout
-tend attend                     # jump to the agent waiting for your answer
-```
+### More from the terminal
 
 `tend` opens watch directly when agents are already tracked. Otherwise,
-choose **Start task**, view existing terminals, or try the demo. First-time
-setup previews and backs up hook and tmux changes. Cancelling setup also
-cancels the launch. The agent keeps its own permission prompts and Tend
-opens its pane when a first-run or trust question needs an answer.
-Already working in tmux? `tend watch` and `tend status` start Tend's
-daemon on first use and pick up the Claude Code and Codex you started
-yourself, with no setup: their questions reach Your turn and `tend go`
-takes you to the pane. Nothing in your tmux is renamed or restarted.
-`tend init --component claude-hooks,codex-hooks` (shown before it is
-applied) adds their hooks for richer detail.
-Run `tend --help --all` for the full command list. MCP is optional. The
-terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
-rmux on Windows 11; see [Platforms](#platforms).
+choose **Start task**, view existing terminals, or try the demo. Starting a
+task for the first time previews and backs up hook and tmux changes;
+cancelling setup also cancels the launch. The agent keeps its own permission
+prompts and Tend opens its pane when a first-run or trust question needs an
+answer. `tend attend --cycle` goes through every agent that needs you. Run
+`tend --help --all` for the full command list. MCP is optional. Tend also
+works with herdr on macOS or Linux, and with rmux on Windows 11; see
+[Platforms](#platforms).
 
 `tend onboard --quick` is a three-step practice run: open watch, inspect the
 agents' states, and jump to the one waiting on you. It makes no agent API
 calls and removes its private sandbox on exit.
-
-Linux, Windows and building from source: [More install options](#more-install-options).
-Your phone: [Tend on your phone](#tend-on-your-phone).
 
 ## The words you need
 
@@ -176,10 +209,10 @@ See [docs/INSTALL.md](docs/INSTALL.md#tend-for-mac).
 ### Linux
 
 The same Homebrew formula works with Homebrew on Linux (arm64 and x86_64).
-Without Homebrew, unpack a release archive from the
-[Releases page](https://github.com/Open330/tend/releases), put `tend` and
-`tendd` on your `PATH`, and run `tend init`, which can also install a systemd
-user unit for `tendd`.
+Without Homebrew, use the install script [above](#get-started): it puts the
+release's `tend` and `tendd` in `~/.local/bin`. The releases need glibc, so
+Alpine has to build from source. `tend init` can also install a systemd user
+unit for `tendd`.
 
 ### Windows
 
@@ -200,13 +233,7 @@ Until that release, build from source on Windows as that page describes.
 
 ### From source
 
-The one-shot installer builds from source (requires Rust 1.89+):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
-```
-
-Or by hand:
+Requires Rust 1.89+:
 
 ```bash
 git clone https://github.com/Open330/tend.git
