@@ -3853,6 +3853,42 @@ async fn an_assignment_of_several_lines_is_sent_as_written() {
     assert_eq!(view["acceptance_criteria"], json!([criterion]));
 }
 
+/// A retry of a proposal already on record gets that receipt, also when its
+/// assignment would no longer be accepted as a new one.
+#[tokio::test]
+async fn a_retry_is_not_checked_again_for_sending() {
+    let env = env().await;
+    let (dots, _) = env.participant("dots");
+    let (muse, _) = env.participant("muse");
+    let engagement = env.engage(&dots, "local", WORK, InputLevel::Excerpts);
+    let payload = |criteria: &[&str]| Payload::Assignment {
+        objective: "Pick one".into(),
+        acceptance_criteria: criteria.iter().map(|&c| c.to_owned()).collect(),
+        basis_revision: None,
+        inputs: Vec::new(),
+        brief: None,
+    };
+    let (good, unsendable) = (payload(&["One pick"]), payload(&["One pick", "One pick"]));
+    let relay = env.relay();
+    let me = agent(None);
+    let id = || Some(uuid::Uuid::new_v4().to_string());
+    let bound = |payload, id| relay.propose(&me, &engagement, "dots", payload, id);
+    let unbound =
+        |payload, id| relay.propose_open_engagement(&me, &muse, "muse", (WS, WORK), payload, id);
+
+    let known = id();
+    let first = bound(good.clone(), known.clone()).await.unwrap();
+    let again = bound(unsendable.clone(), known).await.unwrap();
+    assert_eq!(first["outbound_id"], again["outbound_id"]);
+    assert!(bound(unsendable.clone(), id()).await.is_err());
+
+    let known = id();
+    let first = unbound(good, known.clone()).await.unwrap();
+    let again = unbound(unsendable.clone(), known).await.unwrap();
+    assert_eq!(first["outbound_id"], again["outbound_id"]);
+    assert!(unbound(unsendable, id()).await.is_err());
+}
+
 /// The contract of a text without line breaks is the text itself, spaces
 /// included: recovery matches it against what an older version committed.
 #[test]

@@ -380,9 +380,14 @@ impl Payload {
                 "the payload is {size} bytes; P1 sends at most {MAX_PAYLOAD_BYTES} (no uploads yet)"
             ));
         }
-        // What the mailbox would refuse at the send is refused now, before the
-        // owner is asked. A row id is always this long.
+        Ok(())
+    }
+
+    /// Refuse now, before the owner is asked, what the mailbox would refuse at
+    /// the send. For a new proposal only: a retry gets its first receipt.
+    fn sendable(&self) -> Result<(), String> {
         if let Self::Assignment { .. } = self {
+            // A row id is always this long.
             self.contract(&format!("xo_{}", uuid::Uuid::nil().simple()))?;
         }
         Ok(())
@@ -1126,6 +1131,7 @@ impl Relay {
                 ));
             }
         }
+        payload.sendable()?;
         if let Payload::Answer { request_id, .. } = &payload {
             let request = self
                 .collaboration
@@ -1422,6 +1428,14 @@ impl Relay {
                     "already waiting for the owner to open an engagement in the decision queue",
                 ));
             }
+        }
+        // One on record under this dispatch id is returned at the insert below.
+        let on_record = match dispatch_id.as_deref() {
+            Some(id) => self.store.by_dispatch(participant_id, id),
+            None => Ok(None),
+        };
+        if on_record.map_err(|e| e.to_string())?.is_none() {
+            payload.sendable()?;
         }
         let at = now_unix();
         let mut row = Row {
