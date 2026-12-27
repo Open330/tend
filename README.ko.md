@@ -2,12 +2,9 @@
 
 <img src="assets/logo.svg" alt="Tend 로고" width="300" />
 
-**작업을 맡기고, 나를 부르면 답하고, 바뀐 내용을 확인합니다.**
-
-Tend는 코딩 에이전트(Claude Code, Codex, Antigravity CLI, opencode)를 내
-컴퓨터에서 시작하고, 이미 돌리고 있는 에이전트도 Copilot CLI까지 바꾸지 않고
-따라갑니다. 프로젝트 폴더에서 에이전트에게 작업을 맡기면, 에이전트가 나를
-필요로 할 때 알려 주고 그 자리로 데려다 줍니다.
+**tmux에서 코딩 에이전트를 여러 개 돌리다 보면, 다른 창을 보는 사이 하나가 내
+답을 기다리며 멈춰 있습니다.** Tend는 어느 것이 멈췄는지 알려 주고 그 pane으로
+데려다줍니다.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -20,11 +17,62 @@ Tend는 코딩 에이전트(Claude Code, Codex, Antigravity CLI, opencode)를 �
 
 ---
 
-> [!NOTE]
-> **Muxa의 새 이름은 Tend입니다.** Muxa를 쓰고 있었다면 `scripts/migrate-from-muxa.py`로 옮겨 오세요.
-> [docs/MIGRATING_FROM_MUXA.ko.md](docs/MIGRATING_FROM_MUXA.ko.md)를 참고하세요.
+<div align="center">
+  <img src="docs/first-look.gif" alt="tmux에서 tend status가 내 차례인 에이전트 하나를 알려 주고, tend go가 열 삭제 여부를 묻는 Claude Code 창을 엽니다. 답하면 작업이 끝납니다" width="860" />
+  <br />
+  <sub>빠르게 돌리지 않은 10초입니다. Claude Code와 Tend는 실제 프로그램이고, 프로젝트는 시험용이며 모델의 답은 미리 정해 둔 것입니다(<a href="scripts/first-look">녹화 방법</a>).</sub>
+</div>
 
 ## 시작하기
+
+tmux 3.x와, 그 안에서 이미 쓰고 있는 에이전트 CLI(Claude Code, Codex 등)가
+필요합니다.
+
+**1. 설치** (macOS, Linux. Rust와 root 권한은 필요 없습니다)
+
+```bash
+brew install open330/tap/tend
+```
+
+Homebrew가 없다면:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
+```
+
+릴리스의 SHA-256을 확인하고, `~/.local/bin`이 `PATH`에 없으면 추가할 줄을
+알려 줍니다.
+
+**2. 에이전트 보기**
+
+```bash
+tend status
+```
+
+처음 실행하면 Tend 데몬을 시작하고, 직접 실행해 둔 Claude Code와 Codex를
+찾아냅니다. tmux의 이름을 바꾸거나 프로그램을 다시 시작하지 않고, 설정도 바꾸지
+않습니다.
+
+**3. 나를 기다리는 에이전트로 이동**
+
+```bash
+tend go
+```
+
+`tend watch`는 모든 에이전트를 한 화면에 계속 보여 줍니다. `tend new "로그인 시간
+초과 문제 수정"`은 현재 체크아웃에서 작업을 시작합니다.
+
+훅이 없으면 Tend는 에이전트의 화면을 읽습니다. 그래서 에이전트가 새 버전에서 질문
+화면을 바꾸면 알아보지 못할 수 있습니다. `tend init --component
+claude-hooks,codex-hooks`로 훅을 연결하면 에이전트가 질문을 직접 알립니다. 적용
+전에 바뀔 내용을 모두 보여 주고 파일을 백업합니다.
+
+설치하거나 에이전트를 호출하지 않고 둘러보려면
+[체험](docs/INSTALL.ko.md#설치-전-체험)을 실행하세요. Windows와 소스 빌드는
+[다른 설치 방법](#다른-설치-방법)에, 휴대폰은
+[휴대폰에서 쓰기](#휴대폰에서-쓰기)에 있습니다. Tend의 옛 이름인 Muxa를 쓰고
+있었다면 [docs/MIGRATING_FROM_MUXA.ko.md](docs/MIGRATING_FROM_MUXA.ko.md)를
+참고하세요.
 
 ### Mac용 Tend
 
@@ -52,35 +100,20 @@ tmux`), 에이전트 CLI, 로그인, 폴더 신뢰. 고치는 동안 적어 둔 
   <sub>▶ <a href="docs/demo-video/tend-demo-ko.mp4">70초 데모 영상 보기</a>: Mac용 Tend, 그리고 iPhone과 iPad (<a href="docs/demo-video/tend-demo.mp4">English captions</a>)</sub>
 </div>
 
-### 터미널에서 시작하기
-
-```bash
-brew install open330/tap/tend
-tend watch                                 # 실행 중인 에이전트 보기
-tend new "로그인 시간 초과 문제 수정"      # 현재 체크아웃에서 작업 시작
-tend attend                                # 응답을 기다리는 에이전트로 이동
-```
+### 터미널에서 더 하기
 
 `tend`는 추적 중인 에이전트가 있으면 바로 watch를 엽니다. 처음에는 **작업 시작**을
-선택하거나 기존 터미널을 보거나 데모를 체험할 수 있습니다. 처음 설정할 때는 훅과
-tmux 변경 사항을 미리 보여주고 백업합니다. 설정을 취소하면 작업도 시작하지 않습니다.
-에이전트는 자체 권한 확인을 그대로 묻습니다. 첫 실행이나 폴더 신뢰 질문에 답해야
-하면 Tend가 이 터미널에서 해당 페인을 엽니다. 이미 tmux에서 일하고 있다면
-`tend watch`나 `tend status`가 처음 실행될 때 Tend 데몬을 시작하고, 직접 실행한
-Claude Code와 Codex를 설정 없이 찾아냅니다. 이들의 질문은 내 차례에 나타나고
-`tend go`로 해당 페인으로 이동합니다. tmux의 이름을 바꾸거나 프로그램을 다시
-시작하지 않습니다. 훅까지 연결하려면 `tend init --component claude-hooks,codex-hooks`를
-실행합니다(적용 전에 변경 내용을 보여줍니다). 전체 명령 목록은 `tend --help --all`로
-확인할 수 있습니다. 터미널 도구를 쓰려면
-macOS와 Linux에서는 tmux 3.x(또는 herdr)가, Windows 11에서는 rmux가 필요합니다.
-[플랫폼](#플랫폼)을 참고하세요.
+선택하거나 기존 터미널을 보거나 데모를 체험할 수 있습니다. 작업을 처음 시작할 때는
+훅과 tmux 변경 사항을 미리 보여주고 백업합니다. 설정을 취소하면 작업도 시작하지
+않습니다. 에이전트는 자체 권한 확인을 그대로 묻습니다. 첫 실행이나 폴더 신뢰
+질문에 답해야 하면 Tend가 이 터미널에서 해당 페인을 엽니다. `tend attend --cycle`은
+나를 기다리는 에이전트를 차례로 돕니다. 전체 명령 목록은 `tend --help --all`로
+확인할 수 있습니다. macOS와 Linux에서는 herdr에서도, Windows 11에서는 rmux에서
+동작합니다. [플랫폼](#플랫폼)을 참고하세요.
 
 `tend onboard --quick --lang ko`는 연습용 에이전트로 **watch 열기 → 상태 확인 →
 기다리는 에이전트로 이동**을 3단계로 해 보는 체험입니다. 실제 에이전트/API를
 호출하지 않고, 끝나면 sandbox를 지웁니다.
-
-Linux, Windows, 소스 빌드는 [다른 설치 방법](#다른-설치-방법)에, 휴대폰은
-[휴대폰에서 쓰기](#휴대폰에서-쓰기)에 정리했습니다.
 
 ## 알아 둘 말
 
@@ -170,8 +203,9 @@ formula 없이도 동작합니다. CLI를 `PATH`에 두려면 `brew install open
 ### Linux
 
 같은 Homebrew formula를 Linux용 Homebrew(arm64, x86_64)에서도 쓸 수 있습니다.
-Homebrew 없이 설치하려면 [Releases 페이지](https://github.com/Open330/tend/releases)에서
-릴리스 아카이브를 받아 `tend`와 `tendd`를 `PATH`에 두고 `tend init`을 실행합니다.
+Homebrew 없이 설치하려면 [위의](#시작하기) 설치 스크립트를 쓰세요. 릴리스의 `tend`와
+`tendd`를 `~/.local/bin`에 둡니다. 릴리스에는 glibc가 필요해서 Alpine에서는 소스로
+빌드해야 합니다.
 `tend init`은 `tendd`용 systemd user unit도 설치할 수 있습니다.
 
 ### Windows
@@ -194,13 +228,7 @@ Windows가 시작할 때 tend-app을 실행하도록 등록합니다. 다시 실
 
 ### 소스에서 설치
 
-원샷 설치 스크립트는 소스에서 빌드합니다(Rust 1.89 이상 필요).
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/install.sh | sh
-```
-
-직접 설치하려면 다음과 같이 합니다.
+Rust 1.89 이상이 필요합니다.
 
 ```bash
 git clone https://github.com/Open330/tend.git

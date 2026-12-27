@@ -161,11 +161,17 @@ asks to trust them and needs a restart). For these panes:
   `2.1.335` (`claude/versions/2.1.335`); a version-named foreground command
   is walked like a wrapper and its `claude` child found. npm Codex shows as
   `node` and is found the same way.
-- **The bundled `claude` manifest** reads Claude's permission prompt
-  (`Do you want to …?` / `1. Yes` / `Esc to cancel` last on screen) as
+- **The bundled `claude` manifest** reads Claude's permission prompt, a
+  question with choices, and a finished plan, each last on screen, as
   `blocked`, and the composer with its mode footer as `working`
   (`esc to interrupt`) or `idle`, so an answered question leaves Your turn
   even when the composer holds a suggestion.
+
+Claude rewords these dialogs between versions. The rules are tested on real
+screens of 2.1.335 and 2.1.358 at two widths
+(`crates/tend/src/screen/fixtures/claude-dialogs.txt`);
+`scripts/first-look/capture-dialogs.sh` prints them for another version. A
+dialog taller than the 40 lines read is not recognized.
 
 `scripts/first-run-real/existing-tmux.sh` checks this with real providers in
 a private tmux: names, PIDs, tmux options and keys must be unchanged.
