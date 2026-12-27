@@ -635,6 +635,52 @@ async fn an_approval_for_a_revoked_engagement_is_not_sent() {
         .is_empty());
 }
 
+/// An unanswered card whose engagement expired or was revoked is taken back
+/// by the sweep, and only that one.
+#[tokio::test]
+async fn an_unanswered_card_goes_with_its_engagement() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let mut cards = Vec::new();
+    for _ in 0..3 {
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let (_, receipt) = env.assign(&engagement.id, json!([])).await;
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        cards.push((engagement.id, receipt));
+    }
+    env.external.expire_engagement(&cards[0].0, 7200);
+    env.external.revoke_engagement(&cards[1].0).unwrap();
+    env.relay().process_approvals().await;
+    for (n, (_, receipt)) in cards.iter().enumerate() {
+        let row = env
+            .state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let card = env
+            .state
+            .collaboration
+            .peek_for(
+                &relay_console(),
+                receipt["approval_request_id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        if n == 2 {
+            assert_eq!(row.state, State::AwaitingApproval);
+            assert!(!card.status.is_terminal(), "{card:?}");
+        } else {
+            assert_eq!(row.state, State::Refused, "card {n}");
+            assert_eq!(
+                row.note.as_deref(),
+                Some("the engagement is revoked or expired")
+            );
+            assert!(card.status.is_terminal(), "{card:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_card_not_from_the_relay_is_never_carried_out() {
     let env = env().await;

@@ -2746,6 +2746,48 @@ impl Relay {
         }
     }
 
+    /// Take back the unanswered card of a row whose engagement can no longer
+    /// carry it (revoked or expired): approving it could only fail. The card
+    /// goes first, so the row is never refused behind one the owner can still
+    /// answer; an answer that got in before leaves both to the next sweep.
+    async fn withdraw_dead_card(&self, row: &Row, approval_id: &str, blocked: &mut Blocked) {
+        // An unbound row's card is what opens its engagement.
+        if row.engagement_id.is_empty() {
+            return;
+        }
+        // An engagement that cannot be read now is no refusal.
+        let Err(SendFailure::Refused(reason)) = self.live_engagement(
+            &row.participant_id,
+            &row.participant_name,
+            &row.engagement_id,
+            match row.payload {
+                Payload::Answer { .. } => Action::Converse,
+                _ => Action::TextResult,
+            },
+            &row.workspace_id,
+            &row.work_id,
+        ) else {
+            return;
+        };
+        match self
+            .collaboration
+            .cancel_for(&outbound_sender(), approval_id)
+            .await
+        {
+            Ok(_) => {}
+            Err(collaboration::CollaborationError::AlreadyTerminal(_)) => return,
+            Err(error) => {
+                tracing::warn!(%error, row = %row.id, "withdrawing a dead engagement's approval card failed; leaving the row for the next sweep");
+                return;
+            }
+        }
+        if self.refuse_awaiting(row, &reason, blocked) {
+            let mut done = row.clone();
+            done.state = State::Refused;
+            self.audit(&done, "relay", "card_withdrawn").await;
+        }
+    }
+
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
@@ -2850,7 +2892,10 @@ impl Relay {
                     );
                     blocked.hold(&row.engagement_id, "record a closed card", expired);
                 }
-                None => {}
+                None => {
+                    self.withdraw_dead_card(&row, approval_id, &mut blocked)
+                        .await;
+                }
             }
         }
     }

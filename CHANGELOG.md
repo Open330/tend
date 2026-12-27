@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Codex that asks you a question with choices reaches Your turn, with the question. With Tend's hooks it was shown as working, and without them as idle, so `tend status` said nothing needed you while Codex waited. The same goes for the notice about a newer model before a session starts. Checked on Codex 0.180.0.
 - An external participant (Muse, Dots) is told that text limits count bytes, and a text that is too long is refused with its size, the limit and what to do. A Korean answer over about 1,365 characters was within the length the tool gave and was refused without either. The limits are the same.
 - An external participant whose events have all aged out is told once to read its state again, not on every `ext_events` call.
+- The approval card of a send to an external participant goes away when its engagement expires or is revoked before you answer. It stayed on Home, though approving it could no longer send anything. `tend external outbound` shows the send as refused, with the reason.
+- `tend external engagements` says `expired` for an engagement past its end. It said `live`.
 
 ## [0.10.92] - 2026-12-27
 
