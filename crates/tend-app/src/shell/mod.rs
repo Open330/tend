@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tao::event::{Event, StartCause, WindowEvent};
@@ -205,30 +206,63 @@ fn answer(
     }
 }
 
-#[allow(clippy::too_many_lines)] // one builder chain
+/// Home's height on a screen this tall. Windows places a new window up to a
+/// few steps down from the top, and the title bar and taskbar need room too.
+fn home_height(screen: Option<f64>) -> f64 {
+    screen.map_or(860.0, |screen| (screen - 200.0).clamp(240.0, 860.0))
+}
+
+/// Open Home, or say on screen why it did not open. This answers a click, so
+/// it is a message box: Windows can hold a notification back (do not disturb).
 fn open_home(
     target: &EventLoopWindowTarget<UserEvent>,
     home: &mut Option<Home>,
     item: Option<&str>,
 ) {
+    /// One message box at a time, however often the icon is clicked.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    let Err(why) = try_open_home(target, home, item) else {
+        return;
+    };
+    log(&format!("home not opened: {why}"));
+    if SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // On its own thread: the box waits for its button, the tray must not.
+    std::thread::spawn(move || {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(identity::DISPLAY_NAME)
+            .set_description(format!("Home did not open: {why}"))
+            .show();
+        SHOWN.store(false, Ordering::SeqCst);
+    });
+}
+
+#[allow(clippy::too_many_lines)] // one builder chain
+fn try_open_home(
+    target: &EventLoopWindowTarget<UserEvent>,
+    home: &mut Option<Home>,
+    item: Option<&str>,
+) -> Result<(), String> {
     let url = home_url(item);
     if let Some(open) = home {
         let _ = open.webview.load_url(&url);
         open.window.set_minimized(false);
         open.window.set_focus();
         log(&format!("home focused {}", item.unwrap_or("")));
-        return;
+        return Ok(());
     }
-    let dashboard = match settings::load() {
-        Ok(dashboard) => dashboard,
-        Err(error) => {
-            log(&format!("home not opened: {error}"));
-            return;
-        }
-    };
-    let Ok(window) = WindowBuilder::new()
+    let dashboard = settings::load().map_err(|error| error.to_string())?;
+    let screen = target.primary_monitor().map(|monitor| {
+        monitor
+            .size()
+            .to_logical::<f64>(monitor.scale_factor())
+            .height
+    });
+    let window = WindowBuilder::new()
         .with_title(identity::DISPLAY_NAME)
-        .with_inner_size(tao::dpi::LogicalSize::new(520.0, 860.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(520.0, home_height(screen)))
         // The app icon on the taskbar: every room lit in its state colour,
         // the working room in paper, as tend.ico and the other platforms.
         .with_window_icon(
@@ -249,9 +283,7 @@ fn open_home(
             .ok(),
         )
         .build(target)
-    else {
-        return;
-    };
+        .map_err(|error| error.to_string())?;
     let addr = dashboard.addr;
     let jobs = spawn_workers(Arc::new(Client::new(dashboard)));
     let mut context = WebContext::new(Some(identity::state_dir().join("webview2")));
@@ -303,6 +335,7 @@ fn open_home(
             open_in_browser(&format!("http://{addr}/home"));
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines, clippy::option_option)] // one event loop
