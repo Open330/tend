@@ -578,8 +578,22 @@ async fn a_request_withheld_from_a_reused_window_is_reported_to_its_sender() {
 /// in it is refused at once: no pass of the waker has looked here.
 #[tokio::test]
 async fn a_request_waiting_on_a_pane_is_not_taken_in_the_pane_that_reuses_its_id() {
-    for recorded in [true, false] {
-        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    // Pages are read by SQL from a store on disk, and by the same rule.
+    let dir = tempfile::tempdir().unwrap();
+    for (n, (recorded, on_disk)) in [(true, true), (false, true), (true, false), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let store = if on_disk {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join(format!("{n}.sqlite3"))),
+                ..CollaborationOptions::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
         let sender_pane = pane("rmux:%4", "@4", None, None);
         let mut launching = pane("rmux:%5", "@5", None, None);
         if !recorded {
@@ -624,6 +638,13 @@ async fn a_request_waiting_on_a_pane_is_not_taken_in_the_pane_that_reuses_its_id
                 .is_empty());
             let page = store
                 .query_for(&stranger, mail, scope, &CollaborationQuery::default())
+                .await
+                .unwrap();
+            assert_eq!((page.requests.len(), page.total), (0, 0));
+            // One still launching has the very same pending id.
+            let launching = agent(&reused, &pending, WORKER);
+            let page = store
+                .query_for(&launching, mail, scope, &CollaborationQuery::default())
                 .await
                 .unwrap();
             assert_eq!((page.requests.len(), page.total), (0, 0));

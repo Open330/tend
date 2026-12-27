@@ -7,7 +7,8 @@
 //! here changes any state; it exists so the operator can see what tend has
 //! spawned and what is left behind.
 
-use super::{addresses, is_pending_session, LaunchPurpose, Participant, RequestStatus, RoomId};
+use super::undelivered::may_take;
+use super::{is_pending_session, LaunchPurpose, Participant, RequestStatus, RoomId};
 use crate::event::{AgentKind, AgentState};
 use crate::state::Agent;
 use serde::{Deserialize, Serialize};
@@ -113,7 +114,7 @@ pub fn idle_since(participant: &Participant, agents: &[Agent]) -> Option<OffsetD
 pub fn project<'a>(
     participants: &[Participant],
     idle_since: impl Fn(&Participant) -> Option<OffsetDateTime>,
-    requests: impl IntoIterator<Item = (&'a Participant, RequestStatus)> + Clone,
+    requests: impl IntoIterator<Item = (&'a Participant, OffsetDateTime, RequestStatus)> + Clone,
     recorded_grants: usize,
     idle_threshold_secs: u64,
     now: OffsetDateTime,
@@ -122,20 +123,19 @@ pub fn project<'a>(
         .iter()
         .filter(|p| p.launch_purpose == LaunchPurpose::Worker && !p.console)
         .map(|p| {
-            let (queued, claimed) =
-                requests
-                    .clone()
-                    .into_iter()
-                    .fold((0, 0), |(queued, claimed), (to, status)| {
-                        if !addresses(to, p) {
-                            return (queued, claimed);
-                        }
-                        match status {
-                            RequestStatus::Queued => (queued + 1, claimed),
-                            RequestStatus::Claimed => (queued, claimed + 1),
-                            _ => (queued, claimed),
-                        }
-                    });
+            let (queued, claimed) = requests.clone().into_iter().fold(
+                (0, 0),
+                |(queued, claimed), (to, made, status)| {
+                    if !may_take(to, made, p) {
+                        return (queued, claimed);
+                    }
+                    match status {
+                        RequestStatus::Queued => (queued + 1, claimed),
+                        RequestStatus::Claimed => (queued, claimed + 1),
+                        _ => (queued, claimed),
+                    }
+                },
+            );
             let observed_idle = (p.state == AgentState::Idle)
                 .then(|| idle_since(p))
                 .flatten()
@@ -225,10 +225,10 @@ impl super::CollaborationStore {
     ) -> WorkerInventory {
         let recorded_grants = self.purposes.read().await.len();
         let requests = self.requests.read().await;
-        let open: Vec<(&Participant, RequestStatus)> = requests
+        let open: Vec<(&Participant, OffsetDateTime, RequestStatus)> = requests
             .values()
             .filter(|r| matches!(r.status, RequestStatus::Queued | RequestStatus::Claimed))
-            .map(|r| (&r.to, r.status))
+            .map(|r| (&r.to, r.created_at, r.status))
             .collect();
         project(
             participants,
@@ -485,11 +485,11 @@ mod tests {
         let target = worker("%20", "w", "@1", AgentKind::Codex);
         let other = worker("%21", "x", "@1", AgentKind::Codex);
         let requests = [
-            (&target, RequestStatus::Queued),
-            (&target, RequestStatus::Queued),
-            (&target, RequestStatus::Claimed),
-            (&target, RequestStatus::Completed),
-            (&other, RequestStatus::Queued),
+            (&target, now(), RequestStatus::Queued),
+            (&target, now(), RequestStatus::Queued),
+            (&target, now(), RequestStatus::Claimed),
+            (&target, now(), RequestStatus::Completed),
+            (&other, now(), RequestStatus::Queued),
         ];
         let listed = project(
             std::slice::from_ref(&target),

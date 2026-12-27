@@ -18,7 +18,7 @@
 //! costs a full-context turn. If it then stays Idle, peer-interruption
 //! reconciliation raises `reply_overdue` (see `recovery.rs`) so the stall
 //! reaches the sender and, failing that, a human.
-use super::{addresses, CollaborationError, CollaborationStore, Participant, RequestStatus};
+use super::{CollaborationError, CollaborationStore, Participant, RequestStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;

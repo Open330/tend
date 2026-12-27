@@ -113,41 +113,44 @@ pub fn reply_reason(
 /// means a pane of a later server ([`CollaborationRequest::addressed_to`]).
 #[must_use]
 pub fn pending_pane_replaced(request: &CollaborationRequest, panes: &[PaneInfo]) -> bool {
-    waits_for_a_pane(request)
-        && pane_of(&request.to, panes)
-            .is_some_and(|pane| request.pane_on_another_server(pane.server_started_at))
+    waits_for_a_pane(&request.to)
+        && pane_of(&request.to, panes).is_some_and(|pane| {
+            on_another_server(&request.to, request.created_at, pane.server_started_at)
+        })
 }
 
-fn waits_for_a_pane(request: &CollaborationRequest) -> bool {
-    request
-        .to
-        .agent_session_id
-        .starts_with(PENDING_SESSION_PREFIX)
+fn waits_for_a_pane(to: &Participant) -> bool {
+    to.agent_session_id.starts_with(PENDING_SESSION_PREFIX)
 }
 
 impl CollaborationRequest {
-    /// Whether `caller` may take this request: [`super::addresses`], and for
-    /// one that waits for the agent starting in a pane, on the server that
-    /// pane was on. Judged from the two alone, so it holds before the waker
-    /// has looked.
+    /// Whether `caller` may take this request ([`may_take`]).
     #[must_use]
     pub fn addressed_to(&self, caller: &Participant) -> bool {
-        super::addresses(&self.to, caller)
-            && !(waits_for_a_pane(self) && self.pane_on_another_server(caller.server_started_at))
+        may_take(&self.to, self.created_at, caller)
     }
+}
 
-    /// Whether a pane with the id this request waits on, on a server that
-    /// started at `started`, is another pane than the one addressed.
-    ///
-    /// A request that recorded no start is from before that was recorded, or
-    /// from a backend that does not say. The first is judged by when it was
-    /// made; the second passes, since this wait lasts from a launch to the
-    /// agent's first hook and is all such a backend offers.
-    fn pane_on_another_server(&self, started: Option<i64>) -> bool {
-        match self.to.server_started_at {
-            Some(_) => started != self.to.server_started_at,
-            None => started.is_some_and(|at| at >= self.created_at.unix_timestamp()),
-        }
+/// Whether `caller` may take a request to `to` made at `made`:
+/// [`super::addresses`], and for one that waits for the agent starting in a
+/// pane, on the server that pane was on. Judged from these alone, so it holds
+/// before the waker has looked.
+pub(super) fn may_take(to: &Participant, made: OffsetDateTime, caller: &Participant) -> bool {
+    super::addresses(to, caller)
+        && !(waits_for_a_pane(to) && on_another_server(to, made, caller.server_started_at))
+}
+
+/// Whether a pane with the id `to` waits on, on a server that started at
+/// `started`, is another pane than the one addressed at `made`.
+///
+/// A recipient that recorded no start is from before that was recorded, or
+/// from a backend that does not say. The first is judged by when the request
+/// was made; the second passes, since this wait lasts from a launch to the
+/// agent's first hook and is all such a backend offers.
+fn on_another_server(to: &Participant, made: OffsetDateTime, started: Option<i64>) -> bool {
+    match to.server_started_at {
+        Some(_) => started != to.server_started_at,
+        None => started.is_some_and(|at| at >= made.unix_timestamp()),
     }
 }
 

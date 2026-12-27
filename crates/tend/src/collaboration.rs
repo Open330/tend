@@ -1170,6 +1170,7 @@ impl Participant {
     /// console to another window does not fork its identity.
     pub fn console(room: RoomId) -> Self {
         Self {
+            server_started_at: None,
             launch_purpose: LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,
@@ -1211,6 +1212,7 @@ impl Participant {
         let participant_id = participant_id.into();
         let engagement_id = engagement_id.into();
         Self {
+            server_started_at: None,
             launch_purpose: LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,
@@ -3395,26 +3397,37 @@ fn session_caller_clause(prefix: &str, caller: &Participant, values: &mut Vec<Va
     format!("({prefix}_socket IS ? AND {prefix}_agent_session_id = ? AND {prefix}_room_host = ?)")
 }
 
+/// A request waiting on a pane was sent under the server `caller`'s pane is
+/// on, as [`CollaborationRequest::addressed_to`] judges it.
+fn same_server_clause(caller: &Participant, values: &mut Vec<Value>) -> String {
+    let started = caller.server_started_at;
+    values.push(Value::Integer(started.map_or(i64::MIN, |at| {
+        at.saturating_add(1).saturating_mul(1_000_000_000)
+    })));
+    values.push(started.map_or(Value::Null, Value::Integer));
+    "CASE WHEN json_extract(payload, '$.to.server_started_at') IS NULL
+         THEN created_at_ns >= ?
+         ELSE json_extract(payload, '$.to.server_started_at') = ? END"
+        .to_string()
+}
+
 fn incoming_caller_clause(caller: &Participant, values: &mut Vec<Value>) -> String {
     let mut alternatives = vec![session_caller_clause("to", caller, values)];
+    if caller.agent_session_id.starts_with(PENDING_SESSION_PREFIX) {
+        // A pending id is made of the pane's: another agent launching in a
+        // pane that reuses the id has the same one.
+        let same = same_server_clause(caller, values);
+        return format!("({} AND {same})", alternatives.remove(0));
+    }
     if !caller.console && !is_pending_session(&caller.agent_session_id) {
-        alternatives.push(
-            "(to_agent_session_id LIKE 'pending-pane:%' AND to_pane = ? AND to_socket IS ?
-              AND to_room_host = ? AND to_room_socket IS ? AND to_room_window_id = ?
-              AND CASE WHEN json_extract(payload, '$.to.server_started_at') IS NULL
-                  THEN created_at_ns >= ?
-                  ELSE json_extract(payload, '$.to.server_started_at') = ? END)"
-                .to_string(),
-        );
         values.push(Value::Text(caller.pane.clone()));
         values.push(nullable_text(caller.socket.as_ref()));
         push_room_values(values, &caller.room);
-        // As `CollaborationRequest::addressed_to` reads it.
-        let started = caller.server_started_at;
-        values.push(Value::Integer(started.map_or(i64::MIN, |at| {
-            at.saturating_add(1).saturating_mul(1_000_000_000)
-        })));
-        values.push(started.map_or(Value::Null, Value::Integer));
+        let same = same_server_clause(caller, values);
+        alternatives.push(format!(
+            "(to_agent_session_id LIKE 'pending-pane:%' AND to_pane = ? AND to_socket IS ?
+              AND to_room_host = ? AND to_room_socket IS ? AND to_room_window_id = ? AND {same})"
+        ));
         if let Some(launch_id) = caller.verified_launch_id.as_deref() {
             alternatives.push(
                 "(to_agent_session_id = ? AND to_pane = ? AND to_socket IS ?
@@ -8503,6 +8516,14 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
         let Some(pane) = same_pane_seen_twice(&candidates) else {
             continue;
         };
+        // Last heard of before this server started: that session was in
+        // another pane that had the id, whatever its row still says.
+        if pane
+            .server_started_at
+            .is_some_and(|started| agent.last_activity_at.unix_timestamp() < started)
+        {
+            continue;
+        }
         let socket = pane.socket.clone().or(agent_socket);
         let participant = Participant {
             server_started_at: pane.server_started_at,

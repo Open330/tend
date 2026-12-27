@@ -224,7 +224,6 @@ impl Storage {
         let rows = statement
             .query_map([], |row| {
                 Ok(Participant {
-                    server_started_at: None,
                     id: row.get(0)?,
                     name: row.get(1)?,
                     kind: ParticipantKind::from_stored(&row.get::<_, String>(2)?),

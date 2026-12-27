@@ -1153,7 +1153,6 @@ impl External {
         }
         let at = now_unix();
         let participant = Participant {
-            server_started_at: None,
             id: new_id("external_"),
             name: clean_name(name),
             kind,
@@ -1215,7 +1214,6 @@ impl External {
             }
         }
         let participant = Participant {
-            server_started_at: None,
             id: new_id("external_"),
             name: clean_name(name),
             kind,

@@ -47,8 +47,7 @@ async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
         add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
         add_agent(&store, "%2", "worker", AgentKind::Codex).await;
         let scanned = [collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
-        let participants =
-            tend::collaboration::participants_from(&store.snapshot().await, &scanned);
+        let participants = worker_participants(&store.snapshot().await, &scanned);
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         authorize_test_workers(&mailbox, &participants).await;
         let find = |session: &str| {
@@ -92,6 +91,27 @@ async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
             assert_eq!(row.status, RequestStatus::Queued);
         }
     }
+}
+
+/// The server restarted before the scan while the registry still shows the
+/// old session idle: that session is not taken to be in the new pane.
+#[tokio::test]
+async fn a_session_last_heard_of_before_the_server_started_is_not_in_its_pane() {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
+    add_agent(&store, "%2", "worker", AgentKind::Codex).await;
+    let agents = store.snapshot().await;
+    let mut panes = [collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+    let in_panes = |panes: &[PaneInfo]| {
+        tend::collaboration::participants_from(&agents, panes)
+            .iter()
+            .any(|p| p.agent_session_id == "worker")
+    };
+    assert!(in_panes(&panes));
+    panes[1].server_started_at = None;
+    assert!(in_panes(&panes));
+    panes[1].server_started_at = Some(OffsetDateTime::now_utc().unix_timestamp() + 5);
+    assert!(!in_panes(&panes));
 }
 
 #[cfg(target_os = "linux")]
@@ -547,7 +567,20 @@ async fn nothing_is_handed_to_an_agent_in_a_window_that_only_reuses_the_id() {
         .unwrap();
 
     store.forget_agent("asked").await;
-    add_agent(&store, "%2", "stranger", AgentKind::Codex).await;
+    // Started in the new server, later than the request.
+    store
+        .apply(&AgentEvent::Started {
+            id: AgentId {
+                kind: AgentKind::Codex,
+                session_id: "stranger".into(),
+                surface: None,
+                pane: Some("%2".into()),
+                tmux_socket: Some("default".into()),
+                cwd: Some(TEST_REPO.into()),
+            },
+            at: OffsetDateTime::now_utc() + time::Duration::minutes(2),
+        })
+        .await;
     let mut new_pane = named(collaboration_pane("%2", "1"));
     new_pane.server_started_at = Some(OffsetDateTime::now_utc().unix_timestamp() + 60);
     let panes = vec![peer_pane, new_pane];

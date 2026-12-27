@@ -3,8 +3,8 @@
 //! mailbox/spawn locks before provider IO.
 use super::purpose::ProcessFence;
 use super::{
-    addresses, is_pending_session, CollaborationError, CollaborationStore, LaunchPurpose,
-    Participant, RequestStatus, RoomId,
+    is_pending_session, CollaborationError, CollaborationStore, LaunchPurpose, Participant,
+    RequestStatus, RoomId,
 };
 use crate::{tmux::PaneInfo, Agent, AgentKind, AgentState};
 use rusqlite::{params, Connection};

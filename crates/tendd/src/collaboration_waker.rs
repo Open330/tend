@@ -1813,6 +1813,12 @@ async fn send_idle_primary_pointer(
         &ready,
     ))
     .await;
+    let still_ready = match still_ready {
+        Ok(()) if !server_is_current(recipient, backends).await => {
+            Err(PointerHoldReason::OccupantChanged)
+        }
+        still => still,
+    };
     if let Err(reason) = still_ready {
         release_primary_pointer(collaboration, request, reserved_at).await;
         hold(reason).await;
@@ -2638,6 +2644,9 @@ pub(super) async fn send_collaboration_wake_holding(
     store: &tend::Store,
 ) -> Option<tend::prompt_delivery::Delivered> {
     let backend = text_backend(backends, &participant.pane)?;
+    if !server_is_current(participant, backends).await {
+        return None;
+    }
     // A peer delivery: the shared path holds the pane guard from the drain
     // check through Enter, and registers the prompt before typing so the
     // hook reporting it is stamped as from a peer rather than a person.

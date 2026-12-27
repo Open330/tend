@@ -113,6 +113,9 @@ pub fn sender_whereabouts(
         !p.console
             && !p.same_session(sender)
             && !p.same_session(&request.to)
+            // Not one still launching: its pending id stands for whoever
+            // starts in that pane, and the session is followed once it has.
+            && !super::is_pending_session(&p.agent_session_id)
             && !p
                 .agent_session_id
                 .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX)
@@ -786,6 +789,21 @@ mod tests {
         let mut read = store.get_for(&lead, &id).await.unwrap();
         store.observe_undelivered(&mut read);
         assert!(read.execution_observation.is_none());
+    }
+
+    /// A launch still pending in the sender's window is not its successor:
+    /// its id names the pane, not a session.
+    #[tokio::test]
+    async fn a_pending_launch_does_not_take_over_a_reply() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("lead-1", "%1", Some("codex"));
+        let id = replied(&store, &lead).await;
+        let request = row(&store, &id).await;
+        let pending = [participant("pending-pane:default:%1", "%1", Some("codex"))];
+        assert_eq!(
+            sender_whereabouts(&request, &pending, &[], &panes_since(&pending, Some(1))),
+            SenderWhereabouts::Gone
+        );
     }
 
     /// On 2026-11-12 an upgrade opened a reply-wake item for every owed

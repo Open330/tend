@@ -5,7 +5,7 @@
 //! hook (Claude Code also fires it after compaction) asks for this summary
 //! and hands it to the model as a few lines of context. Nothing is claimed,
 //! marked or changed by reading it.
-use super::{addresses, CollaborationRequest, CollaborationStore, Participant, RequestStatus};
+use super::{CollaborationRequest, CollaborationStore, Participant, RequestStatus};
 use serde_json::{json, Value};
 
 /// Ids listed per category; the rest are counted.
