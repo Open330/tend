@@ -8487,10 +8487,11 @@ pub fn still_idle_owner(pane_agents: &[Agent], participant: &Participant) -> boo
 
 /// Whether `agent` was last heard of before the server holding `pane`
 /// started: it was in another pane that had the id, whatever its row still
-/// says. By the agent's own events where there are any: Tend's corrections
-/// of a row move `last_activity_at` without hearing from it.
+/// says. By its last event, or when it was first seen for a row without one:
+/// Tend's corrections of a row move `last_activity_at` without hearing from
+/// it.
 fn from_an_earlier_server(agent: &Agent, pane: &PaneInfo) -> bool {
-    let heard = agent.last_event_at.unwrap_or(agent.last_activity_at);
+    let heard = agent.last_event_at.unwrap_or(agent.started_at);
     pane.server_started_at
         .is_some_and(|started| heard.unix_timestamp() < started)
 }

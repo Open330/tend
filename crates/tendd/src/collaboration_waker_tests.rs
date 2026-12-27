@@ -98,6 +98,13 @@ async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
 /// nothing is typed into its pane, and the request says why.
 #[tokio::test]
 async fn a_session_from_an_earlier_server_is_gone_whatever_its_row_says() {
+    // Heard by hooks, or a row from before events were recorded.
+    for ingested in [true, false] {
+        earlier_server_case(ingested).await;
+    }
+}
+
+async fn earlier_server_case(ingested: bool) {
     use tend::collaboration::undelivered::Reason;
     let store = tend::Store::shared();
     add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
@@ -121,7 +128,11 @@ async fn a_session_from_an_earlier_server_is_gone_whatever_its_row_says() {
             prompt: "work".into(),
         },
     ] {
-        store.apply_with_ask(&event, None).await;
+        if ingested {
+            store.apply_with_ask(&event, None).await;
+        } else {
+            store.apply(&event).await;
+        }
     }
     let working = tend::AgentState::Working;
     let minute = std::time::Duration::from_secs(60);

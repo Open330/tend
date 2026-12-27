@@ -16,7 +16,7 @@ pub(super) async fn handle(
         | RequestBody::WorkerDrainRenew { .. }
         | RequestBody::WorkerDrainStop { .. }
         | RequestBody::WorkerDrainFinish { .. }
-        | RequestBody::WorkerDrains { .. }) => worker_drain(ctx, conn, turn, body).await,
+        | RequestBody::WorkerDrains { .. }) => Box::pin(worker_drain(ctx, conn, turn, body)).await,
         body @ RequestBody::CollaborationWorkerSpawns => {
             collaboration_worker_spawns(ctx, conn, turn, body).await
         }
