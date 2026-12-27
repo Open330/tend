@@ -692,6 +692,38 @@ async fn an_unanswered_card_goes_with_its_engagement() {
     }
 }
 
+/// Recovery of a lost link keeps the card of a live engagement too when only
+/// this dashboard's own host is unknown.
+#[tokio::test]
+async fn recovery_keeps_a_card_when_only_the_host_is_unknown() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "node-local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env.assign(&engagement.id, json!([])).await;
+    let card_id = receipt["approval_request_id"].as_str().unwrap();
+    env.state
+        .outbound
+        .execute_for_test("UPDATE outbound SET approval_request_id = NULL");
+    let mut lost = env.state.clone();
+    lost.proof_node = None;
+    Relay::from_state(&lost).process_approvals().await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, State::AwaitingApproval);
+    assert_eq!(row.approval_request_id.as_deref(), Some(card_id));
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), card_id)
+        .await
+        .unwrap();
+    assert!(!card.status.is_terminal(), "{card:?}");
+}
+
 #[tokio::test]
 async fn a_card_not_from_the_relay_is_never_carried_out() {
     let env = env().await;
