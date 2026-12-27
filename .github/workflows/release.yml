@@ -167,11 +167,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/old-linux"
           tar -xzf "$ARCHIVE.tar.gz" -C "$RUNNER_TEMP/old-linux"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           for image in debian:12-slim ubuntu:22.04; do
+            # Pulled first: docker reports a pull on stderr, read below.
+            docker pull --quiet "$image"
             for bin in tend tendd; do
-              said=$(docker run --rm -v "$RUNNER_TEMP/old-linux/$ARCHIVE:/t:ro" "$image" "/t/$bin" --version 2>&1)
+              said=$(docker run --rm --pull=never -v "$RUNNER_TEMP/old-linux/$ARCHIVE:/t:ro" "$image" "/t/$bin" --version 2>&1)
               echo "$image: $said"
-              [[ "$said" =~ ^$bin\ [0-9.]+$ ]]
+              [[ "$said" == "$bin $version" ]]
             done
           done
 
