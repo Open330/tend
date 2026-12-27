@@ -1320,14 +1320,18 @@ fn actor(state: &AppState, device: &str) -> Value {
 }
 
 /// One state line: identifiers, state, phase, reason and the text's size,
-/// never the text.
+/// never the text. The session is named only if it was found when this was
+/// sent (its pane or folder was recorded then): otherwise it, and always the
+/// key, is whatever the device sent, so only a fingerprint is kept.
 fn line(state: &AppState, action: &str, followup: &Followup) -> Value {
+    use crate::dashboard::audit_names::{kept_if, key};
+    let found = followup.pane.is_some() || followup.project.is_some();
     let mut entry = actor(state, &followup.device);
     entry["action"] = json!(action);
     entry["followup"] = json!(followup.id);
-    entry["idempotency_key"] = json!(followup.key);
-    entry["host"] = json!(followup.host);
-    entry["session_id"] = json!(followup.session_id);
+    entry["key_fingerprint"] = json!(key(&followup.device, &followup.key));
+    entry["host"] = json!(kept_if(true, "host", &followup.host));
+    entry["session_id"] = json!(kept_if(found, "session_id", &followup.session_id));
     entry["state"] = json!(followup.state);
     entry["phase"] = json!(followup.phase);
     entry["reason"] = json!(followup.reason);
@@ -1554,7 +1558,7 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
     if !written.settled() {
         written.phase = queued;
     }
-    let mut entry = line(
+    let entry = line(
         state,
         if written.settled() {
             "device_followup_failed"
@@ -1563,17 +1567,6 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
         },
         &written,
     );
-    if written.settled() {
-        // Refused before any session was found: what it names may be anything.
-        let names = AuditNames::read(state, StatusCode::NOT_FOUND).await;
-        entry["host"] = json!(names.shown("host", &written.host).await);
-        entry["session_id"] = json!(names.shown("session_id", &written.session_id).await);
-        let print = crate::dashboard::audit_names::key(&written.device, &written.key);
-        entry["key_fingerprint"] = json!(print);
-        if let Some(fields) = entry.as_object_mut() {
-            fields.remove("idempotency_key");
-        }
-    }
     let mut next = written;
     if !crate::dashboard::decisions::try_audit(state.decision_audit.as_ref(), entry).await {
         next.fail(

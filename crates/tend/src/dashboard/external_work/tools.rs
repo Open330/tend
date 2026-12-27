@@ -1170,8 +1170,8 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     let summary = args
         .get("summary")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+        .filter(|summary| !summary.trim().is_empty())
+        .unwrap_or("");
     if summary.len() > MAX_SUMMARY_BYTES {
         return Err(refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1200,8 +1200,10 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     // Text already in the body, and what to call it: a client that gives its
     // answer as the summary and again as evidence has the requester read it
     // once. The entry keeps its number and label, which locators point at.
+    // The mailbox drops what blanks a reply opens with, so a summary that
+    // opens with some is not shown exactly: such an entry is shown in full.
     let mut given = Vec::new();
-    if !summary.is_empty() {
+    if !summary.is_empty() && !summary.starts_with(char::is_whitespace) {
         given.push((summary, "the summary".to_owned()));
     }
     for (n, item) in evidence.iter().enumerate() {
@@ -1280,9 +1282,11 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     let me = endpoint(&engagement);
     // The key covers the generation the caller named, so a retry replays only
     // when it carries the same generation.
+    // The summary is trimmed here only, as it always was: a retry of a call
+    // made before an upgrade still has the same payload.
     let payload = json!({
         "id": id, "attempt": attempt, "generation": generation, "status": status,
-        "summary": summary, "report": args.get("report"), "evidence": evidence,
+        "summary": summary.trim(), "report": args.get("report"), "evidence": evidence,
     });
     keyed(
         relay,

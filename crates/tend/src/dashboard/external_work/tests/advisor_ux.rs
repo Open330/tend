@@ -156,6 +156,49 @@ async fn a_repeated_answer_reaches_the_requester_once() {
     }
 }
 
+/// The summary is compared as it was sent, like the evidence.
+#[tokio::test]
+async fn a_summary_is_the_same_as_evidence_only_when_exactly_so() {
+    for (summary, text, once) in [
+        ("abc\n", "abc\n", true),
+        ("abc\n", "abc", false),
+        ("abc", "abc\n", false),
+        ("    abc", "abc", false),
+        // The mailbox drops the summary's own indentation: the evidence
+        // is what still shows it.
+        ("    abc", "    abc", false),
+        // A blank one is none at all.
+        (" \n", "abc", false),
+    ] {
+        let env = env().await;
+        let (token, id, attempt) = claimed(&env).await;
+        let mut call = text_example(&id, &attempt);
+        call["summary"] = json!(summary);
+        call["evidence"] = json!([{"label": "answer", "text": text}]);
+        if summary.trim().is_empty() {
+            call["report"]["criteria"][0]["evidence"][0]["locator"] = json!("evidence:0");
+        }
+        let (out, is_error) = env.tool(&token, "ext_submit", call).await;
+        assert!(!is_error, "{summary:?}: {out}");
+        let request = env
+            .state
+            .collaboration
+            .peek_for(&relay_console(), &id)
+            .await
+            .unwrap();
+        let body = request.reply.unwrap().body;
+        let same = body.contains("(the same text as the summary)");
+        assert_eq!(same, once, "{summary:?} {text:?}: {body}");
+        if summary.trim().is_empty() {
+            assert!(body.starts_with("Result submitted.\n"), "{body}");
+        } else {
+            let shown = format!("{summary}\n\n[inline evidence 0: answer]\n");
+            assert!(body.starts_with(shown.trim_start()), "{body}");
+            assert!(once || body.ends_with(text.trim_end()), "{body}");
+        }
+    }
+}
+
 fn ask(objective: &str) -> ExternalProposal {
     ExternalProposal {
         from: agent(None),

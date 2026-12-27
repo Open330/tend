@@ -280,8 +280,9 @@ the client's access is checked again after the hand-off's audit line,
 under the same lock that removes or limits clients, and the follow-up is
 stored as `dispatching` before anything is sent.
 Every change of state is an audit line (`device_followup_*`: device,
-approver, follow-up id, key, host, session, state, phase, reason, the
-mailbox request id and the text's size, never the text), and the
+approver, follow-up id, the key's fingerprint, host, session, state, phase,
+reason, the mailbox request id and the text's size, never the text; a session
+that was not found when it was sent is only a fingerprint), and the
 `device_followup_accepted` and `_handoff` lines are written before anything
 is sent; if they cannot be, nothing is (a follow-up still `reserving` when
 tendd restarts fails as `audit_unavailable`).
