@@ -149,6 +149,12 @@ test("a request says it went without asking, or why the text check asked", () =>
     ["job — waiting for your approval in Home (it looks like it has a password, key or token; an email address or account)"]);
   assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: ["check_failed"] }], "e1", ko), ["job — 홈에서 승인 대기 (글을 검사하지 못함)"]);
   assert.deepEqual(assignmentLines([{ ...waiting, ask_findings: [] }], "e1", en), ["job — waiting for your approval in Home"]);
+  // Not sent: the server's reason. The note of a `sent` row is its own.
+  const refused = { ...row, state: "refused", unasked: false, note: "the engagement ended" };
+  assert.match(assignmentLines([refused], "e1", en)[0], /^job — .+ \(the engagement ended\)$/);
+  assert.match(assignmentLines([{ ...refused, state: "expired" }], "e1", ko)[0], /^job — .+ \(the engagement ended\)$/);
+  assert.doesNotMatch(assignmentLines([{ ...refused, note: undefined }], "e1", en)[0], /\(/);
+  assert.doesNotMatch(assignmentLines([{ ...refused, state: "sent" }], "e1", en)[0], /engagement ended/);
   // A kind this page does not know, even one named like an object's own.
   assert.equal(askReason(["constructor", "later_kind"], en), "it looks like it has something the text check stops");
 });
