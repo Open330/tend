@@ -2611,7 +2611,9 @@ async fn raise(
     followup: &Followup,
     alert: &outcome::OwnerAlert,
 ) -> Result<String, String> {
-    use crate::collaboration::{HumanAction, Participant, RoomId, WorkMode, CONSOLE_PANE};
+    use crate::collaboration::{
+        CollaborationError, HumanAction, Participant, RoomId, WorkMode, CONSOLE_PANE,
+    };
     let console = Participant::console(RoomId {
         host: CONSOLE_PANE.into(),
         socket: None,
@@ -2629,7 +2631,12 @@ async fn raise(
         .collaboration
         .create(console.clone(), console, request)
         .await;
-    created.map(|row| row.id).map_err(|error| error.to_string())
+    match created {
+        Ok(row) => Ok(row.id),
+        // Raised before a stop, in an earlier version's words: that item.
+        Err(CollaborationError::DispatchConflict(id)) => Ok(id),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The background task: every [`TICK`], advance what is open. Dropping the

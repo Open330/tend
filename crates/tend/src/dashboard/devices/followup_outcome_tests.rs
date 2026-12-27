@@ -252,6 +252,67 @@ async fn an_expired_follow_up_raises_one_alert_across_restarts_and_is_never_rese
     assert_eq!(hub.host.lock().unwrap().attempts, 0, "never sent");
 }
 
+/// A follow-up that expired while other work held its files says so. One
+/// raised in other words before a stop is found, not raised again.
+#[tokio::test]
+async fn an_alert_for_held_files_names_them_and_finds_one_raised_in_other_words() {
+    use crate::collaboration::{
+        HumanAction, NewRequest, Participant, RoomId, WorkMode, CONSOLE_PANE,
+    };
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    hub.host.lock().unwrap().refuse = Some(super::followup_tests::overlap_refusal());
+    let mut ids = Vec::new();
+    for text in ["first", "second"] {
+        let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), text).await;
+        assert_eq!(out["state"], "accepted", "{out}");
+        ids.push(out["id"].clone());
+    }
+    assert_eq!(view(&state, &ids[0])["phase"], "waiting_on_conflict");
+
+    // The first one's alert is already there, in an earlier version's words.
+    let console = Participant::console(RoomId {
+        host: CONSOLE_PANE.into(),
+        socket: None,
+        window_id: CONSOLE_PANE.into(),
+    });
+    let first = ids[0].as_str().unwrap();
+    let earlier = NewRequest {
+        dispatch_id: Some(super::followup_outcome::alert_dispatch_id(first)),
+        human_action: Some(HumanAction::Information),
+        body: format!("Follow-up {first} expired unsent"),
+        expects_reply: true,
+        work_mode: WorkMode::ReadOnly,
+        ..NewRequest::default()
+    };
+    let raised = state
+        .collaboration
+        .create(console.clone(), console, earlier)
+        .await
+        .unwrap();
+    state.devices.age_followup(first, super::followup::TTL + 1);
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &ids[0]);
+    assert_eq!(now["reason"], "expired", "{now}");
+    assert_eq!(now["alert"]["item_id"], raised.id, "{now}");
+    assert_eq!(alerts(&state, &ids[0]).await.len(), 1);
+
+    // The second is offered once the first is over, refused, and expires.
+    let second = ids[1].as_str().unwrap();
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &ids[1])["phase"], "waiting_on_conflict");
+    state.devices.age_followup(second, super::followup::TTL + 1);
+    super::followup::reconcile(&state).await;
+    let shown = alerts(&state, &ids[1]).await;
+    assert_eq!(shown.len(), 1);
+    let body = shown[0].to_string();
+    assert!(body.contains("files held"), "{body}");
+    assert!(body.contains("tend msg hold there"), "{body}");
+    assert!(!body.contains("/w/api"), "no paths: {body}");
+}
+
 #[tokio::test]
 async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_item() {
     let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
