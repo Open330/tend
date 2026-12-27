@@ -34,6 +34,8 @@ pub struct ApplyReport {
     pub deleted: Vec<PathBuf>,
     pub backups: Vec<PathBuf>,
     pub systemd_enabled: bool,
+    /// The service was asked for and does not run.
+    pub service_failed: bool,
     pub systemd_disabled: bool,
     pub launchd_enabled: bool,
     pub launchd_disabled: bool,
@@ -101,15 +103,18 @@ fn apply_one(action: &Action, dry_run: bool, stamp: i64, report: &mut ApplyRepor
             apply_delete(path, dry_run, report)
         }
         Action::DeleteFile { path, .. } => apply_delete(path, dry_run, report),
-        Action::EnableSystemdUnit => {
+        Action::EnableSystemdUnit { unit, changed } => {
             if dry_run {
                 return Ok(());
             }
-            match files::systemd::enable_service() {
+            match files::systemd::enable_service(unit, *changed) {
                 Ok(()) => report.systemd_enabled = true,
-                Err(e) => report
-                    .warnings
-                    .push(format!("systemd enable failed: {e}; service NOT started")),
+                Err(e) => {
+                    report.service_failed = true;
+                    report
+                        .warnings
+                        .push(format!("tendd.service is not running tendd: {e:#}"));
+                }
             }
             Ok(())
         }
@@ -594,7 +599,7 @@ fn describe(a: &Action) -> String {
         Action::DeleteFile { path, .. } => format!("removing {}", path.display()),
         Action::ManageSymlink { path, .. } => format!("updating skill link {}", path.display()),
         Action::RemoveOwnedFile { path, .. } => format!("removing owned asset {}", path.display()),
-        Action::EnableSystemdUnit => "enabling tendd.service".into(),
+        Action::EnableSystemdUnit { .. } => "enabling tendd.service".into(),
         Action::DisableSystemdUnit => "disabling tendd.service".into(),
         Action::EnableLaunchdUnit { .. } => "loading launchd LaunchAgent".into(),
         Action::DisableLaunchdUnit => "unloading launchd LaunchAgent".into(),
@@ -651,8 +656,8 @@ pub fn render_dry_run(plan: &Plan) -> String {
             Action::RemoveOwnedFile { path, .. } => {
                 let _ = writeln!(s, "  ✗ remove owned asset {}", path.display());
             }
-            Action::EnableSystemdUnit => {
-                let _ = writeln!(s, "  ⚙ systemctl --user enable --now tendd.service");
+            Action::EnableSystemdUnit { .. } => {
+                let _ = writeln!(s, "  ⚙ systemctl --user enable tendd.service and start it, stopping a tendd that runs on its own");
             }
             Action::DisableSystemdUnit => {
                 let _ = writeln!(s, "  ⚙ systemctl --user disable --now tendd.service");

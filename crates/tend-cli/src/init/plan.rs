@@ -41,8 +41,8 @@ pub enum Action {
     },
     /// Remove a bundle asset only if it still contains the installed bytes.
     RemoveOwnedFile { path: PathBuf, expected: String },
-    /// Run `systemctl --user enable --now tendd.service`.
-    EnableSystemdUnit,
+    /// Enable `tendd.service` and (re)start it.
+    EnableSystemdUnit { unit: PathBuf, changed: bool },
     /// Run `systemctl --user disable --now tendd.service`.
     DisableSystemdUnit,
     /// `launchctl bootstrap gui/<uid> <plist>` and kickstart.
@@ -89,7 +89,7 @@ impl Plan {
             Action::DeleteFile { .. }
             | Action::ManageSymlink { .. }
             | Action::RemoveOwnedFile { .. }
-            | Action::EnableSystemdUnit
+            | Action::EnableSystemdUnit { .. }
             | Action::DisableSystemdUnit
             | Action::EnableLaunchdUnit { .. }
             | Action::DisableLaunchdUnit
@@ -626,7 +626,12 @@ fn plan_systemd(
                 return Ok(());
             }
             let before = read_to_string_opt(&path)?;
-            let (after, outcome) = files::systemd::upsert(before.as_deref());
+            let (after, outcome) =
+                files::systemd::upsert(before.as_deref(), &files::systemd::render());
+            let enable = Action::EnableSystemdUnit {
+                unit: path.clone(),
+                changed: !matches!(outcome, Outcome::Unchanged),
+            };
             actions.push(Action::EditFile {
                 component: c,
                 path,
@@ -634,7 +639,7 @@ fn plan_systemd(
                 after,
                 outcome,
             });
-            actions.push(Action::EnableSystemdUnit);
+            actions.push(enable);
         }
         Direction::Uninstall => {
             actions.push(Action::DisableSystemdUnit);
