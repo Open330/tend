@@ -18,6 +18,7 @@
 
 use crate::init::marker::Outcome;
 use anyhow::{anyhow, Context, Result};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -50,9 +51,9 @@ fn render_unit(tendd: &str, path: &str) -> String {
     for line in UNIT_TEMPLATE.lines() {
         if line.starts_with("ExecStart=") {
             // `:` keeps systemd from expanding `$` in the command line.
-            unit.push_str(&format!("ExecStart=:\"{}\"", quoted(tendd)));
+            let _ = write!(unit, "ExecStart=:\"{}\"", quoted(tendd));
         } else if line.starts_with("Environment=") {
-            unit.push_str(&format!("Environment=\"PATH={}\"", quoted(path)));
+            let _ = write!(unit, "Environment=\"PATH={}\"", quoted(path));
         } else {
             unit.push_str(line);
         }
@@ -76,7 +77,7 @@ fn installed_tendd() -> PathBuf {
 
 fn choose_tendd(
     beside: Option<PathBuf>,
-    mut on_path: impl Iterator<Item = PathBuf>,
+    on_path: impl Iterator<Item = PathBuf>,
 ) -> Option<PathBuf> {
     let beside = beside?;
     let same = tend::paths::canonicalize(&beside).ok();
