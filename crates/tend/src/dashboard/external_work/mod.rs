@@ -135,6 +135,20 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// `text` with its lines (and tabs) joined by single spaces. Text without any
+/// is returned byte for byte: a request committed before a stop is matched
+/// against the contract built again.
+fn one_line(text: &str) -> String {
+    if !text.contains(['\n', '\t']) {
+        return text.to_owned();
+    }
+    text.split(['\n', '\t'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Reject a checkout-relative path with any `..`, absolute root, or `.git`
 /// component. See [`crate::excerpt::reject_unsafe_path`].
 fn reject_unsafe_excerpt_path(path: &str) -> Result<(), String> {
@@ -369,7 +383,19 @@ impl Payload {
         Ok(())
     }
 
+    /// Refuse now, before the owner is asked, what the mailbox would refuse at
+    /// the send. For a new proposal only: a retry gets its first receipt.
+    fn sendable(&self) -> Result<(), String> {
+        if let Self::Assignment { .. } = self {
+            // A row id is always this long.
+            self.contract(&format!("xo_{}", uuid::Uuid::nil().simple()))?;
+        }
+        Ok(())
+    }
+
     /// The task contract an assignment is dispatched with.
+    /// A contract field is one line, so line breaks and tabs become spaces
+    /// here; the participant is served the payload's own text.
     fn contract(&self, task_id: &str) -> Result<TaskContract, String> {
         let Self::Assignment {
             objective,
@@ -384,8 +410,8 @@ impl Payload {
         let mut contract = json!({
             "version": 1,
             "task_id": task_id,
-            "objective": objective,
-            "acceptance_criteria": acceptance_criteria,
+            "objective": one_line(objective),
+            "acceptance_criteria": acceptance_criteria.iter().map(|c| one_line(c)).collect::<Vec<_>>(),
             "inputs": inputs.iter().map(Input::evidence).collect::<Vec<_>>(),
         });
         if let Some(revision) = basis_revision {
@@ -1105,6 +1131,7 @@ impl Relay {
                 ));
             }
         }
+        payload.sendable()?;
         if let Payload::Answer { request_id, .. } = &payload {
             let request = self
                 .collaboration
@@ -1401,6 +1428,14 @@ impl Relay {
                     "already waiting for the owner to open an engagement in the decision queue",
                 ));
             }
+        }
+        // One on record under this dispatch id is returned at the insert below.
+        let on_record = match dispatch_id.as_deref() {
+            Some(id) => self.store.by_dispatch(participant_id, id),
+            None => Ok(None),
+        };
+        if on_record.map_err(|e| e.to_string())?.is_none() {
+            payload.sendable()?;
         }
         let at = now_unix();
         let mut row = Row {
