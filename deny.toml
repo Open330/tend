@@ -31,26 +31,6 @@ ignore = [
     # openidconnect/oauth2 move to jiff or time, or replace the OIDC client:
     # https://rustsec.org/advisories/RUSTSEC-2026-0543
     "RUSTSEC-2026-0543",
-
-    # notify-rust 4.17.0 -> zbus 5 -> these standalone crates. Reviewed
-    # 2026-10-19: the 2026-10-17 advisories announce their merge into zbus 6,
-    # not a vulnerability; there are no patched standalone versions. Keep
-    # this exception limited to those maintenance notices and revisit when
-    # notify-rust migrates to zbus 6. Upstream migration announcement:
-    # https://github.com/z-galaxy/zbus/issues/2043
-    "RUSTSEC-2026-0370", # zvariant
-    "RUSTSEC-2026-0371", # zbus_names
-    "RUSTSEC-2026-0372", # zvariant_derive
-
-    # Transitive through notify-rust -> tauri-winrt-notification -> quick-xml.
-    # tauri-winrt-notification is a Windows-only (WinRT toast) dependency, so
-    # quick-xml is compiled into the Windows build only. Both are
-    # DoS-on-untrusted-XML issues; tend never feeds attacker-controlled XML to
-    # this crate (Windows notification templates only), and tauri-winrt-notification
-    # 0.7.2 pins quick-xml ^0.37 so the fixed 0.41 can't be selected yet.
-    # Revisit when notify-rust ships a tauri-winrt-notification that allows quick-xml >=0.41.
-    "RUSTSEC-2026-0194", # quick-xml: quadratic runtime on duplicate attribute names
-    "RUSTSEC-2026-0195", # quick-xml: unbounded namespace-declaration allocation (NsReader)
 ]
 
 [licenses]
