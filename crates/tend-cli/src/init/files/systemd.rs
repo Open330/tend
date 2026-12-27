@@ -116,9 +116,16 @@ pub fn outdated(unit: &str) -> bool {
     })
 }
 
-/// What to do about an installed unit that keeps tendd from working, starting
-/// with the file systemd uses; `None` when there is nothing to do.
-pub fn outdated_advice() -> Option<String> {
+/// Whether the unit still runs the one path every older Tend wrote. Unlike
+/// [`outdated`], this never matches a service somebody made their own.
+pub fn from_older_tend(unit: &str) -> bool {
+    unit.lines()
+        .any(|line| line.trim() == "ExecStart=%h/.cargo/bin/tendd")
+}
+
+/// What to do about the unit file systemd uses, when `is_old` says it is one
+/// to replace; `None` when there is nothing to do.
+pub fn renewal_advice(is_old: impl Fn(&str) -> bool) -> Option<String> {
     // systemd reads the legacy location first.
     let legacy = legacy_unit_path().filter(|path| path.exists());
     let remove = if legacy.is_some() {
@@ -128,7 +135,7 @@ pub fn outdated_advice() -> Option<String> {
     };
     let used = legacy.or_else(default_unit_path)?;
     let unit = std::fs::read_to_string(&used).ok()?;
-    outdated(&unit).then(|| {
+    is_old(&unit).then(|| {
         format!(
             "{} — {remove}run `tend init --component tendd-systemd`",
             used.display()
@@ -367,6 +374,17 @@ mod tests {
         assert!(!outdated(&render_unit("/usr/bin/tendd", "/usr/bin")));
         assert!(outdated("[Service]\nPrivateTmp=true\n"));
         assert!(outdated("[Service]\nProtectHome=read-only\n"));
+    }
+
+    #[test]
+    fn only_the_path_older_versions_wrote_marks_their_unit() {
+        assert!(from_older_tend(
+            "[Service]\nExecStart=%h/.cargo/bin/tendd\n"
+        ));
+        assert!(!from_older_tend(&render_unit("/usr/bin/tendd", "/usr/bin")));
+        assert!(!from_older_tend(
+            "[Service]\nExecStart=/opt/tendd\nPrivateTmp=true\n"
+        ));
     }
 
     #[cfg(unix)]

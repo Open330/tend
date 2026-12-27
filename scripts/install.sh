@@ -204,17 +204,22 @@ is_old_unit() {
   [ -f "$unit" ] && [ "$(cksum <"$unit")" = '2413458414 597' ]
 }
 renew_service() {
-  unit=${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user/tendd.service
+  # tend, too, ignores a relative XDG_DATA_HOME.
+  case "${XDG_DATA_HOME:-}" in
+    /*) unit=$XDG_DATA_HOME/systemd/user/tendd.service ;;
+    *) unit=$HOME/.local/share/systemd/user/tendd.service ;;
+  esac
   is_old_unit && systemctl --user is-enabled --quiet tendd.service 2>/dev/null || return 0
-  # A release from before the fix has nothing better to write.
+  # A release from before the fix has nothing better to write, and without a
+  # user manager tend plans nothing.
   "$install_dir/tend" init --component tendd-systemd --dry-run </dev/null 2>&1 |
-    grep -q 'tendd-systemd) \[no change\]' && return 0
+    grep -q '~ edit .*(tendd-systemd)' || return 0
   say 'the service that starts tendd at login is from an older tend; setting it up again'
   if "$install_dir/tend" init --component tendd-systemd --yes </dev/null >"$work_dir/service.log" 2>&1; then
     say 'tendd now runs from that service, in this version'
     had_tend=
   else
-    cat "$work_dir/service.log" >&2
+    cat "$work_dir/service.log" >&2 || :
     say "that did not work. Try: $install_dir/tend init --component tendd-systemd"
   fi
 }

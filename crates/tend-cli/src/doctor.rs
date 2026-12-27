@@ -1332,7 +1332,7 @@ fn check_systemd_unit_file() -> CheckResult {
     let primary_exists = primary.as_deref().is_some_and(Path::exists);
     let legacy_exists = legacy.as_deref().is_some_and(Path::exists);
 
-    if let Some(advice) = systemd_files::outdated_advice() {
+    if let Some(advice) = systemd_files::renewal_advice(systemd_files::outdated) {
         return CheckResult::Fail(format!(
             "Unit file from an older Tend keeps tendd from starting or from its files: {advice}"
         ));

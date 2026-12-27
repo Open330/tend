@@ -222,9 +222,9 @@ systemd user service, with this install's `tendd` and your shell's `PATH`:
 tend init --component tendd-systemd
 ```
 
-Service files set up by Tend 0.10.94 or older cannot start tendd. Updating with
-the install script renews one you have not edited; otherwise `tend status` tells
-you to run the command above again.
+A service set up by Tend 0.10.94 or older may not start tendd. If it is on,
+updating with the install script renews a file you have not edited; otherwise
+`tend status` in a terminal tells you to run the command above again.
 
 It starts when you log in and stops with your last session. To have it run
 from boot, turn on lingering: `loginctl enable-linger`.
