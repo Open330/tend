@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, Tend sees your panes when rmux is installed after it. The daemon looked for rmux only when it started, and only on the `Path` it started with. In the order the installer suggests (Tend, then `winget install Helvesec.RMUX`) `tend status` said nothing needed you until you signed in again; `tend daemon restart` did not help.
 - The Windows installer sets up the dashboard that Tend for Windows reads when rmux is not there yet. That step stopped at `neither tmux nor zellij found on PATH`, which now names rmux on Windows.
 - On Windows, questions of an rmux server that has ended leave Your turn within about a minute. Every restarted rmux server gets a new name there, so the ones from before a restart stayed for good.
+- On Linux, `tend init --component tendd-systemd` sets up a service that starts. Its unit file ran `~/.cargo/bin/tendd`, where neither the install script nor Homebrew puts it, so tendd did not come back after a logout or a reboot. The unit now has this install's `tendd` and your shell's `PATH`, takes over from a tendd that is already running, and leaves tmux sessions alone when tendd stops. If you set it up with an earlier version, run the command again; `tend doctor` tells you when that is needed.
 
 ## [0.10.94] - 2026-12-28
 

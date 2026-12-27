@@ -238,6 +238,10 @@ pub(crate) async fn run_for_start(
         &extra,
     );
 
+    if report.service_failed {
+        anyhow::bail!("tendd.service was not set up; the warning above says why");
+    }
+
     let outro_msg = if args.uninstall {
         "Uninstalled."
     } else {
@@ -308,7 +312,7 @@ fn render_apply_steps(mode: Mode, report: &apply::ApplyReport) {
         ui::step(mode, &format!("backup → {}", backup.display()));
     }
     if report.systemd_enabled {
-        ui::step(mode, "systemctl --user enable --now tendd.service");
+        ui::step(mode, "tendd.service enabled and running");
     }
     if report.systemd_disabled {
         ui::step(mode, "systemctl --user disable --now tendd.service");

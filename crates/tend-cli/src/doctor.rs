@@ -1332,6 +1332,19 @@ fn check_systemd_unit_file() -> CheckResult {
     let primary_exists = primary.as_deref().is_some_and(Path::exists);
     let legacy_exists = legacy.as_deref().is_some_and(Path::exists);
 
+    // systemd reads the legacy location first.
+    let used = if legacy_exists { &legacy } else { &primary };
+    if let Some(p) = used {
+        if std::fs::read_to_string(p).is_ok_and(|unit| systemd_files::outdated(&unit)) {
+            return CheckResult::Fail(format!(
+                "Unit file from an older Tend keeps tendd from starting or from its files: {} — \
+                 {}run `tend init --component tendd-systemd`",
+                p.display(),
+                if legacy_exists { "remove it and " } else { "" }
+            ));
+        }
+    }
+
     match (primary, legacy, primary_exists, legacy_exists) {
         (Some(p), Some(l), true, true) => CheckResult::Warn(format!(
             "Unit file present at {} but legacy copy still at {} — remove the legacy file to avoid \

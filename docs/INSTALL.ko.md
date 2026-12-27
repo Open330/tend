@@ -199,14 +199,15 @@ background:
 tendd &
 ```
 
-systemd user service:
+systemd user service. 설치된 `tendd` 위치와 지금 쉘의 `PATH`를 넣어 등록합니다.
 
 ```bash
-mkdir -p ~/.local/share/systemd/user
-cp examples/tendd.service ~/.local/share/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now tendd.service
+tend init --component tendd-systemd
 ```
+
+로그인할 때 시작하고 마지막 세션이 끝나면 멈춥니다. 부팅 때부터 돌리려면
+`loginctl enable-linger`로 lingering을 켜세요. 바탕이 되는 유닛 파일은
+[examples/tendd.service](../examples/tendd.service)입니다.
 
 ## tmux 수동 연결
 
