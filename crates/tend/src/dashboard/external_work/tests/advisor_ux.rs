@@ -468,36 +468,33 @@ async fn a_long_korean_text_is_refused_with_its_size_and_a_way_out() {
     assert!(!is_error, "{out}");
 }
 
-/// A mailbox configured with a lower cap is the one that counts: each write is
-/// refused with that cap before its key is taken, and what fits is stored.
+/// A mailbox configured with a lower cap is the one that counts: a write over
+/// it is refused with that cap, and what fits is stored. An accepted call is
+/// still answered as before, however the cap or the text's blanks changed.
 #[tokio::test]
-async fn a_lower_mailbox_cap_is_the_limit_the_refusal_names() {
+#[allow(clippy::too_many_lines)] // the three writes, then their replays
+async fn a_lower_mailbox_cap_refuses_new_texts_and_never_a_replay() {
     const CAP: usize = 2048;
     let env = env_tuned(true, Some(CAP)).await;
     let (token, id, attempt) = claimed(&env).await;
-    let engagement = env.external.engagements()[0].id.clone();
-    let label = crate::collaboration::external_message_label(
-        Participant::external(
-            &env.external.engagements()[0].participant_id,
-            &env.external.engagements()[0].id,
-        )
-        .external
-        .as_ref()
-        .unwrap(),
-    )
-    .len();
-    let mut update = json!({"id": id, "attempt": attempt, "key": "u1", "generation": 0});
-    let mut message = json!({"engagement": engagement, "key": "m1"});
-    for (tool, call, room) in [
-        ("ext_update", &mut update, CAP),
-        ("ext_message", &mut message, CAP - label),
+    let engagement = env.external.engagements()[0].clone();
+    let endpoint = Participant::external(&engagement.participant_id, &engagement.id);
+    let label = crate::collaboration::external_message_label(endpoint.external.as_ref().unwrap());
+    let update = json!({"id": id, "attempt": attempt, "generation": 0});
+    let message = json!({"engagement": engagement.id});
+    for (tool, mut call, room) in [
+        ("ext_update", update, CAP),
+        ("ext_message", message, CAP - label.len()),
     ] {
+        call["key"] = json!("over");
         call["body"] = json!("a".repeat(room + 1));
         let (out, is_error) = env.tool(&token, tool, call.clone()).await;
         assert!(is_error, "{out}");
         assert_eq!(out["status"], 413, "{out}");
         let says = out["error"].as_str().unwrap();
         assert!(says.contains(&format!("at most {room} bytes")), "{says}");
+        assert!(says.contains("with a new key"), "{says}");
+        call["key"] = json!("fits");
         call["body"] = json!("a".repeat(room));
         let (out, is_error) = env.tool(&token, tool, call.clone()).await;
         assert!(!is_error, "{out}");
@@ -512,19 +509,18 @@ async fn a_lower_mailbox_cap_is_the_limit_the_refusal_names() {
     let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
     assert!(is_error, "{out}");
     assert_eq!(out["status"], 413, "{out}");
-    // Over by exactly what it says: that much less is taken, one more is not.
     let says = out["error"].as_str().unwrap();
-    let size: usize = says
-        .split_once(" is ")
-        .and_then(|(_, rest)| rest.split_once(" bytes"))
-        .unwrap()
-        .0
-        .parse()
-        .unwrap();
-    let fits = CAP - (size - CAP);
-    for (length, taken) in [(fits + 1, false), (fits, true)] {
-        call["summary"] = json!("a".repeat(length));
-        let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
-        assert_eq!(!is_error, taken, "{out}");
-    }
+    assert!(says.contains(&format!("at most {CAP} bytes")), "{says}");
+    // The same text twice is stored once, and fits. With a blank after the
+    // summary it would be stored twice, and would not: still a replay.
+    let answer = "a".repeat(1200);
+    call["key"] = json!("submit-fits");
+    call["summary"] = json!(answer);
+    call["evidence"] = json!([{"label": "again", "text": answer}]);
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(!is_error, "{out}");
+    call["summary"] = json!(format!("{answer} "));
+    let (out, is_error) = env.tool(&token, "ext_submit", call).await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["replayed"], true, "{out}");
 }

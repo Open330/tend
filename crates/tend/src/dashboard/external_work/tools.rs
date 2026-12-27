@@ -87,7 +87,8 @@ macro_rules! in_bytes {
 pub(super) const IN_BYTES: &str = in_bytes!();
 
 /// Refuse a `what` over `max` bytes, with its size and `instead`: what to do
-/// about it. Before [`keyed`], so the shorter call may use the same key.
+/// about it. Before [`keyed`] for a
+/// fixed limit, so the shorter call may use the same key.
 fn fits(
     what: &str,
     text: &str,
@@ -107,6 +108,14 @@ fn fits(
             text.chars().count(),
         ),
     ))
+}
+
+/// [`fits`] for the cap the mailbox is configured with, which can change
+/// under an accepted call: run it inside [`keyed`], where a replay has already
+/// been answered. The key is held by then, so the shorter call needs another.
+fn fits_mailbox(what: &str, text: &str, cap: usize) -> Result<(), Refusal> {
+    let instead = format!("Shorten it, then {NEW_KEY}.");
+    fits(what, text, cap, "message_too_large", &instead)
 }
 
 /// [`TaskReport`]'s schema with the one evidence kind only `ext_submit` takes.
@@ -894,7 +903,7 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             fits(
                 "the body",
                 body.trim(),
-                MAX_UPDATE_BYTES.min(relay.collaboration.max_message_bytes()),
+                MAX_UPDATE_BYTES,
                 "message_too_large",
                 "Shorten it, or send it as several updates.",
             )?;
@@ -908,6 +917,11 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 key,
                 &payload,
                 || async {
+                    fits_mailbox(
+                        "the body",
+                        body.trim(),
+                        relay.collaboration.max_message_bytes(),
+                    )?;
                     relay
                         .collaboration
                         .external_update(
@@ -937,19 +951,10 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             let key = key(args)?;
             let body = arg(args, "body")?;
             let engagement = engagement(&relay, principal, engagement_id, &[Action::Converse])?;
-            // The mailbox stores it behind a label, which its cap covers too.
-            let label = endpoint(&engagement)
-                .external
-                .as_ref()
-                .map_or(0, |e| crate::collaboration::external_message_label(e).len());
-            let room = relay
-                .collaboration
-                .max_message_bytes()
-                .saturating_sub(label);
             fits(
                 "the body",
                 body.trim(),
-                crate::collaboration::MAX_EXTERNAL_MESSAGE_BYTES.min(room),
+                crate::collaboration::MAX_EXTERNAL_MESSAGE_BYTES,
                 "message_too_large",
                 "Shorten it, or send it as several messages.",
             )?;
@@ -962,6 +967,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 key,
                 &json!({ "body": body }),
                 || async {
+                    // Stored behind a label, which the mailbox's cap covers too.
+                    let label = endpoint(&engagement)
+                        .external
+                        .as_ref()
+                        .map_or(0, |e| crate::collaboration::external_message_label(e).len());
+                    let cap = relay.collaboration.max_message_bytes();
+                    fits_mailbox("the body", body.trim(), cap.saturating_sub(label))?;
                     relay
                         .record_message(&engagement, &principal.name, body, &key_id)
                         .await
@@ -1328,14 +1340,6 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         )
     })?;
     let (_, engagement, request) = locate(relay, principal, id, &[Action::TextResult]).await?;
-    // The mailbox caps the answer and its report together.
-    fits(
-        "the summary, evidence and report together",
-        &format!("{}{}", body.trim(), json!(report)),
-        relay.collaboration.max_message_bytes(),
-        "message_too_large",
-        "Shorten them.",
-    )?;
     // The generation is required and taken as given: the participant must say
     // which generation it worked against, so a report prepared before an
     // intervening answer is fenced out by external_submit rather than silently
@@ -1367,6 +1371,12 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         key,
         &payload,
         || async {
+            // The mailbox caps the answer and its report together.
+            fits_mailbox(
+                "the summary, evidence and report together",
+                &format!("{}{}", body.trim(), json!(report)),
+                relay.collaboration.max_message_bytes(),
+            )?;
             Box::pin(relay.collaboration.external_submit(
                 &me,
                 id,
