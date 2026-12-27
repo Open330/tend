@@ -2619,24 +2619,32 @@ async fn raise(
         socket: None,
         window_id: CONSOLE_PANE.into(),
     });
-    let request = NewRequest {
-        dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
-        human_action: Some(HumanAction::Information),
-        body: outcome::alert_body(followup, alert),
-        expects_reply: true,
-        work_mode: WorkMode::ReadOnly,
-        ..NewRequest::default()
+    let ask = |followup: &Followup| {
+        let request = NewRequest {
+            dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
+            human_action: Some(HumanAction::Information),
+            body: outcome::alert_body(followup, alert),
+            expects_reply: true,
+            work_mode: WorkMode::ReadOnly,
+            ..NewRequest::default()
+        };
+        state
+            .collaboration
+            .create(console.clone(), console.clone(), request)
     };
-    let created = state
-        .collaboration
-        .create(console.clone(), console, request)
+    let mut created = ask(followup).await;
+    if matches!(created, Err(CollaborationError::DispatchConflict(_)))
+        && followup.conflict.is_some()
+    {
+        // Raised before a stop by a version that did not name held files:
+        // the mailbox returns that item only if it is the same alert.
+        created = ask(&Followup {
+            conflict: None,
+            ..followup.clone()
+        })
         .await;
-    match created {
-        Ok(row) => Ok(row.id),
-        // Raised before a stop, in an earlier version's words: that item.
-        Err(CollaborationError::DispatchConflict(id)) => Ok(id),
-        Err(error) => Err(error.to_string()),
     }
+    created.map(|row| row.id).map_err(|error| error.to_string())
 }
 
 /// The background task: every [`TICK`], advance what is open. Dropping the
