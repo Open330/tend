@@ -80,7 +80,7 @@ fn key_schema() -> Value {
 /// characters, the mailbox bytes, so a Korean text within one can be refused.
 macro_rules! in_bytes {
     () => {
-        "Text limits are bytes: a Korean, Japanese or Chinese character is 3."
+        "Text limits are bytes: a Korean, Japanese or Chinese character is 3-4."
     };
 }
 #[cfg(test)]
@@ -103,7 +103,7 @@ fn fits(
         StatusCode::PAYLOAD_TOO_LARGE,
         reason,
         format!(
-            "{what} is {} bytes ({} characters); at most {max} bytes fit, and a Korean, Japanese or Chinese character takes 3. {instead}",
+            "{what} is {} bytes ({} characters); at most {max} bytes fit, and a Korean, Japanese or Chinese character takes 3 or 4. {instead}",
             text.len(),
             text.chars().count(),
         ),
@@ -1306,7 +1306,7 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
             return Err(refuse(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "inline_evidence_too_large",
-                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all, and entries 0 to {n} have {total}; a Korean, Japanese or Chinese character takes 3. Shorten it."),
+                format!("inline evidence is limited to {MAX_EVIDENCE_TOTAL} bytes in all, and entries 0 to {n} have {total}; a Korean, Japanese or Chinese character takes 3 or 4. Shorten it."),
             ));
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n");

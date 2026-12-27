@@ -503,8 +503,8 @@ them:
 
 Lengths are counted in bytes of UTF-8, not characters: 4 KiB for a `summary`
 or one evidence text, 8 KiB for the body of `ext_update` and `ext_message`. A
-Korean, Japanese or Chinese character takes 3 bytes, so 4 KiB is about 1,365
-of them. A text over its limit is refused (`413`) with its size and what to do
+Korean, Japanese or Chinese character usually takes 3 bytes (a rare one 4), so
+4 KiB is about 1,365 of them. A text over its limit is refused (`413`) with its size and what to do
 instead, and the shorter call may use the same `key`. If you set
 `collaboration.max_message_bytes` lower, that cap applies too: to a message
 with the label Tend stores before it, and to a submission's summary, evidence
