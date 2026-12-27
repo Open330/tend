@@ -1067,7 +1067,7 @@ mod tests {
     async fn a_claude_dialog_puts_its_question_on_the_row() {
         let captures = Arc::new(Mutex::new(HashMap::new()));
         let ask = |question: &str| {
-            format!("  Ask · Topic\n\n  {question}\n  ❯ 1. One\n    2. Two\n\n  enter to select · esc to cancel\n")
+            format!("────────\n  Ask · Topic\n\n  {question}\n  ❯ 1. One\n    2. Two\n\n  enter to select · esc to cancel\n")
         };
         captures
             .lock()

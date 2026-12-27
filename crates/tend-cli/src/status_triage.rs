@@ -161,6 +161,11 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
             // The row already names the agent and marks a question.
             let note = note
                 .strip_prefix(tend::screen::SCREEN_QUESTION)
+                .filter(|_| {
+                    agent
+                        .session_id
+                        .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+                })
                 .unwrap_or(note);
             return format!("{}{note}", if marked { "⚠ " } else { "? " });
         }
@@ -899,7 +904,7 @@ mod tests {
         let render = |count: usize| {
             let agents: Vec<_> = (0..count)
                 .map(|n| {
-                    let id = format!("q{n}");
+                    let id = format!("synthetic-{n}");
                     let mut waiting =
                         agent(&id, AgentState::WaitingInput, Duration::minutes(4), "go");
                     waiting.last_notification = Some(format!("Claude asks: Which database {n}?"));
@@ -910,7 +915,7 @@ mod tests {
                 .map(|n| {
                     let card = serde_json::json!({
                         "local": true, "counted": true, "lane": "needs_you",
-                        "session_id": format!("q{n}"), "project": "shop", "host": "local"
+                        "session_id": format!("synthetic-{n}"), "project": "shop", "host": "local"
                     });
                     (format!("card{n}"), card)
                 })
@@ -927,6 +932,9 @@ mod tests {
         assert!(few.contains("shop · local (5)"), "{few}");
         assert!(few.contains("? Which database 0?"), "{few}");
         assert!(few.contains("? Which database 4?"), "{few}");
+        let mut hooked = agent("h", AgentState::WaitingInput, Duration::minutes(4), "go");
+        hooked.last_notification = Some("Claude asks: Deploy?".into());
+        assert_eq!(row_text(&hooked, false), "? Claude asks: Deploy?");
         let many = render(FEW_WAITS + 1);
         assert!(many.contains("shop · local (6)"), "{many}");
         assert!(!many.contains("Which database"), "{many}");

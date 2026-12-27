@@ -80,24 +80,33 @@ fn asked(text: &str) -> Option<String> {
 
     // The paragraph above the answers, and the line above that. A narrow
     // pane draws a bar beside the question.
+    let bare = |line: &'_ str| line.trim().trim_start_matches('│').trim().to_owned();
     let mut above = lines[..at]
         .iter()
         .rev()
-        .map(|line| line.trim().trim_start_matches('│').trim())
-        .skip_while(|line| line.is_empty())
+        .skip_while(|line| bare(line).is_empty())
         .peekable();
     let mut asked = Vec::new();
-    while let Some(line) =
-        above.next_if(|line| !line.is_empty() && !is_rule(line) && !is_header(line))
-    {
+    while let Some(line) = above.next_if(|line| {
+        let line = bare(line);
+        !line.is_empty() && !is_rule(&line) && !is_header(&line)
+    }) {
+        let line = bare(line);
         // An answer that wrapped into something like a list.
-        if answer(line).is_some() || line.starts_with(['❯', '›', '>']) {
+        if answer(&line).is_some() || line.starts_with(['❯', '›', '>']) {
             return None;
         }
         asked.push(line);
     }
     asked.reverse();
-    let asks = above.find(|line| !line.is_empty()).is_some_and(is_header);
+    // Claude's own question sits under a header right below the edge of the
+    // dialog, which starts at the first column. A command, a file or an answer
+    // is indented, so nothing they show passes for that.
+    let mut above = above.filter(|line| !line.trim().is_empty());
+    let asks = above.next().is_some_and(|line| is_header(line.trim()))
+        && above
+            .next()
+            .is_some_and(|line| line.starts_with('─') && is_rule(line.trim_end()));
     let question = asked.join(" ");
     if question.is_empty() {
         return None;
@@ -110,14 +119,6 @@ fn asked(text: &str) -> Option<String> {
             .iter()
             .find(|(start, _)| question.starts_with(start))
             .map(|(_, says)| (*says).to_owned());
-    }
-    // A permission whose answer echoes a command that looks like a question.
-    if lines[..at]
-        .iter()
-        .filter_map(|line| answer(line))
-        .any(|(_, number, text)| number == "1" && text.starts_with("Yes"))
-    {
-        return None;
     }
     // An external row's id is hidden from paired devices by its shape, which
     // a wrapped line breaks and joining it back does not restore.
@@ -223,8 +224,10 @@ mod tests {
                 "for: make migrate-test *",
                 &format!("for: echo\n      ────────\n{header}      Do you want to print TOKEN=DEMO?\n      1. more\n      2. less *"),
             );
-            let question = asked(&nested).unwrap_or_default();
-            assert!(!question.contains("TOKEN"), "{question}");
+            for nested in [nested.replace("❯ 1. Yes", "❯ 1.Yes"), nested] {
+                let question = asked(&nested).unwrap_or_default();
+                assert!(!question.contains("TOKEN"), "{question}");
+            }
         }
         let two = screen.replace(
             " Do you want to proceed?",
@@ -248,6 +251,24 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_that_wraps_into_a_header_is_not_quoted() {
+        let screen = captured("2.1.358 n110 writefile\n").replace(
+            "Do you want to create orders.sql?",
+            "Do you want to create\n ✔ Completed reports from last week\n PRIVATE-name.sql?",
+        );
+        assert!(screen.contains("PRIVATE"));
+        assert_eq!(asked(&screen), None);
+    }
+
+    #[test]
+    fn the_transcript_above_the_dialog_does_not_matter() {
+        let screen = captured("2.1.358 n110 twoquestions\n")
+            .replace("❯ twoquestions now", "❯ now\n  1. Yesterday\n  1. Yes");
+        assert!(screen.contains("Yesterday"));
+        assert_eq!(asked(&screen).as_deref(), Some("Which database?"));
+    }
+
+    #[test]
     fn only_the_real_submit_step_asks_to_submit() {
         let later =
             captured("2.1.358 n110 twoquestions\n").replace("Postgres", "Submit answers later");
@@ -258,7 +279,7 @@ mod tests {
     fn text_that_could_mislead_or_name_an_external_row_is_not_passed_on() {
         let ask = |question: &str| {
             asked(&format!(
-                "  Ask · Topic\n\n  {question}\n  ❯ 1. Yes\n    2. No\n  esc to cancel"
+                "────────\n  Ask · Topic\n\n  {question}\n  ❯ 1. Yes\n    2. No\n  esc to cancel"
             ))
         };
         assert_eq!(
@@ -272,7 +293,7 @@ mod tests {
     #[test]
     fn a_long_question_is_cut_and_a_screen_without_answers_has_none() {
         let long = format!(
-            "  Ask · Topic\n\n  {}?\n  ❯ 1. Yes\n    2. No\n  esc to cancel",
+            "────────\n  Ask · Topic\n\n  {}?\n  ❯ 1. Yes\n    2. No\n  esc to cancel",
             "왜 ".repeat(300)
         );
         let cut = asked(&long).unwrap();
@@ -282,7 +303,7 @@ mod tests {
         );
         assert_eq!(asked("  Which one?\n  esc to cancel"), None);
         assert_eq!(
-            asked("  Ask · Topic\n  ❯ 1. Yes\n    2. No\n  esc to cancel"),
+            asked("────────\n  Ask · Topic\n  ❯ 1. Yes\n    2. No\n  esc to cancel"),
             None
         );
     }
