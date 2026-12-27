@@ -203,6 +203,19 @@ pub fn attention_refinement_events(
     }
 }
 
+/// Whether `agent`'s pane may be the one on server `socket`. Pane ids repeat
+/// across tmux servers. A missing endpoint remains compatible for legacy hook
+/// rows, but when both sides know one they must name the same server before an
+/// occupant can own (or receive metadata from) the pane.
+pub fn on_endpoint(agent: &Agent, socket: Option<&str>) -> bool {
+    match (agent.tmux_socket.as_deref(), socket) {
+        (Some(known), Some(socket)) => {
+            tend::backend::pane_endpoints_match(agent.pane.as_deref(), known, socket)
+        }
+        _ => true,
+    }
+}
+
 /// Apply `events` to the pane, enforcing hook-authoritative precedence: if a
 /// *live* non-synthetic (real hook) row already owns `pane_id`, drop the whole
 /// update. A `Stopped` real row is a stale tombstone, not an owner — see
@@ -213,8 +226,12 @@ pub async fn apply_if_unowned(
     events: &[AgentEvent],
     source: StateSource,
 ) {
+    let socket = events.first().and_then(|ev| ev.id().tmux_socket.as_deref());
     let occupants = store.by_pane(pane_id).await;
-    if occupants.iter().any(occupant_is_authoritative) {
+    if occupants
+        .iter()
+        .any(|agent| on_endpoint(agent, socket) && occupant_is_authoritative(agent))
+    {
         tracing::debug!(
             pane = %pane_id,
             "synthetic: pane owned by a live hooked agent, dropping update",

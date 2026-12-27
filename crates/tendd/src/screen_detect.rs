@@ -261,20 +261,6 @@ fn synthetic_id(pane: &PaneInfo) -> AgentId {
     }
 }
 
-/// Pane ids repeat across tmux servers. A missing endpoint remains compatible
-/// for legacy hook rows, but when both sides know one they must name the same
-/// server before an occupant can own (or receive metadata from) this capture.
-fn same_pane_endpoint(agent: &tend::Agent, pane: &PaneInfo) -> bool {
-    match (agent.tmux_socket.as_deref(), pane.socket.as_deref()) {
-        (Some(agent_endpoint), Some(pane_endpoint)) => tend::backend::pane_endpoints_match(
-            agent.pane.as_deref(),
-            agent_endpoint,
-            pane_endpoint,
-        ),
-        _ => true,
-    }
-}
-
 /// The periodic screen detector. Owns the loaded manifests and the per-pane
 /// last-classified-state map that makes ingestion state-change-only.
 struct ScreenDetector {
@@ -515,7 +501,7 @@ impl ScreenDetector {
             .by_pane(&pane_id)
             .await
             .into_iter()
-            .filter(|agent| same_pane_endpoint(agent, pane))
+            .filter(|agent| synthetic::on_endpoint(agent, pane.socket.as_deref()))
             .collect();
         let (codex_owner, claude_owner) = observable_hook_owners(&occupants);
         let ownership = synthetic::pane_ownership(&occupants, OffsetDateTime::now_utc());
@@ -587,31 +573,10 @@ impl ScreenDetector {
             state: owner_state,
         } = ownership
         {
-            // The owning agent's hooks cannot report attention, so this pane
-            // gets the attention signal ONLY — applied to the real row, and
-            // never tracked: `tracked` drives the stop-sweep, and a real row is
-            // not ours to stop.
-            let events = attention_events(
-                id,
-                owner_state,
-                state,
-                observation.startup,
-                &manifest.name,
-                &occupants,
-            );
-            if events.is_empty() {
-                return recap_changed;
-            }
-            for ev in &events {
-                self.store.apply_observed(ev, StateSource::Screen).await;
-            }
-            tracing::debug!(
-                pane = %pane_id,
-                agent = %manifest.name,
-                ?state,
-                "screen detection refined an attention-blind hook row",
-            );
-            return true;
+            return self
+                .refine_attention(id, owner_state, &observation, manifest, &occupants)
+                .await
+                || recap_changed;
         }
 
         let id = synthetic_id(pane);
@@ -624,6 +589,44 @@ impl ScreenDetector {
         );
         synthetic::apply_if_unowned(&self.store, &pane_id, &events, StateSource::Screen).await;
         self.tracked.insert(pane_id);
+        true
+    }
+
+    /// Give an attention-blind hook row the one signal its hooks cannot
+    /// report. Returns whether anything was applied.
+    async fn refine_attention(
+        &self,
+        id: AgentId,
+        owner_state: AgentState,
+        observation: &Observation,
+        manifest: &AgentManifest,
+        occupants: &[tend::Agent],
+    ) -> bool {
+        // The owning agent's hooks cannot report attention, so this pane
+        // gets the attention signal ONLY — applied to the real row, and
+        // never tracked: `tracked` drives the stop-sweep, and a real row is
+        // not ours to stop.
+        let pane = id.pane.clone();
+        let events = attention_events(
+            id,
+            owner_state,
+            observation.state,
+            observation.startup,
+            &manifest.name,
+            occupants,
+        );
+        if events.is_empty() {
+            return false;
+        }
+        for ev in &events {
+            self.store.apply_observed(ev, StateSource::Screen).await;
+        }
+        tracing::debug!(
+            pane = pane.as_deref(),
+            agent = %manifest.name,
+            state = ?observation.state,
+            "screen detection refined an attention-blind hook row",
+        );
         true
     }
 
@@ -650,10 +653,14 @@ impl ScreenDetector {
             self.unread_since.remove(&key);
             return false;
         }
-        let since = *self.unread_since.entry(key).or_insert_with(Instant::now);
+        let since = *self
+            .unread_since
+            .entry(key.clone())
+            .or_insert_with(Instant::now);
         if since.elapsed() < UNREAD_SCREEN_RELEASE {
             return false;
         }
+        self.unread_since.remove(&key);
         let events = synthetic::state_events(
             id,
             SyntheticState::Idle,
@@ -984,9 +991,9 @@ mod tests {
             .await;
         let mut owner = store.by_session("codex-on-amux").await.unwrap();
 
-        assert!(same_pane_endpoint(&owner, &candidate));
+        assert!(synthetic::on_endpoint(&owner, candidate.socket.as_deref()));
         owner.tmux_socket = Some("default".into());
-        assert!(!same_pane_endpoint(&owner, &candidate));
+        assert!(!synthetic::on_endpoint(&owner, candidate.socket.as_deref()));
     }
 
     /// The regression this pairs with the `STARTUP_ATTENTION_WINDOW` carve-out:
@@ -1149,6 +1156,26 @@ mod tests {
             let mut det = detector(vec![backend], store.clone());
             det.run_tick().await;
             assert_eq!(store.by_pane("%1").await[0].state, held);
+            // A hooked agent in the same-numbered pane of another server owns
+            // nothing here.
+            store
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        kind: AgentKind::ClaudeCode,
+                        session_id: "elsewhere".into(),
+                        surface: None,
+                        pane: Some("%1".into()),
+                        tmux_socket: Some("amux".into()),
+                        cwd: None,
+                    },
+                    at: OffsetDateTime::now_utc(),
+                })
+                .await;
+            let row = || async {
+                let mut rows = store.by_pane("%1").await;
+                rows.retain(|row| row.session_id.starts_with(SYNTHETIC_SESSION_PREFIX));
+                rows.remove(0)
+            };
 
             let wait_out = |det: &mut ScreenDetector| {
                 for since in det.unread_since.values_mut() {
@@ -1163,17 +1190,17 @@ mod tests {
             assert_eq!(det.run_tick().await, 0);
             show(UNREAD);
             assert_eq!(det.run_tick().await, 0);
-            assert_eq!(store.by_pane("%1").await[0].state, held);
+            assert_eq!(row().await.state, held);
 
             wait_out(&mut det);
             assert_eq!(det.run_tick().await, 1);
-            assert_eq!(store.by_pane("%1").await[0].state, AgentState::Idle);
+            assert_eq!(row().await.state, AgentState::Idle);
             assert_eq!(det.run_tick().await, 0, "once");
 
             // The same screen coming back counts again.
             show(screen);
             assert_eq!(det.run_tick().await, 1);
-            assert_eq!(store.by_pane("%1").await[0].state, held);
+            assert_eq!(row().await.state, held);
         }
     }
 
@@ -1296,15 +1323,15 @@ mod tests {
             assert_eq!(store.by_pane("%1").await[0].state, expected);
 
             let mut transitions = store.subscribe();
-            for found in tend::discovery::discover_from_panes(std::slice::from_ref(&candidate)) {
-                assert_eq!(found.kind, AgentKind::Codex);
-                store
-                    .apply(&tend::discovery::synthesize_started(
-                        &found,
-                        OffsetDateTime::now_utc(),
-                    ))
-                    .await;
-            }
+            let found = tend::discovery::discover_from_panes(std::slice::from_ref(&candidate));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, AgentKind::Codex);
+            store
+                .apply(&tend::discovery::synthesize_started(
+                    &found[0],
+                    OffsetDateTime::now_utc(),
+                ))
+                .await;
 
             let rows = store.by_pane("%1").await;
             assert_eq!(rows.len(), 1);

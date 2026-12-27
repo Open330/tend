@@ -578,15 +578,24 @@ fn pane_identity_matches(
     }
 }
 
+/// Whether `row` is about an agent of `kind`. A screen-detected row keeps kind
+/// `Unknown` and names its agent in `model`; one not named yet is taken as it.
+pub(crate) fn row_is_agent(row: &crate::Agent, kind: AgentKind) -> bool {
+    row.kind == kind
+        || (row.kind == AgentKind::Unknown
+            && row
+                .model
+                .as_deref()
+                .is_none_or(|name| classify_command(name) == Some(kind)))
+}
+
 /// Whether the live row `agent` already stands for `d`: the same kind of
-/// agent in the pane, or the pane's screen-detected row, whose kind is always
-/// `Unknown`.
+/// agent in the pane, or the pane's screen-detected row about that agent.
 fn already_known(agent: &crate::Agent, d: &Discovered) -> bool {
     agent.state != crate::AgentState::Stopped
         && pane_identity_matches(agent.pane.as_deref(), agent.tmux_socket.as_deref(), &d.pane)
         && (agent.kind == d.kind
-            || (agent.kind == AgentKind::Unknown
-                && agent.session_id == synthetic_session_id(&d.pane)))
+            || (agent.session_id == synthetic_session_id(&d.pane) && row_is_agent(agent, d.kind)))
 }
 
 /// Build a synthetic `AgentEvent::Started` for one discovered pane.
@@ -1345,6 +1354,11 @@ mod tests {
             &row(AgentKind::Codex, "real", waiting),
             &found
         ));
+        for (name, known) in [("codex", true), ("claude", false)] {
+            let mut named = row(AgentKind::Unknown, &screen, waiting);
+            named.model = Some(name.into());
+            assert_eq!(already_known(&named, &found), known, "{name}");
+        }
         assert!(!already_known(
             &row(AgentKind::Unknown, "other", waiting),
             &found

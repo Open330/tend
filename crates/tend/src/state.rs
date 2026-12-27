@@ -1971,28 +1971,38 @@ enum Admission {
     ExistingIn(&'static [AgentState]),
 }
 
-/// Judge a `Started` for a synthetic row that already exists. Returns `false`
-/// when the event should be dropped.
-///
-/// Process discovery announces what runs in a pane, not a session's state. A
-/// live row of the same kind, or of kind `Unknown` (the screen detector's,
-/// which keeps no kind), is that same agent: resetting it to `Idle` would hide
-/// a question or a running turn until the detector's next tick. A row of
-/// another kind is about an agent that left, so it is dropped and minted
-/// again; kept, its old kind would make discovery announce this one on every
-/// pass.
-fn admit_placeholder_start(agents: &mut HashMap<String, Agent>, id: &AgentId) -> bool {
-    if !is_synthetic(&id.session_id) {
-        return true;
+/// What a `Started` for a synthetic id means for the row already under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceholderStart {
+    /// The row is that same agent, still running: nothing started.
+    Known,
+    /// The row is about another agent, which left.
+    Replaces,
+    /// Mint or revive as any start does.
+    Starts,
+}
+
+/// Judge a placeholder `Started`. Process discovery announces what runs in a
+/// pane, not a session's state: resetting the live row of the same agent to
+/// `Idle` would hide a question or a running turn until the screen detector's
+/// next tick. A row of another agent is minted again; kept, it would hold that
+/// agent's question, and its kind would make discovery announce this one on
+/// every pass.
+fn placeholder_start(agents: &HashMap<String, Agent>, id: &AgentId) -> PlaceholderStart {
+    let row = agents.get(&id.session_id).filter(|row| {
+        is_synthetic(&row.session_id)
+            && row.kind != AgentKind::Task
+            && id
+                .pane
+                .as_deref()
+                .is_some_and(|pane| same_pane_identity(row, pane, id.tmux_socket.as_deref()))
+    });
+    match row {
+        None => PlaceholderStart::Starts,
+        Some(row) if !crate::discovery::row_is_agent(row, id.kind) => PlaceholderStart::Replaces,
+        Some(row) if row.state == AgentState::Stopped => PlaceholderStart::Starts,
+        Some(_) => PlaceholderStart::Known,
     }
-    let Some(row) = agents.get(&id.session_id) else {
-        return true;
-    };
-    if row.kind == id.kind || row.kind == AgentKind::Unknown || id.kind == AgentKind::Unknown {
-        return row.state == AgentState::Stopped;
-    }
-    agents.remove(&id.session_id);
-    true
 }
 
 /// Reconcile pane occupants for an incoming `Started` event.
@@ -2601,7 +2611,8 @@ impl Store {
 
         if let Some(pane) = id.pane.as_deref() {
             if matches!(ev, AgentEvent::Started { .. }) {
-                if !admit_placeholder_start(&mut agents, id) {
+                let start = placeholder_start(&agents, id);
+                if start == PlaceholderStart::Known {
                     return;
                 }
                 if !reconcile_pane_for_started(
@@ -2613,6 +2624,9 @@ impl Store {
                     source,
                 ) {
                     return;
+                }
+                if start == PlaceholderStart::Replaces {
+                    agents.remove(&id.session_id);
                 }
             } else if !is_synthetic(&id.session_id) {
                 // A session may have started paneless when the agent hook
@@ -8094,6 +8108,75 @@ mod tests {
             assert_eq!(after[0].state, AgentState::WaitingInput, "{kind:?}");
             assert_eq!(after[0].last_activity_at, before[0].last_activity_at);
             assert!(transitions.try_recv().is_err(), "{kind:?}");
+        }
+    }
+
+    /// A screen row has no kind, only the agent's name. One restored from
+    /// before a daemon restart may be about an agent that has since left, and
+    /// its question must not outlive it, above all under an agent whose screen
+    /// is never read.
+    #[tokio::test]
+    async fn a_placeholder_start_replaces_a_screen_row_of_another_agent() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        for (found, expected) in [
+            (AgentKind::Codex, AgentState::WaitingInput),
+            (AgentKind::Opencode, AgentState::Idle),
+        ] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::NotificationFired {
+                    id: placeholder(AgentKind::Unknown),
+                    level: crate::event::NotificationLevel::NeedsInput,
+                    message: "codex is waiting".into(),
+                    at: now,
+                })
+                .await;
+            store
+                .apply(&AgentEvent::Heartbeat {
+                    id: placeholder(AgentKind::Unknown),
+                    model: Some("codex".into()),
+                    context_used_pct: None,
+                    cost_usd: None,
+                    rate_limit_5h_pct: None,
+                    rate_limit_5h_resets_at: None,
+                    rate_limit_7d_pct: None,
+                    rate_limit_7d_resets_at: None,
+                    at: now,
+                })
+                .await;
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder(found),
+                    at: now + time::Duration::seconds(30),
+                })
+                .await;
+            let rows = store.snapshot().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, expected, "{found:?}");
+        }
+    }
+
+    /// A task may be registered under any name, a placeholder's included.
+    #[tokio::test]
+    async fn a_placeholder_start_never_drops_a_task_or_another_panes_row() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        for (kind, pane) in [(AgentKind::Task, "%1"), (AgentKind::Codex, "%2")] {
+            let mut agents = HashMap::new();
+            agents.insert(
+                "synthetic-%1".to_owned(),
+                Agent::new(
+                    kind,
+                    "synthetic-%1".into(),
+                    None,
+                    Some(pane.into()),
+                    None,
+                    now,
+                ),
+            );
+            assert_eq!(
+                placeholder_start(&agents, &placeholder(AgentKind::ClaudeCode)),
+                PlaceholderStart::Starts
+            );
         }
     }
 
