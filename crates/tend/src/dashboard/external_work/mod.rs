@@ -135,9 +135,14 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
-/// `text` with its lines (and tabs) joined by single spaces.
+/// `text` with its lines (and tabs) joined by single spaces. Text without any
+/// is returned byte for byte: a request committed before a stop is matched
+/// against the contract built again.
 fn one_line(text: &str) -> String {
-    text.split(['\n', '\r', '\t'])
+    if !text.contains(['\n', '\t']) {
+        return text.to_owned();
+    }
+    text.split(['\n', '\t'])
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()

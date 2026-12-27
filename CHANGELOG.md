@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The approval card of a send to an external participant goes away when its engagement expires or is revoked before you answer. It stayed on Home, though approving it could no longer send anything.
 - `tend external engagements` says `expired` for an engagement past its end. It said `live`.
-- A question of several lines to an external participant is sent after you approve it. It was refused at that point, because its line breaks did not fit the task record. The participant reads the text as written. A question that could not be sent for another reason, such as the same criterion twice, is refused before you are asked.
+- A question of several lines to an external participant is sent after you approve it. It was refused at that point, because its line breaks did not fit the task record. The participant reads the text as written. A question that could not be sent for another reason, such as the same criterion twice or Windows line endings, is refused before you are asked.
 
 ## [0.10.93] - 2026-12-27
 

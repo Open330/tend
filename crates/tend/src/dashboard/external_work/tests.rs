@@ -3853,6 +3853,29 @@ async fn an_assignment_of_several_lines_is_sent_as_written() {
     assert_eq!(view["acceptance_criteria"], json!([criterion]));
 }
 
+/// The contract of a text without line breaks is the text itself, spaces
+/// included: recovery matches it against what an older version committed.
+#[test]
+fn a_contract_changes_only_text_with_line_breaks() {
+    let contract = |objective: &str| {
+        let payload = Payload::Assignment {
+            objective: objective.into(),
+            acceptance_criteria: vec![" Lists  them ".into()],
+            basis_revision: None,
+            inputs: Vec::new(),
+            brief: None,
+        };
+        payload.contract("xo_1").unwrap()
+    };
+    let kept = contract(" Compare  results ");
+    assert_eq!(kept.objective, " Compare  results ");
+    assert_eq!(kept.acceptance_criteria, [" Lists  them "]);
+    assert_eq!(
+        contract(" Compare\n\tresults ").objective,
+        "Compare results"
+    );
+}
+
 /// An assignment the mailbox would refuse at the send is refused before the
 /// owner is asked.
 #[tokio::test]
