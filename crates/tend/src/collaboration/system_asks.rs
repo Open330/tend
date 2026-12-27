@@ -295,10 +295,11 @@ pub(super) fn abandoned(
 ) -> bool {
     match kind {
         SystemAskKind::Recovery => {
-            let vanished = parent
-                .interruption
-                .as_ref()
-                .is_some_and(|info| info.active && info.reason == "binding_unavailable");
+            let vanished = parent.interruption.as_ref().is_some_and(|info| {
+                info.active
+                    && (info.reason == "binding_unavailable"
+                        || info.reason == super::undelivered::RECIPIENT_WINDOW_UNCONFIRMED)
+            });
             let person_sent = parent.from.console || parent.initiator.is_some();
             !parent.from.agent_session_id.starts_with("tend:")
                 && (vanished

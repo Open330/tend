@@ -5799,6 +5799,7 @@ mod tests {
             .await
             .unwrap();
         let pane = PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
@@ -9039,6 +9040,7 @@ mod tests {
 
     fn pane(id: &str) -> PaneInfo {
         PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,

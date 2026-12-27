@@ -515,6 +515,7 @@ async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
     let mut row = store.requests.read().await[&id].clone();
     row.sender_follow = Some(SenderFollowState {
         slot: Some(RecipientSlot {
+            server_started_at: None,
             room: row.from.room.clone(),
             workspace_id: None,
             work_id: None,
@@ -532,11 +533,27 @@ async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
         holder.alias = Some("builder".into());
         holder
     };
+    // Its window counts as the same one only while the tmux server that holds
+    // it is known to be older than the request.
+    let started = |at: Option<i64>| {
+        let mut panes = panes();
+        for pane in &mut panes {
+            pane.server_started_at = at;
+        }
+        panes
+    };
+    let restarted = OffsetDateTime::now_utc().unix_timestamp();
     for (participants, panes, expected) in [
-        (vec![holder("worker-2")], panes(), (0, 1, 0)),
+        (vec![holder("worker-2")], started(Some(1)), (0, 1, 0)),
+        (
+            vec![holder("worker-2")],
+            started(Some(restarted)),
+            (0, 0, 1),
+        ),
+        (vec![holder("worker-2")], started(None), (0, 0, 1)),
         (
             vec![holder("worker-2"), holder("worker-3")],
-            panes(),
+            started(Some(1)),
             (0, 0, 1),
         ),
         (Vec::new(), Vec::new(), (0, 0, 1)),

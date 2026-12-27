@@ -7333,6 +7333,7 @@ pub(crate) mod tests {
         let mut row = agent("%1", "s1", AgentKind::ClaudeCode, AgentState::Idle);
         row.tmux_socket = None;
         let mut pane = tend::tmux::PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
@@ -8767,6 +8768,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
 
     pub(crate) fn test_pane(pane_id: &str) -> tend::tmux::PaneInfo {
         tend::tmux::PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,

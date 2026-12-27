@@ -4560,6 +4560,7 @@ mod tests {
         window_name: &str,
     ) -> PaneInfo {
         PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
@@ -9971,6 +9972,7 @@ mod tests {
             fetched_at: OffsetDateTime::now_utc(),
         };
         let herdr = scanner::herdr_scan_result(vec![crate::tmux::PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
@@ -10007,6 +10009,7 @@ mod tests {
             HostKind::Rmux,
             vec![(
                 crate::tmux::PaneInfo {
+                    server_started_at: None,
                     session_group: None,
                     agent_program: None,
                     worker_launch_id: None,
@@ -10044,6 +10047,7 @@ mod tests {
     #[test]
     fn non_tmux_rows_become_a_work_only_by_their_managed_work_mark() {
         let pane = |id: &str, window: &str| crate::tmux::PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: Some("codex".into()),
             worker_launch_id: None,
@@ -10112,6 +10116,7 @@ mod tests {
         let rmux: SharedBackend = Arc::new(InventoryBackend {
             kind: HostKind::Rmux,
             panes: vec![crate::tmux::PaneInfo {
+                server_started_at: None,
                 session_group: None,
                 agent_program: None,
                 worker_launch_id: None,

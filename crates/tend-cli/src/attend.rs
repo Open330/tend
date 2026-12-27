@@ -540,6 +540,7 @@ mod tests {
 
     fn pane(id: &str, session: &str, window: u32, idx: u32) -> PaneInfo {
         PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,

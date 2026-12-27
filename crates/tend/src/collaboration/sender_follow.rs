@@ -11,7 +11,9 @@
 //! not in the pane scan and with no live registry row, and exactly one other
 //! live session holds that alias (or, failing that, that role), the request's
 //! sender is rebound to it. A session that merely reuses the sender's pane
-//! inherits nothing, as everywhere else in the mailbox. The reply wake and the right to read the reply move with
+//! inherits nothing, as everywhere else in the mailbox. Nor does one in a
+//! window that only reuses the sender's window id after the terminal server
+//! restarted (`RecipientSlot::same_window`). The reply wake and the right to read the reply move with
 //! it. With no single successor, a human item is opened after
 //! [`SENDER_GONE_GRACE`] instead of dropping the wake silently. The wake stays
 //! owed either way, so a returning session still gets it.
@@ -41,6 +43,10 @@ pub struct SenderFollowState {
     /// The human item opened because the sender is gone with no successor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone_action_request_id: Option<String>,
+    /// When that item was opened, a session under the sender's name was in
+    /// a window not established to be the sender's: said in the item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_unconfirmed: bool,
 }
 
 /// The names `sender` can be followed by: its alias and its first role, in
@@ -63,6 +69,8 @@ pub(super) fn sender_slot(
         work_id,
         role: sender.roles.first().cloned(),
         alias: sender.alias.clone(),
+        // Not known here: judged by when the request was made.
+        server_started_at: None,
     })
 }
 
@@ -74,7 +82,8 @@ pub enum SenderWhereabouts {
     Present,
     /// The session is gone and exactly this one session holds its slot.
     Successor(Box<Participant>),
-    /// The session is gone and no single session holds its slot.
+    /// The session is gone and no single session holds its slot, or the one
+    /// that does is not established to be in the sender's own window.
     Gone,
 }
 
@@ -141,11 +150,36 @@ pub fn sender_whereabouts(
             .collect();
         match holders.as_slice() {
             [] => {}
-            [successor] => return SenderWhereabouts::Successor(Box::new((*successor).clone())),
+            [successor] if slot.same_window(successor, panes, request.created_at) => {
+                return SenderWhereabouts::Successor(Box::new((*successor).clone()));
+            }
             _ => return SenderWhereabouts::Gone,
         }
     }
     SenderWhereabouts::Gone
+}
+
+/// The slots `request`'s sender can be followed by, one per name it had.
+fn named_slots(request: &CollaborationRequest) -> Vec<RecipientSlot> {
+    let Some(slot) = request
+        .sender_follow
+        .as_ref()
+        .and_then(|follow| follow.slot.as_ref())
+    else {
+        return Vec::new();
+    };
+    let by = |role: Option<String>, alias: Option<String>| RecipientSlot {
+        role,
+        alias,
+        ..slot.clone()
+    };
+    [
+        slot.alias.clone().map(|alias| by(None, Some(alias))),
+        slot.role.clone().map(|role| by(Some(role), None)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Whether any session holds one of the names `request`'s sender had, even
@@ -156,39 +190,53 @@ pub(super) fn slot_may_be_held(
     participants: &[Participant],
     panes: &[PaneInfo],
 ) -> bool {
-    let Some(slot) = request
-        .sender_follow
-        .as_ref()
-        .and_then(|follow| follow.slot.as_ref())
-    else {
-        return false;
-    };
-    let by = |role: Option<String>, alias: Option<String>| RecipientSlot {
-        role,
-        alias,
-        ..slot.clone()
-    };
-    let names = [
-        slot.alias.clone().map(|alias| by(None, Some(alias))),
-        slot.role.clone().map(|role| by(Some(role), None)),
-    ];
-    panes.is_empty()
-        || names.into_iter().flatten().any(|name| {
-            participants
-                .iter()
-                .any(|p| !p.same_session(&request.from) && name.held_by(p, panes))
+    let names = named_slots(request);
+    !names.is_empty()
+        && (panes.is_empty()
+            || names.iter().any(|name| {
+                participants
+                    .iter()
+                    .any(|p| !p.same_session(&request.from) && name.held_by(p, panes))
+            }))
+}
+
+/// Whether a session holds one of the names `request`'s sender had in a
+/// window not established to be the sender's.
+pub(super) fn held_by_a_stranger(
+    request: &CollaborationRequest,
+    participants: &[Participant],
+    panes: &[PaneInfo],
+) -> bool {
+    named_slots(request).iter().any(|name| {
+        participants.iter().any(|p| {
+            !p.same_session(&request.from)
+                && !p.same_session(&request.to)
+                && name.held_by(p, panes)
+                && !name.same_window(p, panes, request.created_at)
         })
+    })
 }
 
 /// The text of a gone-sender item about `parent`'s reply.
 pub(super) fn gone_sender_body(parent: &CollaborationRequest) -> String {
     let status = parent.status;
+    let withheld = if parent
+        .sender_follow
+        .as_ref()
+        .is_some_and(|follow| follow.window_unconfirmed)
+    {
+        "\nAnother session has the same name in a window with the same id, but Tend cannot confirm \
+         that it is the sender's window (the terminal server restarted since, or does not say \
+         when it started), so the reply was not given to it."
+    } else {
+        ""
+    };
     format!(
         "The reply to request {id} ({status:?}) arrived, but its sender session {session} \
          ({label}) is gone and no single session holds its slot, so nobody was told.\n\
          Read the reply with `tend msg list --scope all --request-id {id} --full` and decide whether to hand it to another \
          agent. Answering this item records that you have seen it; it does not move the \
-         reply. If the sender's session returns, it is still woken.",
+         reply. If the sender's session returns, it is still woken.{withheld}",
         id = parent.id,
         session = parent.from.agent_session_id,
         label = parent.from.label(),
@@ -325,6 +373,12 @@ impl CollaborationStore {
                 .is_some_and(|follow| follow.gone_action_request_id.is_some())
         {
             return Ok(None);
+        }
+        if self.withheld_from_window(parent) {
+            parent
+                .sender_follow
+                .get_or_insert_with(SenderFollowState::default)
+                .window_unconfirmed = true;
         }
         // An open item about the same gone sender, in the same room, takes
         // this reply too instead of a second item.
@@ -511,6 +565,7 @@ impl CollaborationStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::undelivered;
     use super::*;
     use crate::collaboration::{CollaborationOptions, NewRequest};
     use std::sync::Arc;
@@ -528,6 +583,19 @@ mod tests {
         let mut worker = participant(session, pane, Some("codex"));
         worker.launch_purpose = super::super::LaunchPurpose::Worker;
         worker
+    }
+
+    /// The panes of `holders`, on a server that started at `started`.
+    fn panes_since(holders: &[Participant], started: Option<i64>) -> Vec<PaneInfo> {
+        holders
+            .iter()
+            .map(|holder| PaneInfo {
+                workspace_id: None,
+                work_id: None,
+                server_started_at: started,
+                ..work_pane(&holder.pane, &holder.room.window_id)
+            })
+            .collect()
     }
 
     async fn replied(store: &Arc<CollaborationStore>, sender: &Participant) -> String {
@@ -581,7 +649,7 @@ mod tests {
         let successor = participant("lead-2", "%1", Some("lead"));
         let scan = [successor.clone(), worker("reviewer", "%9")];
         assert_eq!(
-            sender_whereabouts(&request, &scan, &[], &[]),
+            sender_whereabouts(&request, &scan, &[], &panes_since(&scan, Some(1))),
             SenderWhereabouts::Successor(Box::new(successor.clone()))
         );
         let rebound = store
@@ -653,9 +721,71 @@ mod tests {
         let mut successor = participant("lead-10", "%6", None);
         successor.roles = vec!["implementer".into()];
         assert_eq!(
-            sender_whereabouts(&request, std::slice::from_ref(&successor), &[], &[]),
+            sender_whereabouts(
+                &request,
+                std::slice::from_ref(&successor),
+                &[],
+                &panes_since(std::slice::from_ref(&successor), Some(1))
+            ),
             SenderWhereabouts::Successor(Box::new(successor))
         );
+    }
+
+    /// Observed on 2026-12-27: requests of November were rebound to a
+    /// session started that day, whose window had their sender's window id
+    /// and minted alias after a tmux server restart.
+    #[tokio::test]
+    async fn a_reply_stays_when_the_window_is_not_the_senders() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("lead-1", "%1", Some("codex"));
+        let id = replied(&store, &lead).await;
+        let request = row(&store, &id).await;
+        let made = request.created_at.unix_timestamp();
+        let scan = [participant("stranger", "%1", Some("codex"))];
+        // Started later, in the same second, or at a time it does not say.
+        for started in [Some(made + 60), Some(made), None] {
+            let panes = panes_since(&scan, started);
+            assert_eq!(
+                sender_whereabouts(&request, &scan, &[], &panes),
+                SenderWhereabouts::Gone,
+                "{started:?}"
+            );
+            assert_eq!(
+                undelivered::reply_reason(&request, &scan, &panes),
+                undelivered::Reason::WindowUnconfirmed
+            );
+        }
+        assert_eq!(
+            undelivered::reply_reason(&request, &[], &[]),
+            undelivered::Reason::SessionGone
+        );
+
+        // The reason is read with the request; the row itself is untouched.
+        store.note_undelivered(vec![(
+            id.clone(),
+            undelivered::Part::Reply,
+            undelivered::Reason::WindowUnconfirmed,
+        )]);
+        let mut read = store
+            .peek_for(&worker("reviewer", "%9"), &id)
+            .await
+            .unwrap();
+        store.observe_undelivered(&mut read);
+        let note = read.execution_observation.unwrap().undelivered.unwrap();
+        assert_eq!(note.reason, undelivered::Reason::WindowUnconfirmed);
+        assert_eq!(row(&store, &id).await, request);
+
+        // The person's item says why too.
+        {
+            let mut requests = store.requests.write().await;
+            requests.get_mut(&id).unwrap().reply.as_mut().unwrap().at -= SENDER_GONE_GRACE;
+        }
+        let item = store.report_gone_sender(&id).await.unwrap().unwrap();
+        assert!(item.body.contains("the same id"), "{}", item.body);
+        // Read by the returned sender: nothing is left to explain.
+        let mut read = store.get_for(&lead, &id).await.unwrap();
+        store.observe_undelivered(&mut read);
+        assert!(read.execution_observation.is_none());
     }
 
     /// On 2026-11-12 an upgrade opened a reply-wake item for every owed
@@ -727,6 +857,7 @@ mod tests {
 
     fn work_pane(id: &str, window: &str) -> PaneInfo {
         PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,

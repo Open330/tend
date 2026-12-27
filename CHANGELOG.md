@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend external engagements` says `expired` for an engagement past its end. It said `live`.
 - An agent without Tend's hooks that waits on a question, or works, no longer turns idle for about two seconds every 30 seconds. Looking for new agents announced it again each time and reset its state, so it left Your turn and could be notified about again.
 - A question of several lines to an external participant is sent after you approve it. It was refused at that point, because its line breaks did not fit the task record. The participant reads the text as written. A question that could not be sent for another reason, such as the same criterion twice or Windows line endings between its lines, is refused before you are asked.
+- A reply, or a request not yet delivered, no longer goes to an unrelated agent after the terminal server restarts. New windows get the old window ids and the same names (`codex`), and Tend took them for the old ones. It now follows a name only in a window it can confirm, on a server running since before the request. What it does not hand over says why in `tend msg` and `tend_inbox`, and a sender waiting on such a request is told after two minutes. In zellij, cmux and herdr, which do not say when they started, a new session no longer takes over what the one before it was waiting for.
 
 ## [0.10.93] - 2026-12-27
 

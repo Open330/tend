@@ -193,6 +193,8 @@ impl PaneBackend for RefusingWakeBackend {
 
 pub(crate) fn collaboration_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
     PaneInfo {
+        // Long before any request in these tests.
+        server_started_at: Some(1),
         session_group: None,
         agent_program: None,
         worker_launch_id: None,

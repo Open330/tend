@@ -153,6 +153,7 @@ async fn external_endpoints_are_excluded_from_wake_and_successor_and_slot() {
     ));
     assert!(successor_for(&request, &[pane("%2", "worker")], &[], &[]).is_none());
     let slot = RecipientSlot {
+        server_started_at: None,
         room: pane("%2", "worker").room,
         workspace_id: None,
         work_id: None,

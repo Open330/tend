@@ -357,6 +357,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
     let agents = store.snapshot().await;
     let stranded = stranded_requests(collaboration, &agents).await;
     if requests.is_empty() && replies.is_empty() && questions.is_empty() && stranded.is_empty() {
+        collaboration.note_undelivered(Vec::new());
         return;
     }
     let listed_backends = backends.to_vec();
@@ -379,6 +380,14 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     // Follow vanished recipients for every undelivered request, quiet ones
     // included; a readdressed request comes back through the next pass.
+    note_undelivered(
+        collaboration,
+        stranded.iter().chain(&requests),
+        &replies,
+        &participants,
+        &agents,
+        &panes,
+    );
     for request in &stranded {
         follow_vanished_recipient(collaboration, request, &participants, &agents, &panes).await;
     }
@@ -389,7 +398,9 @@ async fn wake_idle_collaboration_peers_with_inflight(
     let mut protected = Vec::new();
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
-        if !tend::collaboration::peer_input_ready(&request.to, &panes) {
+        if !tend::collaboration::peer_input_ready(&request.to, &panes)
+            || tend::collaboration::undelivered::pending_pane_replaced(&request, &panes)
+        {
             continue;
         }
         if request.review_can_wake() {
@@ -605,7 +616,9 @@ fn note_ready_pending(
 
 /// Undelivered requests (quiet ones included) whose pinned session is no
 /// longer registered at its pane. Checked against the registry first so a
-/// lingering quiet notice to a present agent costs no pane scan.
+/// lingering quiet notice to a present agent costs no pane scan. Requests
+/// waiting for a launching pane's agent are among them: they follow no one,
+/// but are checked for a pane that now has another's id.
 async fn stranded_requests(
     collaboration: &CollaborationStore,
     agents: &[tend::state::Agent],
@@ -615,12 +628,11 @@ async fn stranded_requests(
         .await
         .into_iter()
         .filter(|request| {
-            !tend::collaboration::is_pending_session(&request.to.agent_session_id)
-                && !agents.iter().any(|agent| {
-                    agent.session_id == request.to.agent_session_id
-                        && agent.state != tend::AgentState::Stopped
-                        && agent.pane.as_deref() == Some(request.to.pane.as_str())
-                })
+            !agents.iter().any(|agent| {
+                agent.session_id == request.to.agent_session_id
+                    && agent.state != tend::AgentState::Stopped
+                    && agent.pane.as_deref() == Some(request.to.pane.as_str())
+            })
         })
         .collect()
 }
@@ -655,6 +667,50 @@ async fn follow_vanished_recipient(
             tracing::warn!(request_id = request.id, %error, "failed to readdress request");
         }
     }
+}
+
+/// Leave, for whoever reads them, why requests and replies found no one this
+/// pass. A scan that listed no pane at all says nothing about who is gone.
+fn note_undelivered<'a>(
+    collaboration: &CollaborationStore,
+    requests: impl Iterator<Item = &'a CollaborationRequest>,
+    replies: &[CollaborationRequest],
+    participants: &[tend::collaboration::Participant],
+    agents: &[tend::state::Agent],
+    panes: &[tend::tmux::PaneInfo],
+) {
+    use tend::collaboration::sender_follow::{sender_whereabouts, SenderWhereabouts};
+    use tend::collaboration::undelivered::{
+        pending_pane_replaced, reply_reason, request_reason, Part, Reason,
+    };
+    if panes.is_empty() {
+        return;
+    }
+    let mut found = Vec::new();
+    for request in requests {
+        if pending_pane_replaced(request, panes) {
+            found.push((request.id.clone(), Part::Request, Reason::WindowUnconfirmed));
+        } else if !tend::collaboration::is_pending_session(&request.to.agent_session_id)
+            && !request.to.console
+            && !request.to.is_external()
+            && !participants.iter().any(|p| p.same_session(&request.to))
+            && !agents.iter().any(|agent| {
+                agent.session_id == request.to.agent_session_id
+                    && agent.state != tend::AgentState::Stopped
+            })
+            && tend::collaboration::successor_for(request, participants, agents, panes).is_none()
+        {
+            let reason = request_reason(request, participants, panes);
+            found.push((request.id.clone(), Part::Request, reason));
+        }
+    }
+    for request in replies {
+        if sender_whereabouts(request, participants, agents, panes) == SenderWhereabouts::Gone {
+            let reason = reply_reason(request, participants, panes);
+            found.push((request.id.clone(), Part::Reply, reason));
+        }
+    }
+    collaboration.note_undelivered(found);
 }
 
 /// Withdraw gone-sender items whose reply has since been read or delivered.

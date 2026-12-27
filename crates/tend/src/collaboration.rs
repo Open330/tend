@@ -12,6 +12,7 @@ mod external_relay;
 pub mod instruction;
 mod obligations;
 pub mod turn_offer;
+pub mod undelivered;
 pub(crate) use contract::deserialize_report_input;
 pub use contract::{
     task_contract_schema, task_report_schema, CriterionOutcome, CriterionReport, EvidenceKind,
@@ -1569,14 +1570,18 @@ pub struct DelegationRef {
     pub request_id: String,
 }
 
-/// Read-time observations on an open execute request. Neither carries authority
-/// or binds activity in the recipient session to this particular request.
+/// Read-time observations, never stored. The first two are on an open execute
+/// request only. None carries authority or binds activity in the recipient
+/// session to this particular request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_state: Option<AgentState>,
+    /// Why this request, or the reply to it, has not been handed over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered: Option<undelivered::Undelivered>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2355,6 +2360,11 @@ pub struct RecipientSlot {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// When the server holding that window started, for a slot known by its
+    /// window alone. Rows from before this was recorded, and sender slots,
+    /// are judged by when the request was made instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_started_at: Option<i64>,
 }
 
 impl RecipientSlot {
@@ -2366,13 +2376,47 @@ impl RecipientSlot {
         alias: Option<&str>,
     ) -> Self {
         let pane = pane_of(recipient, panes);
-        Self {
+        let mut slot = Self {
             room: recipient.room.clone(),
             workspace_id: pane.and_then(|pane| pane.workspace_id.clone()),
             work_id: pane.and_then(|pane| pane.work_id.clone()),
             role: role.map(str::to_string),
             alias: alias.map(str::to_string),
+            server_started_at: None,
+        };
+        if !slot.durable() {
+            slot.server_started_at = pane.and_then(|pane| pane.server_started_at);
         }
+        slot
+    }
+
+    /// Known by its Work, which outlives the terminal server, and not by a
+    /// window id, which the next server hands out again.
+    fn durable(&self) -> bool {
+        self.workspace_id.is_some() && self.work_id.is_some()
+    }
+
+    /// Whether `holder`, who holds this slot now ([`Self::held_by`]), is
+    /// established to be in the window meant when the request was made at
+    /// `made`, and not in one that got the same id from a later server.
+    ///
+    /// Names do not tell the two apart: Tend mints the same ones in every
+    /// window. A server that does not say when it started leaves it open,
+    /// which counts as no. Start times are whole seconds, so a server that
+    /// started in the very second of the request does not count either.
+    pub fn same_window(
+        &self,
+        holder: &Participant,
+        panes: &[PaneInfo],
+        made: OffsetDateTime,
+    ) -> bool {
+        self.durable()
+            || pane_of(holder, panes)
+                .and_then(|pane| pane.server_started_at)
+                .is_some_and(|started| match self.server_started_at {
+                    Some(recorded) => started == recorded,
+                    None => started < made.unix_timestamp(),
+                })
     }
 
     /// Whether `participant` holds this slot now.
@@ -2422,8 +2466,7 @@ impl RecipientSlot {
             (None, None) => true,
             _ => false,
         };
-        let durable = |slot: &Self| slot.workspace_id.is_some() && slot.work_id.is_some();
-        let same_work = if durable(self) && durable(other) {
+        let same_work = if self.durable() && other.durable() {
             self.workspace_id == other.workspace_id && self.work_id == other.work_id
         } else {
             self.room == other.room
@@ -2491,6 +2534,7 @@ pub fn resolve_slot_path(
         work_id: Some(work),
         role,
         alias,
+        server_started_at: None,
     };
     let matches: Vec<_> = participants
         .iter()
@@ -2514,7 +2558,9 @@ pub fn resolve_slot_path(
 /// relocation): that is the same recipient. Otherwise, for a slot-addressed
 /// request only, the one live worker now holding the slot. Never when the
 /// pinned session still has a live registry row (it may only be momentarily
-/// out of the pane scan), and never to a choice between several.
+/// out of the pane scan), never to a choice between several, and never to a
+/// window not established to be the one addressed
+/// ([`RecipientSlot::same_window`]).
 pub fn successor_for(
     request: &CollaborationRequest,
     participants: &[Participant],
@@ -2551,7 +2597,9 @@ pub fn successor_for(
         })
         .collect();
     match holders.as_slice() {
-        [successor] => Some((*successor).clone()),
+        [successor] if slot.same_window(successor, panes, request.created_at) => {
+            Some((*successor).clone())
+        }
         _ => None,
     }
 }
@@ -4044,6 +4092,9 @@ pub struct CollaborationStore {
     /// last pass, by delivery's own predicate: request id to the ready row's
     /// (pane, socket, session). Only the undelivered-wake bound reads it.
     ready_pending_recipients: std::sync::Mutex<HashMap<String, wake_retry::ReadyRecipient>>,
+    /// What the waker's last pass could not hand over, and why
+    /// (`undelivered.rs`). `None` until the first pass.
+    undelivered: std::sync::Mutex<Option<HashMap<String, undelivered::Undelivered>>>,
     /// Evidence facts, the current pass and the close switch for the
     /// subject check of human items (`subject_check.rs`).
     subject: subject_check::SubjectRuntime,
@@ -4111,6 +4162,7 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             expire_queued_after: AtomicU64::new(0),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
+            undelivered: std::sync::Mutex::new(None),
             subject: subject_check::SubjectRuntime::default(),
             external_events: std::sync::Mutex::new(HashMap::new()),
             external_outbound: std::sync::RwLock::new(None),
@@ -4256,6 +4308,7 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             expire_queued_after: AtomicU64::new(0),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
+            undelivered: std::sync::Mutex::new(None),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
             external_events: std::sync::Mutex::new(HashMap::new()),
             external_outbound: std::sync::RwLock::new(None),
@@ -5101,7 +5154,7 @@ impl CollaborationStore {
         // Distinguish a missing/foreign id from an already finished request,
         // without acknowledging a reply just to explain acceptance failure.
         let request = self.peek_for(caller, request_id).await?;
-        if !addresses(&request.to, caller) {
+        if !addresses(&request.to, caller) || self.withheld_from_pane(&request) {
             return Err(CollaborationError::NotParticipant(request_id.to_string()));
         }
         Err(CollaborationError::AlreadyTerminal(request_id.to_string()))
@@ -5126,6 +5179,7 @@ impl CollaborationStore {
                 .values()
                 .filter(|r| {
                     addresses(&r.to, caller)
+                        && !self.withheld_from_pane(r)
                         && selected.is_none_or(|id| r.id == id)
                         && (selected.is_some()
                             || r.bypasses_primary_protection()
@@ -5993,6 +6047,7 @@ impl CollaborationStore {
                 request.execution_observation = Some(Box::new(ExecutionObservation {
                     pending_approval_request_id: Some(id),
                     recipient_state: None,
+                    undelivered: None,
                 }));
             }
         }
@@ -10943,6 +10998,7 @@ mod tests {
 
     fn pane_info(pane_id: &str) -> PaneInfo {
         PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
@@ -14866,13 +14922,13 @@ mod purpose_promote_tests;
 pub mod queue_expiry;
 #[cfg(test)]
 mod recipient_slot_tests;
-#[cfg(all(test, unix))]
-mod reused_window_tests;
 mod recovery;
 mod recovery_page;
 pub mod redact;
 pub mod refusal;
 mod retirement;
+#[cfg(all(test, unix))]
+mod reused_window_tests;
 pub mod sender_cancel;
 pub mod sender_follow;
 pub mod start_failed;

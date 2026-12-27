@@ -860,6 +860,7 @@ impl CollaborationStore {
             .filter(|request| {
                 request.status == RequestStatus::Queued
                     && addresses(&request.to, caller)
+                    && !self.withheld_from_pane(request)
                     // Judged against the session as it is now.
                     && (request.awaits_turn_boundary(caller)
                         // Console (including Fleet) requests are already eligible for
