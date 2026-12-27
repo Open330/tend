@@ -207,6 +207,12 @@ fn answer(
     }
 }
 
+/// Home's height on a screen this tall. Windows places a new window up to a
+/// few steps down from the top, and the title bar and taskbar need room too.
+fn home_height(screen: Option<f64>) -> f64 {
+    screen.map_or(860.0, |screen| (screen - 200.0).clamp(400.0, 860.0))
+}
+
 /// Open Home, or say on screen why it did not open: this answers a click.
 fn open_home(
     target: &EventLoopWindowTarget<UserEvent>,
@@ -250,9 +256,15 @@ fn try_open_home(
         return Ok(());
     }
     let dashboard = settings::load().map_err(|error| error.to_string())?;
+    let screen = target.primary_monitor().map(|monitor| {
+        monitor
+            .size()
+            .to_logical::<f64>(monitor.scale_factor())
+            .height
+    });
     let window = WindowBuilder::new()
         .with_title(identity::DISPLAY_NAME)
-        .with_inner_size(tao::dpi::LogicalSize::new(520.0, 860.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(520.0, home_height(screen)))
         // The app icon on the taskbar: every room lit in its state colour,
         // the working room in paper, as tend.ico and the other platforms.
         .with_window_icon(
