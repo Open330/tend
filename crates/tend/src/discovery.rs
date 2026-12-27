@@ -578,6 +578,44 @@ fn pane_identity_matches(
     }
 }
 
+/// Whether one word of `name` is the CLI's: `my-codex` is Codex, `magyar` is
+/// not `agy`.
+fn names_agent(name: &str, kind: AgentKind) -> bool {
+    let words: &[&str] = match kind {
+        AgentKind::ClaudeCode => &["claude"],
+        AgentKind::Codex => &["codex"],
+        AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::Opencode => &["opencode"],
+        AgentKind::Copilot => &["copilot"],
+        AgentKind::Task | AgentKind::Unknown => &[],
+    };
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| words.iter().any(|word| part.eq_ignore_ascii_case(word)))
+}
+
+/// Whether `row` is about an agent of `kind`. A screen-detected row keeps kind
+/// `Unknown` and names its agent in `model`: a manifest's name (`codex`, a
+/// custom `my-codex`) or a host's label (`OpenCode CLI`). One that names no
+/// agent, or another, is not it: such a row is minted once more, while a wrong
+/// match could hold a question of an agent that left.
+pub(crate) fn row_is_agent(row: &crate::Agent, kind: AgentKind) -> bool {
+    row.kind == kind
+        || (row.kind == AgentKind::Unknown
+            && row
+                .model
+                .as_deref()
+                .is_some_and(|name| names_agent(name, kind)))
+}
+
+/// Whether the live row `agent` already stands for `d`: the same kind of
+/// agent in the pane, or the pane's screen-detected row about that agent.
+fn already_known(agent: &crate::Agent, d: &Discovered) -> bool {
+    agent.state != crate::AgentState::Stopped
+        && pane_identity_matches(agent.pane.as_deref(), agent.tmux_socket.as_deref(), &d.pane)
+        && (agent.kind == d.kind
+            || (agent.session_id == synthetic_session_id(&d.pane) && row_is_agent(agent, d.kind)))
+}
+
 /// Build a synthetic `AgentEvent::Started` for one discovered pane.
 ///
 /// `cwd` is intentionally `None`: tmux doesn't expose the pane's working
@@ -663,15 +701,9 @@ pub async fn run_discovery(
     let now = OffsetDateTime::now_utc();
 
     for d in discovered {
-        // Skip panes that already have a non-stopped agent of the same kind.
         // The store's apply logic does the same check, but doing it here too
         // keeps the summary count honest.
-        let already_known = snapshot.iter().any(|a| {
-            a.kind == d.kind
-                && pane_identity_matches(a.pane.as_deref(), a.tmux_socket.as_deref(), &d.pane)
-                && a.state != crate::AgentState::Stopped
-        });
-        if already_known {
+        if snapshot.iter().any(|agent| already_known(agent, &d)) {
             report.skipped_known += 1;
             continue;
         }
@@ -1308,6 +1340,68 @@ mod tests {
         ));
         assert!(!pane_identity_matches(Some("%42"), Some("amux"), &default,));
         assert!(!pane_identity_matches(Some("%42"), None, &default));
+    }
+
+    #[test]
+    fn a_label_names_an_agent_by_a_whole_word() {
+        assert!(names_agent("OpenCode CLI", AgentKind::Opencode));
+        assert!(names_agent("Claude Code", AgentKind::ClaudeCode));
+        assert!(names_agent("agy", AgentKind::Antigravity));
+        assert!(!names_agent("magyar-codex", AgentKind::Antigravity));
+        assert!(!names_agent("", AgentKind::Codex));
+    }
+
+    #[test]
+    fn a_screen_detected_row_is_already_known() {
+        let mut found = Discovered {
+            pane: pane("%1", "codex"),
+            kind: AgentKind::Codex,
+        };
+        found.pane.socket = Some("default".into());
+        let row = |kind, session: &str, state| {
+            let mut row = crate::Agent::new(
+                kind,
+                session.into(),
+                None,
+                Some("%1".into()),
+                None,
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            row.tmux_socket = Some("default".into());
+            row.state = state;
+            row.model = Some("codex".into());
+            row
+        };
+        let screen = synthetic_session_id(&found.pane);
+        let waiting = crate::AgentState::WaitingInput;
+        assert!(already_known(
+            &row(AgentKind::Codex, "real", waiting),
+            &found
+        ));
+        for (name, known) in [
+            (Some("codex"), true),
+            (Some("my-codex"), true),
+            (Some("Codex CLI"), true),
+            (Some("claude"), false),
+            (Some("cursor"), false),
+            (None, false),
+        ] {
+            let mut named = row(AgentKind::Unknown, &screen, waiting);
+            named.model = name.map(str::to_owned);
+            assert_eq!(already_known(&named, &found), known, "{name:?}");
+        }
+        assert!(!already_known(
+            &row(AgentKind::Unknown, "other", waiting),
+            &found
+        ));
+        assert!(!already_known(
+            &row(AgentKind::ClaudeCode, &screen, waiting),
+            &found
+        ));
+        assert!(!already_known(
+            &row(AgentKind::Unknown, &screen, crate::AgentState::Stopped),
+            &found
+        ));
     }
 
     #[test]

@@ -788,7 +788,7 @@ impl Agent {
         .find(|text| !text.trim().is_empty())
     }
 
-    fn new(
+    pub(crate) fn new(
         kind: AgentKind,
         session_id: String,
         surface: Option<SurfaceRef>,
@@ -1971,6 +1971,42 @@ enum Admission {
     ExistingIn(&'static [AgentState]),
 }
 
+/// What a `Started` for a synthetic id means for the row already under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceholderStart {
+    /// The row is that same agent, still running, or no placeholder at all
+    /// (a task may carry any name): leave it.
+    Keeps,
+    /// The row is about another agent, which left.
+    Replaces,
+    /// Mint or revive as any start does.
+    Starts,
+}
+
+/// Judge a placeholder `Started`. Process discovery announces what runs in a
+/// pane, not a session's state: resetting the live row of the same agent to
+/// `Idle` would hide a question or a running turn until the screen detector's
+/// next tick. A row of another agent is minted again; kept, it would hold that
+/// agent's question, and its kind would make discovery announce this one on
+/// every pass.
+fn placeholder_start(agents: &HashMap<String, Agent>, id: &AgentId) -> PlaceholderStart {
+    if !is_synthetic(&id.session_id) {
+        return PlaceholderStart::Starts;
+    }
+    let same_pane = |row: &Agent| {
+        id.pane
+            .as_deref()
+            .is_some_and(|pane| same_pane_identity(row, pane, id.tmux_socket.as_deref()))
+    };
+    match agents.get(&id.session_id) {
+        None => PlaceholderStart::Starts,
+        Some(row) if row.kind == AgentKind::Task || !same_pane(row) => PlaceholderStart::Keeps,
+        Some(row) if !crate::discovery::row_is_agent(row, id.kind) => PlaceholderStart::Replaces,
+        Some(row) if row.state == AgentState::Stopped => PlaceholderStart::Starts,
+        Some(_) => PlaceholderStart::Keeps,
+    }
+}
+
 /// Reconcile pane occupants for an incoming `Started` event.
 ///
 /// Returns `false` when the event should be dropped (re-running `tend sync`
@@ -2577,6 +2613,10 @@ impl Store {
 
         if let Some(pane) = id.pane.as_deref() {
             if matches!(ev, AgentEvent::Started { .. }) {
+                let start = placeholder_start(&agents, id);
+                if start == PlaceholderStart::Keeps {
+                    return;
+                }
                 if !reconcile_pane_for_started(
                     &mut agents,
                     &id.session_id,
@@ -2586,6 +2626,9 @@ impl Store {
                     source,
                 ) {
                     return;
+                }
+                if start == PlaceholderStart::Replaces {
+                    agents.remove(&id.session_id);
                 }
             } else if !is_synthetic(&id.session_id) {
                 // A session may have started paneless when the agent hook
@@ -8022,6 +8065,190 @@ mod tests {
         let snap = store.snapshot().await;
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].started_at, now);
+    }
+
+    fn placeholder(kind: AgentKind) -> AgentId {
+        AgentId {
+            tmux_socket: None,
+            kind,
+            session_id: "synthetic-%1".into(),
+            surface: None,
+            pane: Some("%1".into()),
+            cwd: None,
+        }
+    }
+
+    /// How the screen detector names a row's agent.
+    fn named(kind: AgentKind, at: OffsetDateTime) -> AgentEvent {
+        AgentEvent::Heartbeat {
+            id: placeholder(kind),
+            model: Some("codex".into()),
+            context_used_pct: None,
+            cost_usd: None,
+            rate_limit_5h_pct: None,
+            rate_limit_5h_resets_at: None,
+            rate_limit_7d_pct: None,
+            rate_limit_7d_resets_at: None,
+            at,
+        }
+    }
+
+    /// Discovery names what runs in the pane; it knows nothing of a session's
+    /// state. A row the screen detector keeps (kind `Unknown`) or one of the
+    /// same kind stays as it is.
+    #[tokio::test]
+    async fn a_repeated_placeholder_start_keeps_the_state_of_a_live_row() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        for kind in [AgentKind::Unknown, AgentKind::Codex] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::NotificationFired {
+                    id: placeholder(kind),
+                    level: crate::event::NotificationLevel::NeedsInput,
+                    message: "codex is waiting".into(),
+                    at: now,
+                })
+                .await;
+            store.apply(&named(kind, now)).await;
+            let before = store.snapshot().await;
+            assert_eq!(before[0].state, AgentState::WaitingInput);
+            let mut transitions = store.subscribe();
+
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder(AgentKind::Codex),
+                    at: now + time::Duration::seconds(30),
+                })
+                .await;
+
+            let after = store.snapshot().await;
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].state, AgentState::WaitingInput, "{kind:?}");
+            assert_eq!(after[0].last_activity_at, before[0].last_activity_at);
+            assert!(transitions.try_recv().is_err(), "{kind:?}");
+        }
+    }
+
+    /// A screen row has no kind, only the agent's name. One restored from
+    /// before a daemon restart may be about an agent that has since left, and
+    /// its question must not outlive it, above all under an agent whose screen
+    /// is never read.
+    #[tokio::test]
+    async fn a_placeholder_start_replaces_a_screen_row_of_another_agent() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        for (found, expected) in [
+            (AgentKind::Codex, AgentState::WaitingInput),
+            (AgentKind::Opencode, AgentState::Idle),
+        ] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::NotificationFired {
+                    id: placeholder(AgentKind::Unknown),
+                    level: crate::event::NotificationLevel::NeedsInput,
+                    message: "codex is waiting".into(),
+                    at: now,
+                })
+                .await;
+            store.apply(&named(AgentKind::Unknown, now)).await;
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder(found),
+                    at: now + time::Duration::seconds(30),
+                })
+                .await;
+            let rows = store.snapshot().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, expected, "{found:?}");
+        }
+    }
+
+    /// A task may be registered under any name, a placeholder's included.
+    #[tokio::test]
+    async fn a_placeholder_start_leaves_a_task_of_that_name_alone() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        let store = Store::shared();
+        let working = AgentEvent::ToolStarted {
+            id: placeholder(AgentKind::Task),
+            tool: "build".into(),
+            subagent: None,
+            command: None,
+            at: now,
+        };
+        store.apply(&working).await;
+        store
+            .apply(&AgentEvent::Started {
+                id: placeholder(AgentKind::ClaudeCode),
+                at: now + time::Duration::seconds(30),
+            })
+            .await;
+        let rows = store.snapshot().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, AgentKind::Task);
+        assert_eq!(rows[0].state, AgentState::Working);
+    }
+
+    /// Another agent in the pane is another session, whether or not the end
+    /// of the first was seen. The row takes its kind, so discovery knows it on
+    /// the next pass instead of announcing it every time.
+    #[tokio::test]
+    async fn a_placeholder_start_of_another_agent_replaces_the_row() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        let later = now + time::Duration::seconds(30);
+        for ended in [false, true] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::NotificationFired {
+                    id: placeholder(AgentKind::Codex),
+                    level: crate::event::NotificationLevel::NeedsInput,
+                    message: "codex is waiting".into(),
+                    at: now,
+                })
+                .await;
+            if ended {
+                store
+                    .apply(&AgentEvent::SessionEnded {
+                        id: placeholder(AgentKind::Codex),
+                        at: now,
+                    })
+                    .await;
+            }
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder(AgentKind::ClaudeCode),
+                    at: later,
+                })
+                .await;
+            let rows = store.snapshot().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].kind, AgentKind::ClaudeCode, "ended: {ended}");
+            assert_eq!(rows[0].state, AgentState::Idle);
+            assert_eq!(rows[0].started_at, later);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_start_revives_a_stopped_screen_row() {
+        let now = datetime!(2026-04-24 12:00:00 UTC);
+        let store = Store::shared();
+        for event in [
+            AgentEvent::Started {
+                id: placeholder(AgentKind::Unknown),
+                at: now,
+            },
+            AgentEvent::SessionEnded {
+                id: placeholder(AgentKind::Unknown),
+                at: now,
+            },
+            AgentEvent::Started {
+                id: placeholder(AgentKind::Codex),
+                at: now + time::Duration::seconds(30),
+            },
+        ] {
+            store.apply(&event).await;
+        }
+        let rows = store.snapshot().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, AgentState::Idle);
     }
 
     #[tokio::test]

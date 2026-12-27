@@ -223,7 +223,7 @@ fn attention_events(
 /// Whether a synthetic row on the pane already shows `screen`. `last_state`
 /// remembers what we last classified, not what the registry holds now: other
 /// writers move a synthetic row behind our back — the reconciler's stale sweep
-/// flips it to `Stopped`, `tend sync` re-mints it as `Idle` — and a pane that
+/// flips it to `Stopped`, discovery then revives it as `Idle` — and a pane that
 /// stays on one screen would then never be re-applied.
 fn synthetic_row_shows(occupants: &[tend::Agent], screen: ScreenState) -> bool {
     occupants.iter().any(|agent| {
@@ -261,20 +261,6 @@ fn synthetic_id(pane: &PaneInfo) -> AgentId {
     }
 }
 
-/// Pane ids repeat across tmux servers. A missing endpoint remains compatible
-/// for legacy hook rows, but when both sides know one they must name the same
-/// server before an occupant can own (or receive metadata from) this capture.
-fn same_pane_endpoint(agent: &tend::Agent, pane: &PaneInfo) -> bool {
-    match (agent.tmux_socket.as_deref(), pane.socket.as_deref()) {
-        (Some(agent_endpoint), Some(pane_endpoint)) => tend::backend::pane_endpoints_match(
-            agent.pane.as_deref(),
-            agent_endpoint,
-            pane_endpoint,
-        ),
-        _ => true,
-    }
-}
-
 /// The periodic screen detector. Owns the loaded manifests and the per-pane
 /// last-classified-state map that makes ingestion state-change-only.
 struct ScreenDetector {
@@ -292,6 +278,9 @@ struct ScreenDetector {
     tracked: HashSet<String>,
     recap_probes: HashMap<(String, Option<String>), RecapProbe>,
     claude_idle: HashMap<(String, Option<String>), (String, OffsetDateTime)>,
+    /// When a pane's screen stopped matching any rule (see
+    /// [`UNREAD_SCREEN_RELEASE`]).
+    unread_since: HashMap<(String, Option<String>), Instant>,
 }
 
 struct RecapProbe {
@@ -306,6 +295,11 @@ struct RecapProbe {
 /// it every tick; a Working Codex recap or a missed Claude `Stop` can wait
 /// this long.
 const WORKING_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// How long a screen no rule matches may keep a synthetic row waiting or
+/// working. A moment between two known screens keeps the state; past this the
+/// last one is no longer evidence, and a row left on it would ask for the
+/// person, or claim to work, until the agent exits.
+const UNREAD_SCREEN_RELEASE: Duration = Duration::from_secs(30);
 /// Fallback re-capture of an unchanged, not-Working hook-owned pane.
 const IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -390,6 +384,11 @@ impl ScreenDetector {
                 .iter()
                 .any(|(_, pane, _)| &pane.pane_id == id && &pane.socket == socket)
         });
+        self.unread_since.retain(|(id, socket), _| {
+            candidates
+                .iter()
+                .any(|(_, pane, _)| &pane.pane_id == id && &pane.socket == socket)
+        });
         let mut changes = 0;
         for (backend_idx, pane, manifest) in candidates {
             if self.process_candidate(backend_idx, &pane, &manifest).await {
@@ -414,16 +413,12 @@ impl ScreenDetector {
         // startup gate was never seen. Stopped rows are tombstones, not
         // occupants.
         let snapshot = self.store.snapshot().await;
-        let waiting_claude: HashSet<_> = snapshot
-            .iter()
-            .filter(|a| claude_dialog_recovery_candidate(a))
-            .filter_map(|a| a.pane.clone())
-            .collect();
-        let by_pane: HashMap<String, AgentKind> = snapshot
-            .into_iter()
-            .filter(|a| a.state != AgentState::Stopped)
-            .filter_map(|a| a.pane.clone().map(|pane| (pane, a.kind)))
-            .collect();
+        let mut by_pane: HashMap<&str, Vec<&tend::Agent>> = HashMap::new();
+        for agent in snapshot.iter().filter(|a| a.state != AgentState::Stopped) {
+            if let Some(pane) = agent.pane.as_deref() {
+                by_pane.entry(pane).or_default().push(agent);
+            }
+        }
 
         let backends = self.backends.clone();
         // `discover_from_panes` walks the process tree for wrapper panes, which
@@ -455,12 +450,22 @@ impl ScreenDetector {
         panes
             .into_iter()
             .filter_map(|(i, p, discovered)| {
-                if waiting_claude.contains(&p.pane_id) && discovered == Some(AgentKind::ClaudeCode)
+                let occupants = || {
+                    by_pane
+                        .get(p.pane_id.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| synthetic::on_endpoint(a, p.socket.as_deref()))
+                };
+                if discovered == Some(AgentKind::ClaudeCode)
+                    && occupants().any(|a| claude_dialog_recovery_candidate(a))
                 {
                     return Some((i, p, CLAUDE_WAIT_RECOVERY.clone()));
                 }
                 let direct = self.manifests.manifest_for_command(&p.current_command);
-                let registry_kind = by_pane.get(&p.pane_id).copied();
+                let registry_kind = occupants()
+                    .map(|a| a.kind)
+                    .find(|kind| *kind != AgentKind::Unknown);
                 // The registry knows which agent tend put on the pane; the
                 // foreground command only knows which process is in front, and
                 // for an npm install that is the `node` shim. So prefer the
@@ -502,7 +507,7 @@ impl ScreenDetector {
             .by_pane(&pane_id)
             .await
             .into_iter()
-            .filter(|agent| same_pane_endpoint(agent, pane))
+            .filter(|agent| synthetic::on_endpoint(agent, pane.socket.as_deref()))
             .collect();
         let (codex_owner, claude_owner) = observable_hook_owners(&occupants);
         let ownership = synthetic::pane_ownership(&occupants, OffsetDateTime::now_utc());
@@ -555,10 +560,14 @@ impl ScreenDetector {
             return recap_changed;
         }
 
-        // `None` = unknown screen → keep previous state, no change.
+        // `None` = unknown screen → keep previous state, for a while.
         let Some(observation) = classify_capture(manifest, &raw) else {
-            return recap_changed;
+            return self
+                .release_unread(pane, probe_key, manifest, &ownership, &occupants)
+                .await
+                || recap_changed;
         };
+        self.unread_since.remove(&probe_key);
         if self.already_applied(&pane_id, &observation, &ownership, &occupants) {
             return recap_changed; // no state or message change since last capture
         }
@@ -570,31 +579,10 @@ impl ScreenDetector {
             state: owner_state,
         } = ownership
         {
-            // The owning agent's hooks cannot report attention, so this pane
-            // gets the attention signal ONLY — applied to the real row, and
-            // never tracked: `tracked` drives the stop-sweep, and a real row is
-            // not ours to stop.
-            let events = attention_events(
-                id,
-                owner_state,
-                state,
-                observation.startup,
-                &manifest.name,
-                &occupants,
-            );
-            if events.is_empty() {
-                return recap_changed;
-            }
-            for ev in &events {
-                self.store.apply_observed(ev, StateSource::Screen).await;
-            }
-            tracing::debug!(
-                pane = %pane_id,
-                agent = %manifest.name,
-                ?state,
-                "screen detection refined an attention-blind hook row",
-            );
-            return true;
+            return self
+                .refine_attention(id, owner_state, &observation, manifest, &occupants)
+                .await
+                || recap_changed;
         }
 
         let id = synthetic_id(pane);
@@ -607,6 +595,86 @@ impl ScreenDetector {
         );
         synthetic::apply_if_unowned(&self.store, &pane_id, &events, StateSource::Screen).await;
         self.tracked.insert(pane_id);
+        true
+    }
+
+    /// Give an attention-blind hook row the one signal its hooks cannot
+    /// report. Returns whether anything was applied.
+    async fn refine_attention(
+        &self,
+        id: AgentId,
+        owner_state: AgentState,
+        observation: &Observation,
+        manifest: &AgentManifest,
+        occupants: &[tend::Agent],
+    ) -> bool {
+        // The owning agent's hooks cannot report attention, so this pane
+        // gets the attention signal ONLY — applied to the real row, and
+        // never tracked: `tracked` drives the stop-sweep, and a real row is
+        // not ours to stop.
+        let pane = id.pane.clone();
+        let events = attention_events(
+            id,
+            owner_state,
+            observation.state,
+            observation.startup,
+            &manifest.name,
+            occupants,
+        );
+        if events.is_empty() {
+            return false;
+        }
+        for ev in &events {
+            self.store.apply_observed(ev, StateSource::Screen).await;
+        }
+        tracing::debug!(
+            pane = pane.as_deref(),
+            agent = %manifest.name,
+            state = ?observation.state,
+            "screen detection refined an attention-blind hook row",
+        );
+        true
+    }
+
+    /// Move a synthetic row off a waiting or working state its screen has not
+    /// shown for [`UNREAD_SCREEN_RELEASE`]. Real rows are not ours to release.
+    async fn release_unread(
+        &mut self,
+        pane: &PaneInfo,
+        key: (String, Option<String>),
+        manifest: &AgentManifest,
+        ownership: &synthetic::PaneOwnership,
+        occupants: &[tend::Agent],
+    ) -> bool {
+        let id = synthetic_id(pane);
+        let held = matches!(ownership, synthetic::PaneOwnership::Free)
+            && occupants.iter().any(|agent| {
+                agent.session_id == id.session_id
+                    && matches!(
+                        agent.state,
+                        AgentState::Working | AgentState::WaitingInput | AgentState::WaitingChoice
+                    )
+            });
+        if !held {
+            self.unread_since.remove(&key);
+            return false;
+        }
+        let since = *self
+            .unread_since
+            .entry(key.clone())
+            .or_insert_with(Instant::now);
+        if since.elapsed() < UNREAD_SCREEN_RELEASE {
+            return false;
+        }
+        self.unread_since.remove(&key);
+        let events = synthetic::state_events(
+            id,
+            SyntheticState::Idle,
+            &manifest.name,
+            None,
+            OffsetDateTime::now_utc(),
+        );
+        synthetic::apply_if_unowned(&self.store, &pane.pane_id, &events, StateSource::Screen).await;
         true
     }
 
@@ -746,6 +814,7 @@ pub fn spawn_screen_detect_task(
         tracked: HashSet::new(),
         recap_probes: HashMap::new(),
         claude_idle: HashMap::new(),
+        unread_since: HashMap::new(),
     };
     Some(tokio::spawn(detector.run(shutdown_tx.subscribe())))
 }
@@ -875,6 +944,7 @@ mod tests {
             tracked: HashSet::new(),
             recap_probes: HashMap::new(),
             claude_idle: HashMap::new(),
+            unread_since: HashMap::new(),
         }
     }
 
@@ -927,9 +997,9 @@ mod tests {
             .await;
         let mut owner = store.by_session("codex-on-amux").await.unwrap();
 
-        assert!(same_pane_endpoint(&owner, &candidate));
+        assert!(synthetic::on_endpoint(&owner, candidate.socket.as_deref()));
         owner.tmux_socket = Some("default".into());
-        assert!(!same_pane_endpoint(&owner, &candidate));
+        assert!(!synthetic::on_endpoint(&owner, candidate.socket.as_deref()));
     }
 
     /// The regression this pairs with the `STARTUP_ATTENTION_WINDOW` carve-out:
@@ -1067,6 +1137,79 @@ mod tests {
         );
     }
 
+    /// A screen no rule reads (a draft in the composer, say) must not leave the
+    /// row waiting on an answered question, nor working after the turn.
+    #[tokio::test]
+    async fn a_screen_left_unread_releases_the_row_after_a_while() {
+        const UNREAD: &str = "ordinary log output with no markers";
+        for (screen, held) in [
+            (
+                "Do you want to allow this command? [y/n]",
+                AgentState::WaitingInput,
+            ),
+            ("⠋ Thinking\nesc to interrupt", AgentState::Working),
+        ] {
+            let captures = Arc::new(Mutex::new(HashMap::new()));
+            let show = |text: &str| {
+                captures.lock().unwrap().insert("%1".into(), text.into());
+            };
+            show(screen);
+            let backend: SharedBackend = Arc::new(FakeBackend::tmux(
+                vec![pane("%1", "cursor-agent")],
+                captures.clone(),
+            ));
+            let store = Store::shared();
+            let mut det = detector(vec![backend], store.clone());
+            det.run_tick().await;
+            assert_eq!(store.by_pane("%1").await[0].state, held);
+            // A hooked agent in the same-numbered pane of another server owns
+            // nothing here.
+            store
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        kind: AgentKind::ClaudeCode,
+                        session_id: "elsewhere".into(),
+                        surface: None,
+                        pane: Some("%1".into()),
+                        tmux_socket: Some("amux".into()),
+                        cwd: None,
+                    },
+                    at: OffsetDateTime::now_utc(),
+                })
+                .await;
+            let row = || async {
+                let mut rows = store.by_pane("%1").await;
+                rows.retain(|row| row.session_id.starts_with(SYNTHETIC_SESSION_PREFIX));
+                rows.remove(0)
+            };
+
+            let wait_out = |det: &mut ScreenDetector| {
+                for since in det.unread_since.values_mut() {
+                    *since = since.checked_sub(UNREAD_SCREEN_RELEASE).unwrap();
+                }
+            };
+            show(UNREAD);
+            assert_eq!(det.run_tick().await, 0);
+            // A screen read in between starts the wait over.
+            wait_out(&mut det);
+            show(screen);
+            assert_eq!(det.run_tick().await, 0);
+            show(UNREAD);
+            assert_eq!(det.run_tick().await, 0);
+            assert_eq!(row().await.state, held);
+
+            wait_out(&mut det);
+            assert_eq!(det.run_tick().await, 1);
+            assert_eq!(row().await.state, AgentState::Idle);
+            assert_eq!(det.run_tick().await, 0, "once");
+
+            // The same screen coming back counts again.
+            show(screen);
+            assert_eq!(det.run_tick().await, 1);
+            assert_eq!(row().await.state, held);
+        }
+    }
+
     /// A Claude started by hand has no hooks: its row says what the dialog on
     /// screen asks, and follows it to the next question.
     #[tokio::test]
@@ -1159,6 +1302,52 @@ mod tests {
         assert_eq!(store.by_pane("%1").await[0].state, AgentState::Stopped);
         assert_eq!(det.run_tick().await, 1, "stopped row is re-applied");
         assert_eq!(store.by_pane("%1").await[0].state, AgentState::Working);
+    }
+
+    /// The live failure: process discovery runs every 30 s and announced each
+    /// Codex without hooks again, because the row this detector minted has no
+    /// kind to match. A pane waiting on a question read as idle until the next
+    /// tick, and a working one looked finished.
+    #[tokio::test]
+    async fn process_discovery_leaves_a_screen_row_as_the_screen_says() {
+        const QUESTION: &str = "  Question 1/1 (1 unanswered)\n  Which one?\n\n  › 1. Left\n    2. Right\n\n  tab to add notes | enter to submit answer | esc to interrupt\n";
+        for (screen, expected) in [
+            (QUESTION, AgentState::WaitingInput),
+            (
+                "• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything\n",
+                AgentState::Working,
+            ),
+        ] {
+            let captures = Arc::new(Mutex::new(HashMap::new()));
+            captures.lock().unwrap().insert("%1".into(), screen.into());
+            let candidate = pane("%1", "codex");
+            let backend: SharedBackend =
+                Arc::new(FakeBackend::tmux(vec![candidate.clone()], captures));
+            let store = Store::shared();
+            let mut det = detector(vec![backend], store.clone());
+            assert_eq!(det.run_tick().await, 1);
+            assert_eq!(store.by_pane("%1").await[0].state, expected);
+
+            let mut transitions = store.subscribe();
+            let found = tend::discovery::discover_from_panes(std::slice::from_ref(&candidate));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, AgentKind::Codex);
+            store
+                .apply(&tend::discovery::synthesize_started(
+                    &found[0],
+                    OffsetDateTime::now_utc(),
+                ))
+                .await;
+
+            let rows = store.by_pane("%1").await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, expected, "discovery saw no new session");
+            assert!(
+                transitions.try_recv().is_err(),
+                "and nobody was told of one"
+            );
+            assert_eq!(det.run_tick().await, 0, "so there is nothing to put back");
+        }
     }
 
     #[tokio::test]

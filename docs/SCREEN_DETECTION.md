@@ -109,6 +109,9 @@ in a **fixed order**, and every choice below is deliberate:
 3. **`idle` last** — a bare prompt marker (`^> $`).
 4. **No match → `None` → keep previous state.** An unrecognized screen never
    *transitions* a row; only a positive match to a *different* category does.
+   The one exception is time: a synthetic row left waiting or working goes idle
+   once its screen has matched nothing for 30 seconds, so an answered question
+   cannot keep asking for you because a draft sits in the composer.
    This "unknown transitions are dropped" rule is what stops screen noise (a
    half-drawn frame, log output between turns) from flapping a row. The daemon
    also ingests **only on a state change** — a capture that classifies to the
