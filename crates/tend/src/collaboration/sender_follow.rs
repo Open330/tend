@@ -62,6 +62,7 @@ pub(super) fn sender_slot(
     {
         return None;
     }
+    let server_started_at = work.is_none().then_some(sender.server_started_at).flatten();
     let (workspace_id, work_id) = work.unzip();
     Some(RecipientSlot {
         room: sender.room.clone(),
@@ -69,8 +70,7 @@ pub(super) fn sender_slot(
         work_id,
         role: sender.roles.first().cloned(),
         alias: sender.alias.clone(),
-        // Not known here: judged by when the request was made.
-        server_started_at: None,
+        server_started_at,
     })
 }
 

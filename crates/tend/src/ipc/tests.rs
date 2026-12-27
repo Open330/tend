@@ -9,6 +9,7 @@ fn promote_topology(panes: &[(&str, &str)]) -> CollaborationTopology {
         participants: panes
             .iter()
             .map(|(pane, session)| collaboration::Participant {
+                server_started_at: None,
                 agent_kind: crate::event::AgentKind::Codex,
                 agent_session_id: (*session).into(),
                 pane: (*pane).into(),

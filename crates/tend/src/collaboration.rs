@@ -241,6 +241,14 @@ pub fn addresses(to: &Participant, caller: &Participant) -> bool {
             && caller.socket == to.socket
             && caller.room == to.room;
     }
+    // Before the session match: a stranger still launching in a pane of the
+    // same id has the very same pending id.
+    if to.agent_session_id.starts_with(PENDING_SESSION_PREFIX)
+        && to.server_started_at.is_some()
+        && to.server_started_at != caller.server_started_at
+    {
+        return false;
+    }
     if to.same_session(caller) {
         return true;
     }
@@ -343,7 +351,7 @@ fn dispatch_matches(
     existing.from.same_endpoint(from)
         && same_slot != Some(false)
         && (existing.to.same_endpoint(to)
-            || addresses(&existing.to, to)
+            || existing.addressed_to(to)
             || (to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX)
                 && addresses(to, &existing.to))
             || (((to.pane.is_empty() && to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX))
@@ -1118,6 +1126,11 @@ pub struct Participant {
     pub pane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// When the terminal server holding `pane` started, if it says. Pane and
+    /// window ids start over with a new server, so they name the same pane
+    /// only together with this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_started_at: Option<i64>,
     pub room: RoomId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_session_id: Option<String>,
@@ -2361,8 +2374,8 @@ pub struct RecipientSlot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
     /// When the server holding that window started, for a slot known by its
-    /// window alone. Rows from before this was recorded, and sender slots,
-    /// are judged by when the request was made instead.
+    /// window alone. Rows from before this was recorded are judged by when
+    /// the request was made instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_started_at: Option<i64>,
 }
@@ -3387,12 +3400,21 @@ fn incoming_caller_clause(caller: &Participant, values: &mut Vec<Value>) -> Stri
     if !caller.console && !is_pending_session(&caller.agent_session_id) {
         alternatives.push(
             "(to_agent_session_id LIKE 'pending-pane:%' AND to_pane = ? AND to_socket IS ?
-              AND to_room_host = ? AND to_room_socket IS ? AND to_room_window_id = ?)"
+              AND to_room_host = ? AND to_room_socket IS ? AND to_room_window_id = ?
+              AND CASE WHEN json_extract(payload, '$.to.server_started_at') IS NULL
+                  THEN created_at_ns >= ?
+                  ELSE json_extract(payload, '$.to.server_started_at') = ? END)"
                 .to_string(),
         );
         values.push(Value::Text(caller.pane.clone()));
         values.push(nullable_text(caller.socket.as_ref()));
         push_room_values(values, &caller.room);
+        // As `CollaborationRequest::addressed_to` reads it.
+        let started = caller.server_started_at;
+        values.push(Value::Integer(started.map_or(i64::MIN, |at| {
+            at.saturating_add(1).saturating_mul(1_000_000_000)
+        })));
+        values.push(started.map_or(Value::Null, Value::Integer));
         if let Some(launch_id) = caller.verified_launch_id.as_deref() {
             alternatives.push(
                 "(to_agent_session_id = ? AND to_pane = ? AND to_socket IS ?
@@ -3849,10 +3871,10 @@ fn request_visible(
 ) -> bool {
     match scope {
         MailboxScope::Caller => match mailbox {
-            RequestMailbox::Incoming => addresses(&request.to, caller),
+            RequestMailbox::Incoming => request.addressed_to(caller),
             RequestMailbox::Sent => request.from.same_session(caller),
             RequestMailbox::All => {
-                request.from.same_session(caller) || addresses(&request.to, caller)
+                request.from.same_session(caller) || request.addressed_to(caller)
             }
         },
         MailboxScope::Room => match mailbox {
@@ -4874,7 +4896,7 @@ impl CollaborationStore {
                 .ok_or_else(|| CollaborationError::ParentNotFound(parent_request_id.to_string()))?;
             let human_escalation = to.console
                 && input.human_action.is_some()
-                && (addresses(&parent.from, &from) || addresses(&parent.to, &from));
+                && (addresses(&parent.from, &from) || parent.addressed_to(&from));
             if !same_participant_pair(parent, &from, &to) && !human_escalation {
                 return Err(CollaborationError::InvalidParentScope(
                     parent_request_id.to_string(),
@@ -5154,7 +5176,7 @@ impl CollaborationStore {
         // Distinguish a missing/foreign id from an already finished request,
         // without acknowledging a reply just to explain acceptance failure.
         let request = self.peek_for(caller, request_id).await?;
-        if !addresses(&request.to, caller) || self.withheld_from_pane(&request) {
+        if !request.addressed_to(caller) {
             return Err(CollaborationError::NotParticipant(request_id.to_string()));
         }
         Err(CollaborationError::AlreadyTerminal(request_id.to_string()))
@@ -5178,8 +5200,7 @@ impl CollaborationStore {
             let mut eligible: Vec<_> = requests
                 .values()
                 .filter(|r| {
-                    addresses(&r.to, caller)
-                        && !self.withheld_from_pane(r)
+                    r.addressed_to(caller)
                         && selected.is_none_or(|id| r.id == id)
                         && (selected.is_some()
                             || r.bypasses_primary_protection()
@@ -5204,7 +5225,7 @@ impl CollaborationStore {
         {
             let requests = &mut staged;
             for request in requests.values_mut() {
-                if addresses(&request.to, caller)
+                if request.addressed_to(caller)
                     && selected.is_none_or(|id| request.id == id)
                     && (selected.is_some()
                         || request.bypasses_primary_protection()
@@ -5279,7 +5300,7 @@ impl CollaborationStore {
             let Some(request) = requests.get_mut(request_id) else {
                 return Err(CollaborationError::NotFound(request_id.to_string()));
             };
-            if !addresses(&request.to, caller) {
+            if !request.addressed_to(caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             if (!request.bypasses_primary_protection() && !caller.accepts_peer_work())
@@ -5360,7 +5381,7 @@ impl CollaborationStore {
             .get(request_id)
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.into()))?;
-        if !addresses(&updated.from, caller) && !addresses(&updated.to, caller) {
+        if !addresses(&updated.from, caller) && !updated.addressed_to(caller) {
             return Err(CollaborationError::NotParticipant(request_id.into()));
         }
         Self::reject_foreign_external_write(&updated, caller)?;
@@ -5709,7 +5730,7 @@ impl CollaborationStore {
             if device && involves_external(request) {
                 return Err(CollaborationError::NotFound(request_id.to_string()));
             }
-            if !addresses(&request.to, caller) {
+            if !request.addressed_to(caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             Self::reject_foreign_external_write(request, caller)?;
@@ -5876,7 +5897,7 @@ impl CollaborationStore {
                         updated.id,
                         updated.superseded_by.as_deref().unwrap_or_default()
                     ))
-                    && addresses(&n.to, caller)
+                    && n.addressed_to(caller)
             }) {
                 // Do not abandon text already in a terminal input buffer.
                 if notice.wake_delivery.is_none() {
@@ -5975,7 +5996,7 @@ impl CollaborationStore {
                         .interruption
                         .as_ref()
                         .is_some_and(|i| i.action_request_id.as_deref() == Some(request_id))
-                        && (addresses(&parent.from, caller) || addresses(&parent.to, caller))
+                        && (addresses(&parent.from, caller) || parent.addressed_to(caller))
                 });
             let approval_observer = requests.get(request_id).is_some_and(|request| {
                 request.to.console
@@ -5995,8 +6016,7 @@ impl CollaborationStore {
                                     parent.status,
                                     RequestStatus::Cancelled | RequestStatus::Expired
                                 )
-                                && (addresses(&parent.from, caller)
-                                    || addresses(&parent.to, caller))
+                                && (addresses(&parent.from, caller) || parent.addressed_to(caller))
                         })
             });
             let request = requests
@@ -6005,7 +6025,7 @@ impl CollaborationStore {
             let is_sender = request.from.same_session(caller);
             if !caller.console
                 && !is_sender
-                && !addresses(&request.to, caller)
+                && !request.addressed_to(caller)
                 && !recovery_observer
                 && !approval_observer
             {
@@ -6103,10 +6123,10 @@ impl CollaborationStore {
             .values()
             .filter(|request| match scope {
                 MailboxScope::Caller => match mailbox {
-                    RequestMailbox::Incoming => addresses(&request.to, caller),
+                    RequestMailbox::Incoming => request.addressed_to(caller),
                     RequestMailbox::Sent => request.from.same_session(caller),
                     RequestMailbox::All => {
-                        request.from.same_session(caller) || addresses(&request.to, caller)
+                        request.from.same_session(caller) || request.addressed_to(caller)
                     }
                 },
                 MailboxScope::Room => match mailbox {
@@ -6619,7 +6639,7 @@ impl CollaborationStore {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            if !addresses(&request.to, endpoint) {
+            if !request.addressed_to(endpoint) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             Self::check_attempt(request, attempt_id)?;
@@ -6705,7 +6725,7 @@ impl CollaborationStore {
             let request = staged
                 .get(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            if !addresses(&request.to, endpoint) {
+            if !request.addressed_to(endpoint) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             Self::check_attempt(request, attempt_id)?;
@@ -7231,7 +7251,7 @@ impl CollaborationStore {
                 .get(request_id)
                 .cloned()
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            if !addresses(&request.to, endpoint) {
+            if !request.addressed_to(endpoint) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             Self::check_attempt(&request, attempt_id)?;
@@ -7287,7 +7307,7 @@ impl CollaborationStore {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            if !addresses(&request.to, endpoint) {
+            if !request.addressed_to(endpoint) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
             match request.status {
@@ -7399,7 +7419,7 @@ impl CollaborationStore {
                 request.status == RequestStatus::Queued
                     && request.notified_at.is_none()
                     && !request.should_notify()
-                    && addresses(&request.to, recipient)
+                    && request.addressed_to(recipient)
             })
             .count()
     }
@@ -7908,7 +7928,7 @@ impl CollaborationStore {
             .await
             .values()
             .filter(|request| {
-                addresses(&request.to, participant)
+                request.addressed_to(participant)
                     && (request.status == RequestStatus::Queued || request.wake_delivery.is_some())
             })
             .count()
@@ -8485,6 +8505,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
         };
         let socket = pane.socket.clone().or(agent_socket);
         let participant = Participant {
+            server_started_at: pane.server_started_at,
             launch_purpose: LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,
@@ -9095,6 +9116,7 @@ fn tend_launched_agent_pane(pane: &PaneInfo, row: Option<&Agent>) -> bool {
 /// Build the pane-scoped participant a pending recipient is addressed as.
 fn pane_participant(pane: &PaneInfo, socket: Option<String>, row: Option<&Agent>) -> Participant {
     Participant {
+        server_started_at: pane.server_started_at,
         launch_purpose: LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -9256,6 +9278,7 @@ pub(crate) mod test_support {
     /// An idle Codex worker in `/repo`, window `@1`.
     pub(crate) fn participant(pane: &str, session: &str) -> Participant {
         Participant {
+            server_started_at: None,
             launch_purpose: LaunchPurpose::Worker,
             verified_launch_id: None,
             draining: false,
@@ -10863,6 +10886,7 @@ mod tests {
 
     fn participant(pane: &str, session: &str) -> Participant {
         Participant {
+            server_started_at: None,
             launch_purpose: LaunchPurpose::Worker,
             verified_launch_id: None,
             draining: false,
@@ -13856,6 +13880,7 @@ mod tests {
         // a codex pane starting next must not be handed `codex`.
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let registered = Participant {
+            server_started_at: None,
             alias: Some("claude".into()),
             ..participant("%1", "registered-session")
         };
@@ -13975,6 +14000,7 @@ mod tests {
 
         let scanned = vec![
             Participant {
+                server_started_at: None,
                 alias: Some("claude".into()),
                 ..a.clone()
             },
@@ -14009,6 +14035,7 @@ mod tests {
         // ambiguous for both of them.
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let minted = Participant {
+            server_started_at: None,
             alias: Some("claude".into()),
             ..participant("%2", "minted-session")
         };
@@ -14033,6 +14060,7 @@ mod tests {
         // Its own seeded name is not somebody else's claim on it.
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let mine = Participant {
+            server_started_at: None,
             alias: Some("claude".into()),
             ..participant("%2", "my-session")
         };

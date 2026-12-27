@@ -37,7 +37,7 @@ impl CollaborationStore {
             // A recovery question Tend opened for a request this session
             // sent or received is also waiting on the person; name that
             // exact action so it is reused rather than asked again.
-            if (mine || addresses(&request.to, caller)) && request.peer_interrupted() {
+            if (mine || request.addressed_to(caller)) && request.peer_interrupted() {
                 if let Some(action) = request
                     .interruption
                     .as_ref()
@@ -56,7 +56,7 @@ impl CollaborationStore {
                     }
                 }
             }
-            if addresses(&request.to, caller) {
+            if request.addressed_to(caller) {
                 if request.status == RequestStatus::Claimed
                     && request.expects_reply
                     && request.reply.is_none()

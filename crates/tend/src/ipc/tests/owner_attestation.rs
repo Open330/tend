@@ -295,12 +295,14 @@ async fn approval_card(
     mailbox: &collaboration::CollaborationStore,
 ) -> collaboration::CollaborationRequest {
     let sender = collaboration::Participant {
+        server_started_at: None,
         agent_session_id: "s-1".into(),
         pane: "%1".into(),
         agent_kind: AgentKind::ClaudeCode,
         ..collaboration::Participant::operator_console()
     };
     let sender = collaboration::Participant {
+        server_started_at: None,
         room: collaboration::RoomId {
             host: "tmux".into(),
             socket: Some("default".into()),

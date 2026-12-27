@@ -4591,6 +4591,7 @@ mod tests {
         window_id: &str,
     ) -> Participant {
         Participant {
+            server_started_at: None,
             launch_purpose: crate::collaboration::LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,

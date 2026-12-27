@@ -204,7 +204,7 @@ async fn probe_held_worker(
             })?;
             requests
                 .iter()
-                .any(|request| tend::collaboration::addresses(&request.to, peer))
+                .any(|request| request.addressed_to(peer))
                 .then_some((launch_id, peer, pane))
         })
         .collect();
@@ -1244,6 +1244,9 @@ async fn deliver_full_collaboration_request_bound(
     if pending.wake_delivery != Some(WakeDeliveryState::PromptWritten)
         && !Box::pin(prompt_free(store, recipient, backends)).await
     {
+        return false;
+    }
+    if !server_is_current(recipient, backends).await {
         return false;
     }
     let reserved_at = if pending.status == tend::collaboration::RequestStatus::Queued {
@@ -2367,12 +2370,10 @@ fn ready_collaboration_recipient(
     if !tend::collaboration::is_pending_session(&request.to.agent_session_id) {
         return None;
     }
-    idle_pending_recipient(participants, &request.to)
+    idle_pending_recipient(participants, request)
         .cloned()
         .or_else(|| {
-            let enriched = participants
-                .iter()
-                .find(|p| tend::collaboration::addresses(&request.to, p));
+            let enriched = participants.iter().find(|p| request.addressed_to(p));
             let pending = enriched
                 .filter(|p| tend::collaboration::is_pending_session(&p.agent_session_id))
                 .unwrap_or(&request.to);
@@ -2383,7 +2384,7 @@ fn ready_collaboration_recipient(
                     .verified_launch_id
                     .clone_from(&enriched.verified_launch_id);
             }
-            tend::collaboration::addresses(&request.to, &ready).then(|| {
+            request.addressed_to(&ready).then(|| {
                 ready
                     .agent_session_id
                     .clone_from(&request.to.agent_session_id);
@@ -2505,7 +2506,7 @@ fn delivery_bound_recipient(
     let mut bound = ready.clone();
     bound.agent_session_id.clone_from(&row.session_id);
     bound.agent_kind = row.kind;
-    tend::collaboration::addresses(to, &bound).then_some(bound)
+    request.addressed_to(&bound).then_some(bound)
 }
 
 /// Re-prove [`delivery_bound_recipient`]'s row under the pane input guard,
@@ -2559,11 +2560,10 @@ fn sole_real_row<'a>(
 /// window, and the refused reservation then repeated on every tick.
 fn idle_pending_recipient<'a>(
     participants: &'a [tend::collaboration::Participant],
-    to: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
 ) -> Option<&'a tend::collaboration::Participant> {
     participants.iter().find(|participant| {
-        participant.state == tend::AgentState::Idle
-            && tend::collaboration::addresses(to, participant)
+        participant.state == tend::AgentState::Idle && request.addressed_to(participant)
     })
 }
 
@@ -2657,6 +2657,32 @@ pub(super) async fn send_collaboration_wake_holding(
     )
     .await
     .ok()
+}
+
+/// Whether the server holding `recipient`'s pane is still the one the scan
+/// saw. A server that restarted since hands the pane id out again while the
+/// registry may still show the old session idle in it.
+async fn server_is_current(
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(started) = recipient.server_started_at else {
+        return true;
+    };
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let (id, socket) = (recipient.pane.clone(), recipient.socket.clone());
+    tokio::task::spawn_blocking(move || {
+        // Not `list_panes`, which may answer from a cache.
+        backend.observe_panes().panes.iter().any(|pane| {
+            pane.pane_id == id
+                && endpoint_matches(&id, pane.socket.as_deref(), socket.as_deref())
+                && pane.server_started_at == Some(started)
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn send_collaboration_text(

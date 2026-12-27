@@ -12,19 +12,86 @@ use time::OffsetDateTime;
 /// A request still waiting on a launching agent must not be offered to
 /// whatever agent later reuses that pane id in another window: delivery
 /// refuses it, so picking it only repeats a failing reservation forever.
-#[test]
-fn a_pending_request_is_offered_only_to_its_own_room() {
+#[tokio::test]
+async fn a_pending_request_is_offered_only_to_its_own_room() {
     let to = room_participant(
         "rmux:%75",
         "pending-pane:/tmp/rmux-1/default:rmux:%75",
         "@42",
     );
+    let request = CollaborationStore::in_memory(CollaborationOptions::default())
+        .create(
+            room_participant("rmux:%1", "sender", "@42"),
+            to,
+            NewRequest {
+                body: "start".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
     let elsewhere = room_participant("rmux:%75", "thread-other", "@13");
-    assert!(idle_pending_recipient(std::slice::from_ref(&elsewhere), &to).is_none());
+    assert!(idle_pending_recipient(std::slice::from_ref(&elsewhere), &request).is_none());
 
     let launched = room_participant("rmux:%75", "thread-launched", "@42");
-    let found = idle_pending_recipient(&[elsewhere, launched.clone()], &to).cloned();
+    let found = idle_pending_recipient(&[elsewhere, launched.clone()], &request).cloned();
     assert_eq!(found, Some(launched));
+}
+
+/// The server restarts between the scan and the typing: the registry still
+/// shows the old session idle in a pane id that is another pane by now.
+#[tokio::test]
+async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
+    for (now, typed) in [(Some(1), true), (Some(2), false), (None, false)] {
+        let store = tend::Store::shared();
+        add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
+        add_agent(&store, "%2", "worker", AgentKind::Codex).await;
+        let scanned = [collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+        let participants =
+            tend::collaboration::participants_from(&store.snapshot().await, &scanned);
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        authorize_test_workers(&mailbox, &participants).await;
+        let find = |session: &str| {
+            let found = participants.iter().find(|p| p.agent_session_id == session);
+            found.unwrap().clone()
+        };
+        let request = mailbox
+            .create(
+                find("sender"),
+                find("worker"),
+                NewRequest {
+                    body: "delete the old branch".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut current = collaboration_pane("%2", "1");
+        current.server_started_at = now;
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
+            panes: vec![current],
+            sends: sends.clone(),
+        });
+        deliver_full_collaboration_request_bound(
+            &mailbox,
+            &find("worker"),
+            (None, &store),
+            &request,
+            std::slice::from_ref(&backend),
+            0,
+            CollaborationWakePayload::Full,
+        )
+        .await;
+        assert_eq!(!sends.lock().unwrap().is_empty(), typed, "{now:?}");
+        if !typed {
+            let row = mailbox
+                .peek_for(&find("sender"), &request.id)
+                .await
+                .unwrap();
+            assert_eq!(row.status, RequestStatus::Queued);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

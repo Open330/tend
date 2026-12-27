@@ -5,6 +5,7 @@ use super::*;
 
 fn agent(pane: &str, session: &str) -> Participant {
     Participant {
+        server_started_at: None,
         agent_kind: AgentKind::Codex,
         agent_session_id: session.into(),
         pane: pane.into(),

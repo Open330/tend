@@ -449,19 +449,21 @@ async fn what_hangs_below_it_decides_too() {
     assert_eq!(preview(&store, &registry).await.kept.decision, 1);
 }
 
+/// How many reports would close, and are kept for a sender that is there or
+/// cannot be judged.
+fn present(seen: &OrphanReports) -> (usize, usize, usize) {
+    (
+        seen.requests.len(),
+        seen.kept.sender_present,
+        seen.kept.sender_unknown,
+    )
+}
+
 #[tokio::test]
 async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
     let dir = tempfile::tempdir().unwrap();
     let store = load(&dir).await;
-    let id = report(&store, |_| {}).await;
-    let present = |seen: &OrphanReports| {
-        (
-            seen.requests.len(),
-            seen.kept.sender_present,
-            seen.kept.sender_unknown,
-        )
-    };
-
+    report(&store, |_| {}).await;
     // Live again, or resumed and not prompted yet.
     let live = registry(scan()).await;
     start(&live, "%8", "worker").await;
@@ -509,9 +511,15 @@ async fn a_sender_that_is_there_or_cannot_be_judged_keeps_its_report() {
         let registry = registry(scan).await;
         assert_eq!(present(&preview(&store, &registry).await), (0, 0, 1), "{n}");
     }
+}
 
-    // Another session holds its slot and would be given the reply; with no
-    // pane list that cannot be ruled out.
+/// Another session holds its slot and would be given the reply; with no pane
+/// list that cannot be ruled out.
+#[tokio::test]
+async fn a_report_whose_slot_is_held_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = load(&dir).await;
+    let id = report(&store, |_| {}).await;
     let mut row = store.requests.read().await[&id].clone();
     row.sender_follow = Some(SenderFollowState {
         slot: Some(RecipientSlot {

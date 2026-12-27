@@ -250,7 +250,7 @@ impl CollaborationStore {
         let row = {
             let mut requests = self.requests.write().await;
             requests.get_mut(request_id).and_then(|request| {
-                if !super::addresses(&request.to, recipient)
+                if !request.addressed_to(recipient)
                     || at < request.created_at
                     || request
                         .wake_prompt_observed_at

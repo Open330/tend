@@ -18,6 +18,7 @@ pub(crate) fn room_participant(
     window: &str,
 ) -> tend::collaboration::Participant {
     tend::collaboration::Participant {
+        server_started_at: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,

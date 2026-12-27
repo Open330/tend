@@ -164,6 +164,7 @@ async fn rig(capable: bool, trusted: bool) -> Rig {
 impl Rig {
     async fn card(&self, fyi: bool) -> String {
         let from = Participant {
+            server_started_at: None,
             agent_session_id: "s-1".into(),
             pane: "%1".into(),
             console: false,

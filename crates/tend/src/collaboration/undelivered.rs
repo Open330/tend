@@ -109,18 +109,13 @@ pub fn reply_reason(
     }
 }
 
-/// A request waiting for the agent that starts in a pane is matched by that
-/// pane's id alone. Whether the server holding the pane now started after the
-/// request was made, so the id means another pane.
-///
-/// A server that does not say when it started passes: this wait lasts from a
-/// launch to the agent's first hook, and is all such a backend offers.
+/// Whether `request` waits for the agent starting in a pane whose id now
+/// means a pane of a later server ([`CollaborationRequest::addressed_to`]).
 #[must_use]
 pub fn pending_pane_replaced(request: &CollaborationRequest, panes: &[PaneInfo]) -> bool {
     waits_for_a_pane(request)
         && pane_of(&request.to, panes)
-            .and_then(|pane| pane.server_started_at)
-            .is_some_and(|started| started > request.created_at.unix_timestamp())
+            .is_some_and(|pane| request.pane_on_another_server(pane.server_started_at))
 }
 
 fn waits_for_a_pane(request: &CollaborationRequest) -> bool {
@@ -128,6 +123,32 @@ fn waits_for_a_pane(request: &CollaborationRequest) -> bool {
         .to
         .agent_session_id
         .starts_with(PENDING_SESSION_PREFIX)
+}
+
+impl CollaborationRequest {
+    /// Whether `caller` may take this request: [`super::addresses`], and for
+    /// one that waits for the agent starting in a pane, on the server that
+    /// pane was on. Judged from the two alone, so it holds before the waker
+    /// has looked.
+    #[must_use]
+    pub fn addressed_to(&self, caller: &Participant) -> bool {
+        super::addresses(&self.to, caller)
+            && !(waits_for_a_pane(self) && self.pane_on_another_server(caller.server_started_at))
+    }
+
+    /// Whether a pane with the id this request waits on, on a server that
+    /// started at `started`, is another pane than the one addressed.
+    ///
+    /// A request that recorded no start is from before that was recorded, or
+    /// from a backend that does not say. The first is judged by when it was
+    /// made; the second passes, since this wait lasts from a launch to the
+    /// agent's first hook and is all such a backend offers.
+    fn pane_on_another_server(&self, started: Option<i64>) -> bool {
+        match self.to.server_started_at {
+            Some(_) => started != self.to.server_started_at,
+            None => started.is_some_and(|at| at >= self.created_at.unix_timestamp()),
+        }
+    }
 }
 
 impl CollaborationStore {
@@ -198,13 +219,6 @@ impl CollaborationStore {
     pub(super) fn withheld_from_window(&self, request: &CollaborationRequest) -> bool {
         self.undelivered_note(request)
             .is_some_and(|note| note.reason == Reason::WindowUnconfirmed)
-    }
-
-    /// Whether `request` waits for the agent starting in a pane whose id now
-    /// means another pane ([`pending_pane_replaced`]): whoever is in it may
-    /// not take the request.
-    pub(super) fn withheld_from_pane(&self, request: &CollaborationRequest) -> bool {
-        waits_for_a_pane(request) && self.withheld_from_window(request)
     }
 
     /// The interruption reason for a request withheld from a stranger, once
