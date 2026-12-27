@@ -588,6 +588,7 @@ mod tests {
 
     fn participant(pane: &str, session: &str, window: &str) -> Participant {
         Participant {
+            server_started_at: None,
             launch_purpose: tend::collaboration::LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,

@@ -88,6 +88,10 @@ that pane id was still unresolved, or the terminal write failed. An unresolved
 process has definitely exited, the waker closes it as exited, so a pane id
 reused after a tmux restore takes wakes again.
 
+A request withheld because only an agent in an unconfirmed window holds its
+recipient's name is marked `recipient_window_unconfirmed` instead (see
+[COLLABORATION](COLLABORATION.md)).
+
 Apart from that, Tend does not resend the body or repeat Enter merely because an acknowledgement
 is missing. Hooks can arrive late or be unavailable, and a retry could submit a
 different user draft. Inspect the pane before an explicit Enter-only recovery.

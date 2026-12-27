@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 
 fn asker(session: &str) -> Participant {
     Participant {
+        server_started_at: None,
         agent_session_id: session.into(),
         pane: "%1".into(),
         socket: Some("default".into()),

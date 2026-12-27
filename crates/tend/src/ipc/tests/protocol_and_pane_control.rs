@@ -474,6 +474,7 @@ async fn backend_pane_snapshot_push_updates_shared_backend() {
     assert!(backend.list_panes().is_empty());
 
     let pane = PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,

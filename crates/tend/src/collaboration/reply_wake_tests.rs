@@ -5,6 +5,7 @@ use super::*;
 
 fn participant(pane: &str, session: &str) -> Participant {
     Participant {
+        server_started_at: None,
         launch_purpose: crate::collaboration::LaunchPurpose::Worker,
         verified_launch_id: None,
         draining: false,

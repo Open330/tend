@@ -204,7 +204,7 @@ async fn probe_held_worker(
             })?;
             requests
                 .iter()
-                .any(|request| tend::collaboration::addresses(&request.to, peer))
+                .any(|request| request.addressed_to(peer))
                 .then_some((launch_id, peer, pane))
         })
         .collect();
@@ -357,6 +357,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
     let agents = store.snapshot().await;
     let stranded = stranded_requests(collaboration, &agents).await;
     if requests.is_empty() && replies.is_empty() && questions.is_empty() && stranded.is_empty() {
+        collaboration.note_undelivered(Vec::new());
         return;
     }
     let listed_backends = backends.to_vec();
@@ -371,6 +372,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
     })
     .await
     .unwrap_or_default();
+    // A session that went with an earlier terminal server is gone, though
+    // its row may stand until something else reports from that pane.
+    let agents = tend::collaboration::without_earlier_servers(agents, &panes);
+    let stranded = stranded_requests(collaboration, &agents).await;
     collaboration.enrich_participants(&mut participants).await;
     collaboration
         .enrich_launch_purposes(&mut participants, &panes)
@@ -379,6 +384,14 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     // Follow vanished recipients for every undelivered request, quiet ones
     // included; a readdressed request comes back through the next pass.
+    note_undelivered(
+        collaboration,
+        stranded.iter().chain(&requests),
+        &replies,
+        &participants,
+        &agents,
+        &panes,
+    );
     for request in &stranded {
         follow_vanished_recipient(collaboration, request, &participants, &agents, &panes).await;
     }
@@ -389,7 +402,9 @@ async fn wake_idle_collaboration_peers_with_inflight(
     let mut protected = Vec::new();
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
-        if !tend::collaboration::peer_input_ready(&request.to, &panes) {
+        if !tend::collaboration::peer_input_ready(&request.to, &panes)
+            || tend::collaboration::undelivered::pending_pane_replaced(&request, &panes)
+        {
             continue;
         }
         if request.review_can_wake() {
@@ -605,7 +620,9 @@ fn note_ready_pending(
 
 /// Undelivered requests (quiet ones included) whose pinned session is no
 /// longer registered at its pane. Checked against the registry first so a
-/// lingering quiet notice to a present agent costs no pane scan.
+/// lingering quiet notice to a present agent costs no pane scan. Requests
+/// waiting for a launching pane's agent are among them: they follow no one,
+/// but are checked for a pane that now has another's id.
 async fn stranded_requests(
     collaboration: &CollaborationStore,
     agents: &[tend::state::Agent],
@@ -615,12 +632,11 @@ async fn stranded_requests(
         .await
         .into_iter()
         .filter(|request| {
-            !tend::collaboration::is_pending_session(&request.to.agent_session_id)
-                && !agents.iter().any(|agent| {
-                    agent.session_id == request.to.agent_session_id
-                        && agent.state != tend::AgentState::Stopped
-                        && agent.pane.as_deref() == Some(request.to.pane.as_str())
-                })
+            !agents.iter().any(|agent| {
+                agent.session_id == request.to.agent_session_id
+                    && agent.state != tend::AgentState::Stopped
+                    && agent.pane.as_deref() == Some(request.to.pane.as_str())
+            })
         })
         .collect()
 }
@@ -655,6 +671,50 @@ async fn follow_vanished_recipient(
             tracing::warn!(request_id = request.id, %error, "failed to readdress request");
         }
     }
+}
+
+/// Leave, for whoever reads them, why requests and replies found no one this
+/// pass. A scan that listed no pane at all says nothing about who is gone.
+fn note_undelivered<'a>(
+    collaboration: &CollaborationStore,
+    requests: impl Iterator<Item = &'a CollaborationRequest>,
+    replies: &[CollaborationRequest],
+    participants: &[tend::collaboration::Participant],
+    agents: &[tend::state::Agent],
+    panes: &[tend::tmux::PaneInfo],
+) {
+    use tend::collaboration::sender_follow::{sender_whereabouts, SenderWhereabouts};
+    use tend::collaboration::undelivered::{
+        pending_pane_replaced, reply_reason, request_reason, Part, Reason,
+    };
+    if panes.is_empty() {
+        return;
+    }
+    let mut found = Vec::new();
+    for request in requests {
+        if pending_pane_replaced(request, panes) {
+            found.push((request.id.clone(), Part::Request, Reason::WindowUnconfirmed));
+        } else if !tend::collaboration::is_pending_session(&request.to.agent_session_id)
+            && !request.to.console
+            && !request.to.is_external()
+            && !participants.iter().any(|p| p.same_session(&request.to))
+            && !agents.iter().any(|agent| {
+                agent.session_id == request.to.agent_session_id
+                    && agent.state != tend::AgentState::Stopped
+            })
+            && tend::collaboration::successor_for(request, participants, agents, panes).is_none()
+        {
+            let reason = request_reason(request, participants, panes);
+            found.push((request.id.clone(), Part::Request, reason));
+        }
+    }
+    for request in replies {
+        if sender_whereabouts(request, participants, agents, panes) == SenderWhereabouts::Gone {
+            let reason = reply_reason(request, participants, panes);
+            found.push((request.id.clone(), Part::Reply, reason));
+        }
+    }
+    collaboration.note_undelivered(found);
 }
 
 /// Withdraw gone-sender items whose reply has since been read or delivered.
@@ -1188,6 +1248,9 @@ async fn deliver_full_collaboration_request_bound(
     if pending.wake_delivery != Some(WakeDeliveryState::PromptWritten)
         && !Box::pin(prompt_free(store, recipient, backends)).await
     {
+        return false;
+    }
+    if !server_is_current(recipient, backends).await {
         return false;
     }
     let reserved_at = if pending.status == tend::collaboration::RequestStatus::Queued {
@@ -1754,6 +1817,12 @@ async fn send_idle_primary_pointer(
         &ready,
     ))
     .await;
+    let still_ready = match still_ready {
+        Ok(()) if !server_is_current(recipient, backends).await => {
+            Err(PointerHoldReason::OccupantChanged)
+        }
+        still => still,
+    };
     if let Err(reason) = still_ready {
         release_primary_pointer(collaboration, request, reserved_at).await;
         hold(reason).await;
@@ -2311,12 +2380,10 @@ fn ready_collaboration_recipient(
     if !tend::collaboration::is_pending_session(&request.to.agent_session_id) {
         return None;
     }
-    idle_pending_recipient(participants, &request.to)
+    idle_pending_recipient(participants, request)
         .cloned()
         .or_else(|| {
-            let enriched = participants
-                .iter()
-                .find(|p| tend::collaboration::addresses(&request.to, p));
+            let enriched = participants.iter().find(|p| request.addressed_to(p));
             let pending = enriched
                 .filter(|p| tend::collaboration::is_pending_session(&p.agent_session_id))
                 .unwrap_or(&request.to);
@@ -2327,7 +2394,7 @@ fn ready_collaboration_recipient(
                     .verified_launch_id
                     .clone_from(&enriched.verified_launch_id);
             }
-            tend::collaboration::addresses(&request.to, &ready).then(|| {
+            request.addressed_to(&ready).then(|| {
                 ready
                     .agent_session_id
                     .clone_from(&request.to.agent_session_id);
@@ -2449,7 +2516,7 @@ fn delivery_bound_recipient(
     let mut bound = ready.clone();
     bound.agent_session_id.clone_from(&row.session_id);
     bound.agent_kind = row.kind;
-    tend::collaboration::addresses(to, &bound).then_some(bound)
+    request.addressed_to(&bound).then_some(bound)
 }
 
 /// Re-prove [`delivery_bound_recipient`]'s row under the pane input guard,
@@ -2503,11 +2570,10 @@ fn sole_real_row<'a>(
 /// window, and the refused reservation then repeated on every tick.
 fn idle_pending_recipient<'a>(
     participants: &'a [tend::collaboration::Participant],
-    to: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
 ) -> Option<&'a tend::collaboration::Participant> {
     participants.iter().find(|participant| {
-        participant.state == tend::AgentState::Idle
-            && tend::collaboration::addresses(to, participant)
+        participant.state == tend::AgentState::Idle && request.addressed_to(participant)
     })
 }
 
@@ -2582,6 +2648,9 @@ pub(super) async fn send_collaboration_wake_holding(
     store: &tend::Store,
 ) -> Option<tend::prompt_delivery::Delivered> {
     let backend = text_backend(backends, &participant.pane)?;
+    if !server_is_current(participant, backends).await {
+        return None;
+    }
     // A peer delivery: the shared path holds the pane guard from the drain
     // check through Enter, and registers the prompt before typing so the
     // hook reporting it is stamped as from a peer rather than a person.
@@ -2601,6 +2670,32 @@ pub(super) async fn send_collaboration_wake_holding(
     )
     .await
     .ok()
+}
+
+/// Whether the server holding `recipient`'s pane is still the one the scan
+/// saw. A server that restarted since hands the pane id out again while the
+/// registry may still show the old session idle in it.
+async fn server_is_current(
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(started) = recipient.server_started_at else {
+        return true;
+    };
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let (id, socket) = (recipient.pane.clone(), recipient.socket.clone());
+    tokio::task::spawn_blocking(move || {
+        // Not `list_panes`, which may answer from a cache.
+        backend.observe_panes().panes.iter().any(|pane| {
+            pane.pane_id == id
+                && endpoint_matches(&id, pane.socket.as_deref(), socket.as_deref())
+                && pane.server_started_at == Some(started)
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn send_collaboration_text(

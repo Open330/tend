@@ -503,6 +503,7 @@ fn to_pane_info(pane: &HerdrPaneInfo, process: Option<&HerdrProcessInfo>) -> Pan
         None => (String::new(), 0, String::new()),
     };
     PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,

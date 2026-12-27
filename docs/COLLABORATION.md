@@ -694,6 +694,19 @@ It never moves a request that was already delivered, never picks between
 several holders, and never sends to a protected primary. A pane target still
 pins its session and follows only the session itself to a new pane.
 
+A terminal server that restarts gives its windows the same ids again, and Tend
+mints the same names in them, so a slot known by its window alone is followed
+only when Tend can confirm the window: the server holding it has been running
+since before the request was made. If it restarted since, or its backend does
+not say when it started (zellij, cmux, herdr), the request stays queued for
+the original session. A slot in a durable Work (`workspace/work/...`) is known
+by its Work id and is followed across restarts. When only an agent in an
+unconfirmed window holds the name, the request reads
+`undelivered: window_unconfirmed` with an explanation, and after two minutes
+its sender's wait ends as `peer_interrupted` with reason
+`recipient_window_unconfirmed`. A request that waits for the agent starting in
+a pane is not given to one in a pane that got the same id from a later server.
+
 An exact agent session can also register its own room-local alias and
 advisory roles, which override the minted one for routing:
 
@@ -1100,8 +1113,10 @@ after it exited or the provider replaced the session), and exactly one other
 live session holds that alias, or failing that that role, the request's
 sender is rebound to it (`sender_follow.rebound_from` keeps the old session).
 That session is then woken at its next idle turn and may read the reply. A
-session that merely reuses the sender's pane inherits nothing. With no single
-successor, two minutes after the reply Tend opens one human item that names
+session that merely reuses the sender's pane inherits nothing, and neither does
+one in a window Tend cannot confirm to be the sender's (see the slot rules
+above). A reply that went to nobody reads `undelivered` with the reason in
+`tend msg` and `tend_inbox`, however old it is. With no single successor, two minutes after the reply Tend opens one human item that names
 the request; the wake stays owed in case the session returns, and the item is
 withdrawn once the reply is read or delivered. A reply that is already a week
 old when its sender is found gone opens no item (the wake still stays owed). Room context reports incoming unread requests and

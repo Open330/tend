@@ -3,8 +3,8 @@
 //! mailbox/spawn locks before provider IO.
 use super::purpose::ProcessFence;
 use super::{
-    addresses, is_pending_session, CollaborationError, CollaborationStore, LaunchPurpose,
-    Participant, RequestStatus, RoomId,
+    is_pending_session, CollaborationError, CollaborationStore, LaunchPurpose, Participant,
+    RequestStatus, RoomId,
 };
 use crate::{tmux::PaneInfo, Agent, AgentKind, AgentState};
 use rusqlite::{params, Connection};
@@ -476,7 +476,7 @@ impl CollaborationStore {
     async fn work_exclusion(&self, p: &Participant) -> Option<String> {
         let requests = self.requests.read().await;
         if requests.values().any(|r| {
-            (addresses(&r.to, p) || r.from.same_session(p))
+            (r.addressed_to(p) || r.from.same_session(p))
                 && (matches!(r.status, RequestStatus::Queued | RequestStatus::Claimed)
                     || r.reply_wake_owed()
                     || matches!(r.reply_wake, Some(super::ReplyWake::Reserved { .. }))

@@ -18,7 +18,7 @@
 //! costs a full-context turn. If it then stays Idle, peer-interruption
 //! reconciliation raises `reply_overdue` (see `recovery.rs`) so the stall
 //! reaches the sender and, failing that, a human.
-use super::{addresses, CollaborationError, CollaborationStore, Participant, RequestStatus};
+use super::{CollaborationError, CollaborationStore, Participant, RequestStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -507,7 +507,7 @@ impl CollaborationStore {
         let row = {
             let requests = self.requests.read().await;
             let Some(request) = requests.get(request_id).filter(|request| {
-                super::addresses(&request.to, recipient)
+                request.addressed_to(recipient)
                     && request.awaits_turn_boundary(recipient)
                     && request.idle_primary_pointer_due(now)
             }) else {
@@ -859,7 +859,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 request.status == RequestStatus::Queued
-                    && addresses(&request.to, caller)
+                    && request.addressed_to(caller)
                     // Judged against the session as it is now.
                     && (request.awaits_turn_boundary(caller)
                         // Console (including Fleet) requests are already eligible for
@@ -980,7 +980,7 @@ pub(super) fn owes_reply(request: &super::CollaborationRequest, caller: &Partici
         && request.reply.is_none()
         && !request.to.console
         && !request.peer_interrupted()
-        && addresses(&request.to, caller)
+        && request.addressed_to(caller)
         && (caller.accepts_peer_work() || request.awaits_turn_boundary(caller))
 }
 
@@ -995,7 +995,7 @@ pub(super) fn progress_reported_recently(
         // not hold reminders back indefinitely.
         (time::Duration::ZERO..PROGRESS_QUIET).contains(&(now - update.at))
             && !update.author.console
-            && addresses(&request.to, &update.author)
+            && request.addressed_to(&update.author)
     })
 }
 

@@ -1,8 +1,9 @@
 //! Daemon-owned recovery records. No synthetic agent reply or automatic execution.
 use super::{
-    addresses, spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE, CollaborationError,
-    CollaborationReply, CollaborationRequest, CollaborationStore, HumanAction, Participant,
-    RequestKind, RequestStatus, WorkMode,
+    addresses, spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE,
+    undelivered::RECIPIENT_WINDOW_UNCONFIRMED, CollaborationError, CollaborationReply,
+    CollaborationRequest, CollaborationStore, HumanAction, Participant, RequestKind, RequestStatus,
+    WorkMode,
 };
 use crate::{Agent, AgentKind, AgentState};
 use serde::{Deserialize, Serialize};
@@ -297,6 +298,11 @@ pub(super) fn recovery_body(
             "Tend could not deliver request {request_id} to recipient {session}: the recipient is idle, but no wake reached it and it never claimed the request.\nThe request has not started. Tend refused to type into that pane (for example, an unresolved stop recorded for the pane) or the terminal write failed. Open this exact recipient's pane, or have it claim {request_id} with tend_inbox; Tend clears this item once the request is delivered or claimed. Choose: fix the pane and wait, hand the work off, or stop this attempt. Do not resend the request."
         );
     }
+    if current_reason == RECIPIENT_WINDOW_UNCONFIRMED {
+        return format!(
+            "Tend did not deliver request {request_id}: recipient {session} is gone. Another agent has the same name in a window with the same id, but Tend cannot confirm that it is the window the request was sent to (the terminal server restarted since, or does not say when it started), so it was not given the request.\nThe request has not started. If the original session returns, it still gets it. Choose: wait for that session, cancel {request_id} and send it to an agent you have checked, or stop this attempt."
+        );
+    }
     if current_reason == LAUNCH_CLOSED_AFTER_WAKE {
         let launch = session
             .strip_prefix(super::PENDING_LAUNCH_PREFIX)
@@ -425,6 +431,7 @@ impl CollaborationStore {
                 })
                 .or(launch_closed)
                 .or(missing_reason)
+                .or_else(|| self.recipient_window_unconfirmed(original, now))
                 .or_else(|| reply_overdue(original, agent, snapshot.values(), now))
                 .or_else(|| {
                     super::wake_retry::wake_exhausted_unsubmitted(original, agent, now)
@@ -612,7 +619,10 @@ impl CollaborationStore {
                 || parent
                     .interruption
                     .as_ref()
-                    .is_some_and(|i| i.reason == LAUNCH_CLOSED_AFTER_WAKE)
+                    .is_some_and(|i| {
+                        i.reason == LAUNCH_CLOSED_AFTER_WAKE
+                            || i.reason == RECIPIENT_WINDOW_UNCONFIRMED
+                    })
             {
                 if let Some(info) = &mut parent.interruption {
                     info.active = false;

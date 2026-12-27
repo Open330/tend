@@ -9,6 +9,7 @@ fn promote_topology(panes: &[(&str, &str)]) -> CollaborationTopology {
         participants: panes
             .iter()
             .map(|(pane, session)| collaboration::Participant {
+                server_started_at: None,
                 agent_kind: crate::event::AgentKind::Codex,
                 agent_session_id: (*session).into(),
                 pane: (*pane).into(),
@@ -389,6 +390,7 @@ async fn recovery_states_are_optional_on_the_wire() {
 
 fn collaboration_test_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
     PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,

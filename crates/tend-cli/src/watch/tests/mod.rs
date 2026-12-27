@@ -71,6 +71,7 @@ pub(super) fn fake_pane(
     cmd: &str,
 ) -> PaneInfo {
     PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
@@ -107,6 +108,7 @@ pub(super) fn fake_topology_pane(
     pane_index: u32,
 ) -> PaneInfo {
     PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
@@ -255,6 +257,7 @@ pub(super) fn fake_collaboration_participant(
     alias: Option<&str>,
 ) -> Participant {
     Participant {
+        server_started_at: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -927,6 +930,7 @@ pub(super) fn app_with_paneless_and_pane() -> App {
 
 pub(super) fn collab_participant(pane: &str, session: &str, window: &str) -> Participant {
     Participant {
+        server_started_at: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,

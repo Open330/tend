@@ -5,6 +5,8 @@ use super::*;
 
 fn pane(id: &str, window: &str, work: Option<&str>, role: Option<&str>) -> PaneInfo {
     PaneInfo {
+        // Long before any request here.
+        server_started_at: Some(1),
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
@@ -31,6 +33,7 @@ fn pane(id: &str, window: &str, work: Option<&str>, role: Option<&str>) -> PaneI
 
 fn agent(pane: &PaneInfo, session: &str, purpose: LaunchPurpose) -> Participant {
     Participant {
+        server_started_at: pane.server_started_at,
         agent_kind: AgentKind::Codex,
         agent_session_id: session.into(),
         pane: pane.pane_id.clone(),
@@ -482,4 +485,204 @@ async fn a_dispatch_retry_survives_a_recreated_work_window() {
         .await
         .unwrap();
     assert_eq!(retried.id, sent.id);
+}
+
+/// Undelivered to a stranger in a window of the same id: the sender's wait
+/// ends with the reason, once the original session has had time to return,
+/// and it ends when that session is back.
+#[tokio::test]
+async fn a_request_withheld_from_a_reused_window_is_reported_to_its_sender() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender_pane = pane("rmux:%4", "@4", None, None);
+    let old_pane = pane("rmux:%5", "@5", None, Some("reviewer"));
+    let sender = agent(&sender_pane, "coordinator", LaunchPurpose::Primary);
+    let old = agent(&old_pane, "old-reviewer", WORKER);
+    let send = |slot: RecipientSlot| {
+        store.create(
+            sender.clone(),
+            old.clone(),
+            NewRequest {
+                body: "review".into(),
+                recipient_slot: Some(slot),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let slot = RecipientSlot::of(
+        &old,
+        std::slice::from_ref(&old_pane),
+        Some("reviewer"),
+        None,
+    );
+    assert_eq!(slot.server_started_at, Some(1));
+    let request = send(slot.clone()).await.unwrap();
+    // As stored before the server was recorded.
+    let legacy = send(RecipientSlot {
+        server_started_at: None,
+        ..slot
+    })
+    .await
+    .unwrap();
+
+    let mut new_pane = old_pane.clone();
+    new_pane.server_started_at = Some(OffsetDateTime::now_utc().unix_timestamp() + 60);
+    let stranger = agent(&new_pane, "stranger", WORKER);
+    let panes = [sender_pane, new_pane];
+    let mut found = Vec::new();
+    for request in [&request, &legacy] {
+        let scan = std::slice::from_ref(&stranger);
+        assert!(successor_for(request, scan, &[], &panes).is_none());
+        let reason = undelivered::request_reason(request, scan, &panes);
+        assert_eq!(reason, undelivered::Reason::WindowUnconfirmed);
+        found.push((request.id.clone(), undelivered::Part::Request, reason));
+    }
+    store.note_undelivered(found.clone());
+    store.reconcile_peer_interruptions(&[]).await.unwrap();
+    let read = store.peek_for(&sender, &request.id).await.unwrap();
+    assert!(read.interruption.is_none(), "within the grace");
+
+    if let Some(notes) = store.undelivered.lock().unwrap().as_mut() {
+        for note in notes.values_mut() {
+            note.since -= sender_follow::SENDER_GONE_GRACE;
+        }
+    }
+    store.note_undelivered(found);
+    store.reconcile_peer_interruptions(&[]).await.unwrap();
+    let read = store.peek_for(&sender, &request.id).await.unwrap();
+    assert!(read.peer_interrupted());
+    assert_eq!(
+        read.interruption.unwrap().reason,
+        undelivered::RECIPIENT_WINDOW_UNCONFIRMED
+    );
+    // The older row is explained when read, and stays as stored.
+    let mut read = store.peek_for(&sender, &legacy.id).await.unwrap();
+    assert_eq!(read, legacy);
+    store.observe_undelivered(&mut read);
+    assert!(read.execution_observation.unwrap().undelivered.is_some());
+
+    // A restarted tendd has not looked yet: the episode stands.
+    *store.undelivered.lock().unwrap() = None;
+    store.reconcile_peer_interruptions(&[]).await.unwrap();
+    let read = store.peek_for(&sender, &request.id).await.unwrap();
+    assert!(read.peer_interrupted());
+    // The recipient is back.
+    store.note_undelivered(Vec::new());
+    store.reconcile_peer_interruptions(&[]).await.unwrap();
+    let read = store.peek_for(&sender, &request.id).await.unwrap();
+    assert!(!read.peer_interrupted());
+    assert_eq!(read.status, RequestStatus::Queued);
+}
+
+/// A request to a pane whose agent had not started yet is matched by the
+/// pane's id. After a server restart that id is another pane, and whoever is
+/// in it is refused at once: no pass of the waker has looked here.
+#[tokio::test]
+async fn a_request_waiting_on_a_pane_is_not_taken_in_the_pane_that_reuses_its_id() {
+    // Pages are read by SQL from a store on disk, and by the same rule.
+    let dir = tempfile::tempdir().unwrap();
+    for (n, (recorded, on_disk)) in [(true, true), (false, true), (true, false), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let store = if on_disk {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join(format!("{n}.sqlite3"))),
+                ..CollaborationOptions::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
+        let sender_pane = pane("rmux:%4", "@4", None, None);
+        let mut launching = pane("rmux:%5", "@5", None, None);
+        if !recorded {
+            // As a row from before the start was recorded.
+            launching.server_started_at = None;
+        }
+        let pending = pending_session_id("rmux:%5", Some("default"));
+        let request = store
+            .create(
+                agent(&sender_pane, "coordinator", LaunchPurpose::Primary),
+                agent(&launching, &pending, WORKER),
+                NewRequest {
+                    body: "start".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let on = |started: Option<i64>| PaneInfo {
+            server_started_at: started,
+            ..launching.clone()
+        };
+        let made = request.created_at.unix_timestamp();
+        // Restarted later, or in the very second of the request.
+        for restarted in [made + 60, made] {
+            let reused = on(Some(restarted));
+            assert!(undelivered::pending_pane_replaced(
+                &request,
+                std::slice::from_ref(&reused)
+            ));
+            assert!(!request.addressed_to(&agent(&reused, &pending, WORKER)));
+            let stranger = agent(&reused, "stranger", WORKER);
+            let mail = RequestMailbox::Incoming;
+            let scope = MailboxScope::Caller;
+            assert!(store.claim_for(&stranger).await.unwrap().is_empty());
+            assert!(store.claim_by_id(&stranger, &request.id).await.is_err());
+            assert!(store.peek_for(&stranger, &request.id).await.is_err());
+            assert!(store
+                .list_for(&stranger, mail, scope)
+                .await
+                .unwrap()
+                .is_empty());
+            let page = store
+                .query_for(&stranger, mail, scope, &CollaborationQuery::default())
+                .await
+                .unwrap();
+            assert_eq!((page.requests.len(), page.total), (0, 0));
+            // One still launching has the very same pending id.
+            let launching = agent(&reused, &pending, WORKER);
+            let page = store
+                .query_for(&launching, mail, scope, &CollaborationQuery::default())
+                .await
+                .unwrap();
+            assert_eq!((page.requests.len(), page.total), (0, 0));
+            assert_eq!(store.unread_count(&stranger).await, 0);
+            let done = RequestStatus::Completed;
+            assert!(store
+                .reply(&stranger, &request.id, done, "done".into(), vec![])
+                .await
+                .is_err());
+        }
+
+        // On the server it was sent under, or one long before the request.
+        let same = on(Some(1));
+        assert!(!undelivered::pending_pane_replaced(
+            &request,
+            std::slice::from_ref(&same)
+        ));
+        let started = agent(&same, "whoever-registers", WORKER);
+        let page = store
+            .query_for(
+                &started,
+                RequestMailbox::Incoming,
+                MailboxScope::Caller,
+                &CollaborationQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.requests.len(), 1);
+        assert_eq!(store.claim_for(&started).await.unwrap().len(), 1);
+    }
+}
+
+/// A backend that does not say when it started keeps its launches working.
+#[test]
+fn a_silent_backend_still_hands_a_launch_its_request() {
+    let mut launching = pane("zellij:5", "@5", None, None);
+    launching.server_started_at = None;
+    let pending = pending_session_id("zellij:5", Some("default"));
+    let to = agent(&launching, &pending, WORKER);
+    assert!(addresses(&to, &agent(&launching, "started", WORKER)));
 }

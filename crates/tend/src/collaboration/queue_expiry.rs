@@ -52,7 +52,8 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
 ///
 /// Read from the work mode, not from what it reserves: a request that may
 /// edit is never expired here, also one that holds no reservation. A capped
-/// or failed recipient is expected back, so only `stopped` counts.
+/// or failed recipient is expected back, so only `stopped` counts, and a
+/// recipient that is gone with only a stranger in its window id.
 fn interrupted_with_no_way_out(request: &CollaborationRequest) -> bool {
     let shown = request.notified_at.is_some()
         || request.wake_delivery.is_some()
@@ -64,7 +65,8 @@ fn interrupted_with_no_way_out(request: &CollaborationRequest) -> bool {
     request.work_mode == WorkMode::ReadOnly
         && !shown
         && request.interruption.as_ref().is_some_and(|info| {
-            info.reason == "stopped"
+            (info.reason == "stopped"
+                || info.reason == super::undelivered::RECIPIENT_WINDOW_UNCONFIRMED)
                 && info.decision.is_none()
                 && info.action_request_id.as_deref().is_none_or(str::is_empty)
         })

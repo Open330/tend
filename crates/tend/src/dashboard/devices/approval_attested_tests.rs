@@ -35,6 +35,7 @@ struct Rig {
 
 async fn approval_card(remote: &CollaborationStore) -> String {
     let sender = Participant {
+        server_started_at: None,
         agent_session_id: "s-1".into(),
         pane: "%1".into(),
         socket: Some("default".into()),

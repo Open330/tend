@@ -290,7 +290,18 @@ pub(crate) fn mutation_receipt(request: &CollaborationRequest) -> Value {
     if let Some(state) = recovery::compact(request) {
         value["recovery"] = state;
     }
+    if let Some(note) = undelivered(request) {
+        value["undelivered"] = json!({"part":note.part, "reason":note.reason,
+            "explanation":note.explain()});
+    }
     value
+}
+
+/// Why Tend has not handed this request, or its reply, to anyone.
+fn undelivered(
+    request: &CollaborationRequest,
+) -> Option<tend::collaboration::undelivered::Undelivered> {
+    request.execution_observation.as_deref()?.undelivered
 }
 
 fn delivery_stage(
@@ -298,7 +309,13 @@ fn delivery_stage(
     pending_approval: bool,
 ) -> (&'static str, &'static str) {
     if request.status.is_terminal() {
-        ("closed", "Read the result or closure for this request ID.")
+        (
+            "closed",
+            undelivered(request)
+                .map_or("Read the result or closure for this request ID.", |note| {
+                    note.explain()
+                }),
+        )
     } else if request.needs_human_response() {
         (
             "human_action_pending",
@@ -318,6 +335,8 @@ fn delivery_stage(
     {
         // No action object is read here: never more than `unverified`.
         ("recovery_pending", next)
+    } else if let Some(note) = undelivered(request) {
+        ("not_delivered", note.explain())
     } else if request.status == RequestStatus::Queued && request.review_held() {
         (
             "held",
@@ -1045,6 +1064,30 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_was_not_handed_over_says_why() {
+        use tend::collaboration::undelivered::{Part, Reason, Undelivered};
+        let mut request = fixture();
+        request.status = RequestStatus::Queued;
+        assert!(receipt(&request).get("undelivered").is_none());
+        request
+            .execution_observation
+            .get_or_insert_with(Default::default)
+            .undelivered = Some(Undelivered {
+            part: Part::Request,
+            reason: Reason::WindowUnconfirmed,
+            since: OffsetDateTime::now_utc(),
+        });
+        let listed = receipt(&request);
+        assert_eq!(listed["undelivered"]["part"], "request");
+        assert_eq!(listed["undelivered"]["reason"], "window_unconfirmed");
+        let explained = listed["undelivered"]["explanation"].as_str().unwrap();
+        assert!(explained.starts_with("Not delivered"), "{explained}");
+        let diagnostics = delivery_diagnostics(&request);
+        assert_eq!(diagnostics["stage"], "not_delivered");
+        assert_eq!(diagnostics["next_action"], explained);
+    }
+
+    #[test]
     fn exact_claim_distinguishes_unverified_activity_and_linked_approval() {
         use tend::collaboration::{ExecutionObservation, WorkMode};
         use tend::event::AgentState;
@@ -1058,6 +1101,7 @@ mod tests {
             "unverified"
         );
         request.execution_observation = Some(Box::new(ExecutionObservation {
+            undelivered: None,
             pending_approval_request_id: None,
             recipient_state: Some(AgentState::Idle),
         }));

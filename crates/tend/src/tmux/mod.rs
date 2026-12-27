@@ -805,6 +805,13 @@ pub struct PaneInfo {
     /// `review`). Same provenance and caveats as [`Self::agent_role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_alias: Option<String>,
+    /// When the server holding this pane started, in Unix seconds
+    /// (`#{start_time}`). Window and pane ids are never reused within one
+    /// server's life and start over in the next, so this tells whether an id
+    /// remembered from before still means the same window. `None` for
+    /// backends that do not say, and for pane rows from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_started_at: Option<i64>,
 }
 
 /// The short display name for a tmux socket path: its file basename
@@ -873,7 +880,7 @@ pub struct ClientInfo {
 /// `tmux -F` format string for `list-panes`. Tab-separated columns parsed
 /// in `parse_pane_lines`. Kept `pub(crate)` so [`scanner`] can reuse it.
 pub(crate) const PANE_FMT: &str =
-    "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_tty}\t#{pane_current_command}\t#{pane_title}\t#{pane_pid}\t#{pane_current_path}\t#{session_id}\t#{window_id}\t#{window_name}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}\t#{@tend_agent_alias}\t#{session_group}\t#{@tend_worker_launch}\t#{@tend_input_readiness}";
+    "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_tty}\t#{pane_current_command}\t#{pane_title}\t#{pane_pid}\t#{pane_current_path}\t#{session_id}\t#{window_id}\t#{window_name}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}\t#{@tend_agent_alias}\t#{session_group}\t#{@tend_worker_launch}\t#{@tend_input_readiness}\t#{start_time}";
 
 pub(crate) const SESSION_FMT: &str =
     "#{session_id}\t#{session_name}\t#{session_attached}\t#{session_group}";
@@ -934,6 +941,7 @@ pub(crate) fn parse_pane_lines_for_socket(stdout: &str, socket: Option<&str>) ->
             agent_role: non_empty(cols.get(19)),
             agent_alias: non_empty(cols.get(31)),
             session_group: non_empty(cols.get(32)),
+            server_started_at: non_empty(cols.get(35)).and_then(|at| at.parse().ok()),
         });
     }
     panes
@@ -1951,6 +1959,7 @@ mod tests {
     #[test]
     fn an_unaliased_pane_serializes_without_the_new_keys() {
         let pane = PaneInfo {
+            server_started_at: None,
             session_group: None,
             agent_program: None,
             worker_launch_id: None,

@@ -863,6 +863,7 @@ fn started(kind: AgentKind, pane: Option<&str>) -> tend::event::AgentEvent {
 
 fn collaboration_participant(pane: &str, window: &str) -> Participant {
     Participant {
+        server_started_at: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -1249,6 +1250,7 @@ pub(crate) fn agent(
 
 pub(crate) fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
     tend::tmux::PaneInfo {
+        server_started_at: None,
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
