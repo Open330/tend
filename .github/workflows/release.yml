@@ -87,8 +87,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Built in cross's older image, as aarch64 is by default. Built on
+          # the runner itself, it asks for the runner's glibc, and on Debian
+          # 12 every command prints "GLIBC_2.39 not found" first.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            build-tool: cross
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-apple-darwin
@@ -128,6 +132,8 @@ jobs:
           # tend and tendd everywhere; Windows adds tend-app.
           bin: ${{ matrix.bin || 'tend,tendd' }}
           target: ${{ matrix.target }}
+          # Empty is the action's own choice: cross for another architecture.
+          build-tool: ${{ matrix.build-tool }}
           # Build from Cargo.lock as committed, like `cargo install --locked`
           # in the install docs and scripts/release-local.sh.
           locked: true
@@ -150,6 +156,24 @@ jobs:
           dry-run: ${{ github.event_name == 'workflow_dispatch' }}
           # Used for the gh release upload on tag push.
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # `publish` waits for this, so a failure keeps the release a draft.
+      - name: Runs without a word on an older Linux
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          ARCHIVE: tend-${{ steps.ref.outputs.name }}-${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/old-linux"
+          tar -xzf "$ARCHIVE.tar.gz" -C "$RUNNER_TEMP/old-linux"
+          for image in debian:12-slim ubuntu:22.04; do
+            for bin in tend tendd; do
+              said=$(docker run --rm -v "$RUNNER_TEMP/old-linux/$ARCHIVE:/t:ro" "$image" "/t/$bin" --version 2>&1)
+              echo "$image: $said"
+              [[ "$said" =~ ^$bin\ [0-9.]+$ ]]
+            done
+          done
 
       # Dry-run path: surface the built archive + checksum as a workflow
       # artifact so it can be downloaded and inspected without cutting

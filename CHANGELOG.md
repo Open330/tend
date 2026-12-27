@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A Claude Code you started yourself, without Tend's hooks, reaches Your turn when it asks a question with choices, wants a permission or has a plan to approve. Claude Code changed the wording of these dialogs, so `tend status` said nothing needed you and `tend go` had nowhere to go while the agent waited. Checked on Claude Code 2.1.335 and 2.1.358.
+- The x86_64 Linux release no longer prints `GLIBC_2.39 not found` before every command on Debian 12, Ubuntu 22.04 and other systems with an older glibc.
 
 ## [0.10.91] - 2026-12-27
 
