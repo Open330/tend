@@ -2073,7 +2073,7 @@ async fn call_tool_inner(
                 Err(error) => error_result(&format!("room context failed: {error}")),
             })
         }
-        "tend_call_peer" => Ok(call_peer(client, &args, config).await),
+        "tend_call_peer" => Ok(Box::pin(call_peer(client, &args, config)).await),
         "tend_start_work" => Ok(start_work(client, &args, config).await),
         "tend_work_queue" => Ok(match crate::mcp_work_queue::call(client, &args).await {
             Ok(value) => json_result(&value),

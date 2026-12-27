@@ -100,7 +100,7 @@ async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
 async fn a_session_from_an_earlier_server_is_gone_whatever_its_row_says() {
     // Heard by hooks, or a row from before events were recorded.
     for ingested in [true, false] {
-        earlier_server_case(ingested).await;
+        Box::pin(earlier_server_case(ingested)).await;
     }
 }
 
@@ -554,6 +554,26 @@ async fn a_role_addressed_request_follows_a_replaced_reviewer() {
     );
 }
 
+fn started(
+    kind: AgentKind,
+    session: &str,
+    pane: &str,
+    socket: &str,
+    at: OffsetDateTime,
+) -> AgentEvent {
+    AgentEvent::Started {
+        id: AgentId {
+            kind,
+            session_id: session.into(),
+            surface: None,
+            pane: Some(pane.into()),
+            tmux_socket: Some(socket.into()),
+            cwd: Some(TEST_REPO.into()),
+        },
+        at,
+    }
+}
+
 /// After a tmux restart an unrelated agent has the window id, pane id and
 /// minted name the old ones had. It is given neither the reply they were
 /// waiting for nor the request they never got, and both say why.
@@ -571,19 +591,9 @@ async fn nothing_is_handed_to_an_agent_in_a_window_that_only_reuses_the_id() {
     let mut peer_pane = collaboration_pane("%9", "0");
     peer_pane.socket = Some("other".into());
     peer_pane.window_id = "@9".into();
-    store
-        .apply(&AgentEvent::Started {
-            id: AgentId {
-                kind: AgentKind::ClaudeCode,
-                session_id: "peer".into(),
-                surface: None,
-                pane: Some("%9".into()),
-                tmux_socket: Some("other".into()),
-                cwd: None,
-            },
-            at: OffsetDateTime::now_utc(),
-        })
-        .await;
+    let now = OffsetDateTime::now_utc();
+    let peer_started = started(AgentKind::ClaudeCode, "peer", "%9", "other", now);
+    store.apply(&peer_started).await;
     let old_pane = named(collaboration_pane("%2", "1"));
     let panes = vec![peer_pane.clone(), old_pane];
     let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
@@ -629,19 +639,9 @@ async fn nothing_is_handed_to_an_agent_in_a_window_that_only_reuses_the_id() {
 
     store.forget_agent("asked").await;
     // Started in the new server, later than the request.
-    store
-        .apply(&AgentEvent::Started {
-            id: AgentId {
-                kind: AgentKind::Codex,
-                session_id: "stranger".into(),
-                surface: None,
-                pane: Some("%2".into()),
-                tmux_socket: Some("default".into()),
-                cwd: Some(TEST_REPO.into()),
-            },
-            at: OffsetDateTime::now_utc() + time::Duration::minutes(2),
-        })
-        .await;
+    let later = OffsetDateTime::now_utc() + time::Duration::minutes(2);
+    let stranger_started = started(AgentKind::Codex, "stranger", "%2", "default", later);
+    store.apply(&stranger_started).await;
     let mut new_pane = named(collaboration_pane("%2", "1"));
     new_pane.server_started_at = Some(OffsetDateTime::now_utc().unix_timestamp() + 60);
     let panes = vec![peer_pane, new_pane];
