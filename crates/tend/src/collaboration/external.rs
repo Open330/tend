@@ -792,7 +792,10 @@ pub(super) fn read_after(
         )
         .optional()?
         .flatten();
-    let oldest_retained = lowest_live.unwrap_or(0);
+    // With every event aged out, the oldest one a reader can still get is the
+    // next to come. At 0 a stale reader would resume at 0, below the floor, and
+    // be told to re-snapshot on every poll.
+    let oldest_retained = lowest_live.unwrap_or(if floor_seq > 0 { floor_seq + 1 } else { 0 });
     let mut statement = connection.prepare(
         "SELECT seq, kind, request_id, at_ns FROM collaboration_external_events
          WHERE endpoint_key = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
