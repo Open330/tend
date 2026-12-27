@@ -1030,6 +1030,53 @@ working = ['CUSTOM-SPINNER']
         }
     }
 
+    /// Real screens of Codex 0.180.0, wide and narrow. The notice about a
+    /// newer model is a named startup menu, not a manifest rule.
+    #[test]
+    fn codex_dialogs_captured_from_real_sessions_are_blocked() {
+        let codex = parse_manifest(include_str!("screen/agents/codex.toml")).unwrap();
+        let screens: Vec<_> = include_str!("screen/fixtures/codex-dialogs.txt")
+            .split("=== ")
+            .skip(1)
+            .map(|s| s.split_once('\n').unwrap())
+            .collect();
+        assert_eq!(screens.len(), 16);
+        for (name, screen) in screens {
+            let screen = prepare_capture(screen, 40);
+            if name.ends_with("model notice") {
+                let kind = crate::event::AgentKind::Codex;
+                assert!(
+                    crate::worker_startup::operator_startup_prompt(kind, &screen).is_some(),
+                    "{name}\n{screen}"
+                );
+                continue;
+            }
+            // A short or narrow pane leaves only the choices and the hints.
+            if let Some(title) = screen.find("  Question ") {
+                let cut = &screen[title..];
+                for skipped in 1..=5 {
+                    let cut = cut.splitn(skipped + 1, '\n').last().unwrap();
+                    assert_eq!(codex.classify(cut), Some(ScreenState::Blocked), "{cut}");
+                }
+            }
+            assert_eq!(
+                codex.classify(&screen),
+                Some(ScreenState::Blocked),
+                "{name}\n{screen}"
+            );
+            // Quoted in the transcript, the composer last. The approval rule
+            // is not tied to the end of the screen.
+            if !screen.contains("1. Yes") {
+                let quoted = format!("{screen}\n\n› Ask Codex to do anything\n");
+                assert_ne!(
+                    codex.classify(&quoted),
+                    Some(ScreenState::Blocked),
+                    "{name}\n{quoted}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn claude_answers_that_look_like_a_dialog_are_not_blocked() {
         let claude = parse_manifest(include_str!("screen/agents/claude.toml")).unwrap();

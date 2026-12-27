@@ -942,18 +942,24 @@ mod tests {
     /// manifest, and the fresh hooked row must still be refinable.
     #[tokio::test]
     async fn startup_gates_are_detected_on_panes_running_as_node() {
-        for (kind, screen, composer, provider) in [
+        for (kind, screen, composer, says) in [
             (
                 AgentKind::Codex,
                 "  Folder access\n  Trust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue · esc back",
                 "› Ask Codex to do anything",
-                "Codex",
+                "Codex is asking you to trust this folder",
+            ),
+            (
+                AgentKind::Codex,
+                "  Meet GPT-6 Sol\n\n› 1. Try new model\n  2. Use existing model\n\n  enter/esc confirm · ^c quit",
+                "› Ask Codex to do anything",
+                "Codex is offering a newer model",
             ),
             (
                 AgentKind::ClaudeCode,
                 " ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel",
                 "❯ ",
-                "Claude",
+                "Claude is asking you to trust this folder",
             ),
         ] {
             let captures = Arc::new(Mutex::new(HashMap::new()));
@@ -994,7 +1000,7 @@ mod tests {
                 "a pane sitting on the trust gate is waiting on the operator",
             );
             assert_eq!(rows[0].last_notification.as_deref(), Some(
-                format!("{provider} is asking you to trust this folder — open the agent to answer").as_str()
+                format!("{says} — open the agent to answer").as_str()
             ));
             captures.lock().unwrap().insert("%1".into(), composer.into());
             assert_eq!(det.run_tick().await, 1, "a real composer clears the setup wait");

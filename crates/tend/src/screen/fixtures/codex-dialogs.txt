@@ -1,0 +1,298 @@
+=== 0.180.0 w110 askone
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep it for one release?
+
+  › 1. Keep it (Recommended)  Safe to roll back.
+    2. Drop it now            Smaller table, no way back.
+    3. None of the above      Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit answer | esc to interrupt
+
+=== 0.180.0 w110 askone third
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep it for one release?
+
+    1. Keep it (Recommended)  Safe to roll back.
+    2. Drop it now            Smaller table, no way back.
+  › 3. None of the above      Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit answer | esc to interrupt
+
+=== 0.180.0 w110 askone notes
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep it for one release?
+
+    1. Keep it (Recommended)  Safe to roll back.
+    2. Drop it now            Smaller table, no way back.
+  › 3. None of the above      Optionally, add details in notes (tab)
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+  › Add notes
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+  tab or esc to clear notes | enter to submit answer
+
+=== 0.180.0 w110 asktwo
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Question 1/2 (2 unanswered)
+  Drop the old total column now, or keep it for one release?
+
+  › 1. Keep it (Recommended)  Safe to roll back.
+    2. Drop it now            Smaller table, no way back.
+    3. None of the above      Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt
+
+=== 0.180.0 w110 asktwo second
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Question 2/2 (2 unanswered)
+  Which checks should run first?
+
+  › 1. Unit               Fast.
+    2. End to end         Slow.
+    3. None of the above  Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit all | ←/→ to navigate questions | esc to interrupt
+
+=== 0.180.0 w110 asktwo submit
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Submit with unanswered questions?
+  1 unanswered question
+
+  › 1. Proceed  Submit with 1 unanswered question
+    2. Go back  Return to the first unanswered question
+
+  Press enter to confirm or esc to go back
+
+=== 0.180.0 w44 askone
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep
+  it for one release?
+
+  › 1. Keep it (Recommended)  Safe to roll
+                              back.
+    2. Drop it now            Smaller
+                              table, no
+                              way back.
+    3. None of the above      Optionally,
+                              add details
+                              in notes
+                              (tab)
+
+  tab to add notes
+  enter to submit answer
+  esc to interrupt
+
+=== 0.180.0 w44 askone third
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep
+  it for one release?
+
+    1. Keep it (Recommended)  Safe to roll
+                              back.
+    2. Drop it now            Smaller
+                              table, no
+                              way back.
+  › 3. None of the above      Optionally,
+                              add details
+                              in notes
+                              (tab)
+
+  tab to add notes
+  enter to submit answer
+  esc to interrupt
+
+=== 0.180.0 w44 askone notes
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› askone now
+
+  Question 1/1 (1 unanswered)
+  Drop the old total column now, or keep
+  it for one release?
+
+    1. Keep it (Recommended)  Safe to roll
+                              back.
+    2. Drop it now            Smaller
+                              table, no
+                              way back.
+  › 3. None of the above      Optionally,
+                              add details
+                              in notes
+                              (tab)
+  ────────────────────────────────────────
+  › Add notes
+  ────────────────────────────────────────
+  tab or esc to clear notes
+  enter to submit answer
+
+=== 0.180.0 w44 asktwo
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Question 1/2 (2 unanswered)
+  Drop the old total column now, or keep
+  it for one release?
+
+  › 1. Keep it (Recommended)  Safe to roll
+                              back.
+    2. Drop it now            Smaller
+                              table, no
+                              way back.
+    3. None of the above      Optionally,
+                              add details
+                              in notes
+                              (tab)
+
+  tab to add notes
+  enter to submit answer
+  ←/→ to navigate questions
+  esc to interrupt
+
+=== 0.180.0 w44 asktwo second
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Question 2/2 (2 unanswered)
+  Which checks should run first?
+
+  › 1. Unit               Fast.
+    2. End to end         Slow.
+    3. None of the above  Optionally, add
+                          details in notes
+                          (tab)
+
+  tab to add notes | enter to submit all
+  ←/→ to navigate questions
+  esc to interrupt
+
+=== 0.180.0 w44 asktwo submit
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› asktwo now
+
+  Submit with unanswered questions?
+  1 unanswered question
+
+  › 1. Proceed  Submit with 1 unanswered
+                question
+    2. Go back  Return to the first
+                unanswered question
+
+  Press enter to confirm or esc to go back
+
+=== 0.180.0 w110 runcmd
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› runcmd now
+
+    ▸ Running make migrate-test
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Apply the migration to the test database?
+
+  $ make migrate-test
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `make migrate-test` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== 0.180.0 w44 editfile
+  >_ OpenAI Codex (v0.180.0)
+     ~/shop
+
+› editfile now
+
+• Added orders.sql (+1 -0)
+    1 +alter table orders add column total_c
+       ents int;
+    + Show details
+
+  Would you like to make the following
+  edits?
+
+  Description: Apply proposed file edits
+  Destination: /home/dev/shop/orders.sql
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for these
+     files (a)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== 0.180.0 w110 model notice
+
+  Meet GPT-6 Sol
+
+  Our latest Sol is more intelligent and more efficient so your usage limits go further. This model is a
+  great daily driver for complex tasks, especially coding.
+
+› 1. Try new model
+  2. Use existing model
+
+  enter/esc confirm · ^c quit
+
+=== 0.180.0 w44 model notice
+
+  Meet GPT-6 Sol
+
+  Our latest Sol is more intelligent and
+  more efficient so your usage limits go
+  further. This model is a great daily
+  driver for complex tasks, especially
+  coding.
+
+› 1. Try new model
+  2. Use existing model
+
+  enter/esc confirm · ^c quit
+
