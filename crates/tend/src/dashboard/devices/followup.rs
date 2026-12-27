@@ -1452,7 +1452,7 @@ pub(super) async fn send(
         Ok(followup) => answer(&state, &followup),
         Err((status, message)) => {
             let names = AuditNames::read(&state, status).await;
-            let host = names.shown("host", &body.host);
+            let host = names.shown("host", &body.host).await;
             super::routes::audit_entry(&state, refused(status, &message, Some(&host))).await;
             refuse(status, &message)
         }
@@ -1566,7 +1566,13 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
     if written.settled() {
         // Refused before any session was found: what it names may be anything.
         let names = AuditNames::read(state, StatusCode::NOT_FOUND).await;
-        entry["session_id"] = json!(names.shown("session_id", &written.session_id));
+        entry["host"] = json!(names.shown("host", &written.host).await);
+        entry["session_id"] = json!(names.shown("session_id", &written.session_id).await);
+        let print = crate::dashboard::audit_names::key(&written.device, &written.key);
+        entry["key_fingerprint"] = json!(print);
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("idempotency_key");
+        }
     }
     let mut next = written;
     if !crate::dashboard::decisions::try_audit(state.decision_audit.as_ref(), entry).await {

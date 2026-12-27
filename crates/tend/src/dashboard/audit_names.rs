@@ -1,69 +1,91 @@
 //! What an audit line may keep of a name a paired device sent.
 //!
 //! A client can put anything in an id field, a token by mistake included, and
-//! the audit file keeps it. So a value is written as sent only when it names
-//! something real; anything else is a short fingerprint, which can be matched
-//! to a name one already has but holds nothing.
-use super::external_work::tools::{fingerprint, is_issued_id, is_review_id};
+//! the audit file keeps it. So a refused call's value is written as sent only
+//! when it equals a name this server already holds for that field, never
+//! because it has the right form: a secret can be a path or a UUID too.
+//! Anything else is a short fingerprint, which can be matched to a name one
+//! already has but holds nothing.
+use super::external_work::tools::fingerprint;
 use super::server::AppState;
 use axum::http::StatusCode;
 
 /// The names this server knows, and how the call that sent some ended.
-pub(super) struct AuditNames {
+pub(super) struct AuditNames<'a> {
+    state: &'a AppState,
     status: StatusCode,
     hosts: Vec<String>,
     sessions: Vec<String>,
+    /// Folders this server's settings name and agents work in.
+    projects: Vec<String>,
 }
 
-impl AuditNames {
-    pub(super) async fn read(state: &AppState, status: StatusCode) -> Self {
+impl<'a> AuditNames<'a> {
+    pub(super) async fn read(state: &'a AppState, status: StatusCode) -> Self {
         let mut names = Self {
+            state,
             status,
             hosts: Vec::new(),
             sessions: Vec::new(),
+            projects: Vec::new(),
         };
         // A call that succeeded found what it names; no need to look.
-        if let (false, Some(fleet)) = (status.is_success(), &state.fleet) {
+        if status.is_success() {
+            return names;
+        }
+        names.projects =
+            crate::config::DashboardTomlConfig::approved_work_projects(&state.config.work_projects)
+                .collect();
+        if let Some(fleet) = &state.fleet {
             for host in fleet.store.snapshot_selected(None).await.hosts {
                 names.hosts.push(host.alias);
-                let agents = host.remote.into_iter().flat_map(|remote| remote.agents);
-                names.sessions.extend(agents.map(|agent| agent.session_id));
+                for agent in host.remote.into_iter().flat_map(|remote| remote.agents) {
+                    names.sessions.push(agent.session_id);
+                    names.projects.extend(agent.cwd);
+                }
             }
         }
         names
     }
 
-    fn names_something(&self, field: &str, text: &str) -> bool {
+    async fn knows(&self, field: &str, text: &str) -> bool {
+        let one_of = |known: &[String]| known.iter().any(|name| name == text);
         match field {
             _ if self.status.is_success() => true,
-            "id" | "session_id" => {
-                is_issued_id("id", text)
-                    // A bare UUID: most agents' session ids, and follow-ups.
-                    || is_issued_id("attempt", text)
-                    || is_review_id(text)
-                    || self.sessions.iter().any(|id| id == text)
-                    // The item was found, but it changed or refused.
-                    || (field == "id" && self.status == StatusCode::CONFLICT)
+            "host" => one_of(&self.hosts),
+            "session_id" => one_of(&self.sessions),
+            "project" => one_of(&self.projects),
+            // A waiting agent, a follow-up, a request to the person or a
+            // review. A finished unit is named in its `home_reviewed` line.
+            "id" => {
+                let console = crate::collaboration::Participant::operator_console();
+                one_of(&self.sessions)
+                    || self.state.devices.followup(text).is_some()
+                    || self.state.reviews.get(text.to_owned()).await.is_ok()
+                    || (self.state.collaboration.peek_for(&console, text).await).is_ok()
             }
-            "host" => self.hosts.iter().any(|alias| alias == text),
-            "project" => crate::paths::absolute_where_used(std::path::Path::new(text), true),
-            // A pipeline has no shape of its own, and only the host it was
-            // for knows its names.
+            // Only the host a pipeline was for knows its names.
             _ => false,
         }
     }
 
     /// `text`, sent as `field`, as an audit line keeps it.
-    pub(super) fn shown(&self, field: &str, text: &str) -> String {
-        let plain = text.chars().count() <= 200 && !text.chars().any(char::is_control);
-        if plain && !text.is_empty() && self.names_something(field, text) {
-            return text.to_owned();
-        }
-        format!(
-            "<unrecognized:{}>",
-            fingerprint(&format!("tend:device-{field}:{text}"))
-        )
+    pub(super) async fn shown(&self, field: &str, text: &str) -> String {
+        kept_if(self.knows(field, text).await, field, text)
     }
+}
+
+/// `text`, sent as `field`, when it is `known`; otherwise its fingerprint.
+/// A known name that has the form of a credential is not kept either.
+pub(super) fn kept_if(known: bool, field: &str, text: &str) -> String {
+    let plain = text.chars().count() <= 200 && !text.chars().any(char::is_control);
+    if known && plain && !text.is_empty() && crate::agent_records::redact(text) == text {
+        return text.to_owned();
+    }
+    format!(
+        "<unrecognized:{}>",
+        fingerprint(&format!("tend:device-{field}:{text}"))
+    )
 }
 
 /// An idempotency key: enough to tell a retry from a new call, never the key,

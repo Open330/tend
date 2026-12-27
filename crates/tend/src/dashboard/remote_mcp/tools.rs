@@ -917,8 +917,8 @@ fn segment(value: &str) -> String {
 /// The identifiers a call names, for its audit line. A client can put
 /// anything anywhere, a token by mistake included, so only the fields `tool`
 /// takes are looked at (never a body: `answer`, `request`, `note`), and each
-/// is written as [`AuditNames`] allows: by name when it names something
-/// real, otherwise as a fingerprint. The idempotency key is always one.
+/// is written as [`AuditNames`] allows: by name when Tend knows it, otherwise
+/// as a fingerprint. The idempotency key is always one.
 async fn target(
     state: &AppState,
     device: &DeviceAuth,
@@ -950,7 +950,7 @@ async fn target(
             Some(text) if key == "idempotency_key" => {
                 ("key_fingerprint", audit_names::key(&device.id, text))
             }
-            Some(text) => (key, names.shown(key, text)),
+            Some(text) => (key, names.shown(key, text).await),
             None => (key, "<invalid>".to_owned()),
         };
         out.insert(field.to_owned(), json!(shown));

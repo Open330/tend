@@ -658,7 +658,12 @@ pub(super) async fn reviewed_handler(
     } else {
         board(&state, DEFAULT_LIMIT).await
     };
-    let (status, outcome, result) = match finished_unit(&board, &body.id) {
+    let unit = finished_unit(&board, &body.id);
+    // What an audit line may keep of a device's words: what is on the board.
+    let known = unit
+        .as_ref()
+        .map(|unit| unit["review_key"] == body.review_key.as_str());
+    let (status, outcome, result) = match unit {
         None => (
             StatusCode::NOT_FOUND,
             "no finished unit with that id".to_owned(),
@@ -706,11 +711,10 @@ pub(super) async fn reviewed_handler(
             }
         }
     };
-    // A device's words are kept only when they name what was found.
     let (id, key) = if device.is_some() {
-        let names = super::audit_names::AuditNames::read(&state, status).await;
-        let key = names.shown("review_key", &body.review_key);
-        (names.shown("id", &body.id), key)
+        use super::audit_names::kept_if;
+        let key = kept_if(known == Some(true), "review_key", &body.review_key);
+        (kept_if(known.is_some(), "id", &body.id), key)
     } else {
         (body.id.clone(), body.review_key.clone())
     };

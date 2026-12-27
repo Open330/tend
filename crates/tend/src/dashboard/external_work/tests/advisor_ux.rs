@@ -127,9 +127,11 @@ async fn a_repeated_answer_reaches_the_requester_once() {
     let mut call = text_example(&id, &attempt);
     call["summary"] = json!("The full answer.");
     call["evidence"] = json!([
-        {"label": "answer", "text": "The full answer.\n"},
+        {"label": "answer", "text": "The full answer."},
         {"label": "aside", "text": "Something else."},
         {"label": "aside again", "text": "Something else."},
+        {"label": "code", "text": "indented"},
+        {"label": "code in a block", "text": "    indented\n"},
     ]);
     let (out, is_error) = env.tool(&token, "ext_submit", call).await;
     assert!(!is_error, "{out}");
@@ -142,6 +144,9 @@ async fn a_repeated_answer_reaches_the_requester_once() {
     let body = request.reply.unwrap().body;
     assert_eq!(body.matches("The full answer.").count(), 1, "{body}");
     assert_eq!(body.matches("Something else.").count(), 1, "{body}");
+    // Only the same text exactly is left out: indentation can matter.
+    assert!(body.contains("code]\nindented\n"), "{body}");
+    assert!(body.contains("code in a block]\n    indented"), "{body}");
     // The numbers and labels a locator points at are all still there.
     for entry in ["0: answer]", "1: aside]", "2: aside again]"] {
         assert!(

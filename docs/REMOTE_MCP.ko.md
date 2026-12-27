@@ -237,7 +237,7 @@ public_url = "https://tend.example.com"
 
 | 도구 | 하는 일 | 필요한 동작 |
 | --- | --- | --- |
-| `ext_events(after?, engagement?)` | 열린 참여 전체(또는 이름 붙인 참여)의 이벤트(`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`)를 오래된 순으로. 답에 있는 `cursor`를 다음 `after`로 넘기며 주기적으로 조회 | 살아 있는 참여 |
+| `ext_events(after?, engagement?)` | 열린 참여 전체(또는 이름 붙인 참여)의 이벤트(`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`)를 오래된 순으로. 답에 있는 `cursor`를 다음 `after`로 넘기며 주기적으로 조회(숫자, 곧 마지막으로 본 `seq`를 넘길 때는 `engagement`도 지정) | 살아 있는 참여 |
 | `ext_get_assignment(id)` | 하위 작업(또는 자기 메시지)을 허용한 필드로만: 목표, 수용 기준, 승인된 입력, 기준 커밋, 상태, attempt, generation, 요청자와의 스레드 | 살아 있는 참여 |
 | `ext_claim(id, key)` | 전송 때 만든 attempt 받기 | `text_result` |
 | `ext_update(id, attempt, generation, key, body)` | 진행 보고나 질문. 더 오래된 generation에는 거부 | `converse` |

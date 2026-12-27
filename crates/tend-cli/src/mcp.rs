@@ -4736,9 +4736,17 @@ fn without_routing_mention<'a>(text: &'a str, name: &str) -> &'a str {
     else {
         return text;
     };
-    let separator = |c: char| c.is_whitespace() || matches!(c, ',' | ':');
-    if rest.is_empty() || rest.starts_with(separator) {
-        rest.trim_start_matches(separator)
+    // One delimiter belongs to the mention; any after it is the message's
+    // (`@dots ::1 is down`), and two attached ones are not a delimiter.
+    let delimiter = [',', ':'];
+    if let Some(rest) = rest.strip_prefix(delimiter) {
+        if rest.starts_with(delimiter) {
+            text
+        } else {
+            rest.trim_start()
+        }
+    } else if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        rest.trim_start()
     } else {
         text
     }
@@ -8844,6 +8852,17 @@ mod tests {
             ("@dots, @muse disagreed", "@muse disagreed"),
             ("@dots\nreview this", "review this"),
             ("@dots", ""),
+            ("@dots:", ""),
+            ("@dots: hi", "hi"),
+            ("@dots:hi", "hi"),
+            ("@dots, hi", "hi"),
+            ("@dots ::1 is unreachable", "::1 is unreachable"),
+            ("@dots: ::1 is unreachable", "::1 is unreachable"),
+            ("@dots::1", "@dots::1"),
+            ("@dots , and then", ", and then"),
+            ("@dots -v flag", "-v flag"),
+            ("@dots 안녕", "안녕"),
+            ("@dots:안녕", "안녕"),
             ("@dotsy review this", "@dotsy review this"),
             ("@dots에게 물어봐", "@dots에게 물어봐"),
             ("@dots' last answer", "@dots' last answer"),
@@ -8852,6 +8871,20 @@ mod tests {
             ("@é", "@é"),
         ] {
             assert_eq!(without_routing_mention(text, "dots"), sent, "{text}");
+            // The same in what is sent: the body, and an objective, which
+            // stays as written when nothing but the mention is in it.
+            let request = external_request(
+                &json!({"body": text, "task_contract": {"version": 1, "task_id": "T-1",
+                    "objective": text, "acceptance_criteria": ["done"]}}),
+                "dots",
+                &BTreeMap::new(),
+                RequestKind::Question,
+                WorkMode::ReadOnly,
+            )
+            .unwrap();
+            assert_eq!(request.body, sent, "{text}");
+            let objective = request.task_contract.unwrap().objective;
+            assert_eq!(objective, if sent.is_empty() { text } else { sent });
         }
     }
 

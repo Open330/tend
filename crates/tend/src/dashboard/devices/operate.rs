@@ -558,8 +558,12 @@ pub(super) async fn capture(
     let names = AuditNames::read(&state, status).await;
     let mut entry = device_actor(&device);
     entry["action"] = json!("device_capture");
-    entry["host"] = json!(host.map(|host| names.shown("host", host)));
-    entry["session_id"] = json!(session.map(|id| names.shown("session_id", id)));
+    entry["host"] = Value::Null;
+    entry["session_id"] = Value::Null;
+    if let (Some(host), Some(session)) = (host, session) {
+        entry["host"] = json!(names.shown("host", host).await);
+        entry["session_id"] = json!(names.shown("session_id", session).await);
+    }
     entry["status"] = json!(status.as_u16());
     super::routes::audit_entry(&state, entry).await;
     match outcome {
@@ -1160,7 +1164,7 @@ pub(super) async fn work(
     match prepare(&state, &body, &work, &mut similar).await {
         Err((status, message)) => {
             let names = AuditNames::read(&state, status).await;
-            let host = names.shown("host", &body.host);
+            let host = names.shown("host", &body.host).await;
             super::routes::audit_entry(&state, audit_refusal(status, &message, Some(&host))).await;
             if similar.is_empty() {
                 refuse(status, &message)

@@ -7713,12 +7713,14 @@ async fn a_devices_unknown_tool_call_audits_no_caller_text() {
         "{text}"
     );
 
-    // Its own tool, known by name: a real id reads as sent.
+    // Its own tool, known by name: an id in the right form that names
+    // nothing is not kept either.
     let id = format!("dispatch-{}", uuid::Uuid::new_v4());
     env.tool(&device, "get_followup", json!({"id": id})).await;
     let line = tool_lines(&log).pop().unwrap();
     assert_eq!(line["tool"], "get_followup");
-    assert_eq!(line["target"]["id"], id.as_str());
+    let shown = line["target"]["id"].as_str().unwrap();
+    assert!(shown.starts_with("<unrecognized:"), "{shown}");
 }
 
 /// Whatever a client puts in a logged argument or a tool name, only what

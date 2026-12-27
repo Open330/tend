@@ -100,7 +100,7 @@ const TOOLS: &[Tool] = &[
         schema: || json!({ "type": "object", "properties": {
             "after": {
                 "type": ["object", "integer"],
-                "description": "The last answer's `cursor`; omit for everything. Or the highest seq seen in one engagement.",
+                "description": "The last answer's `cursor`; omit for everything. A number (highest seq seen) needs `engagement`.",
             },
             "engagement": { "type": "string", "description": "Only this one." },
             "limit": { "type": "integer", "minimum": 1, "maximum": 256 },
@@ -1233,11 +1233,11 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
             ));
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n");
-        if let Some((_, first)) = given.iter().find(|(seen, _)| *seen == text.trim()) {
+        if let Some((_, first)) = given.iter().find(|(seen, _)| *seen == text) {
             let _ = write!(body, "(the same text as {first})");
         } else {
             body.push_str(text);
-            given.push((text.trim(), format!("inline evidence {n}")));
+            given.push((text, format!("inline evidence {n}")));
         }
     }
     let mut report = args
@@ -1354,13 +1354,8 @@ fn is_counted_id(text: &str) -> bool {
         .is_some_and(|(nanos, n)| hex(nanos) && hex(n))
 }
 
-/// Whether `text` is a review item's id.
-pub(in crate::dashboard) fn is_review_id(text: &str) -> bool {
-    is_uuid_id(text, "rv_", "", true)
-}
-
 /// Whether `value` has the exact shape Tend gives the ids of `field`.
-pub(in crate::dashboard) fn is_issued_id(field: &str, value: &str) -> bool {
+fn is_issued_id(field: &str, value: &str) -> bool {
     match field {
         "id" => {
             is_uuid_id(value, "xdispatch-", "-x", false)
