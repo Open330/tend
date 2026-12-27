@@ -101,12 +101,17 @@ fn asked(text: &str) -> Option<String> {
     asked.reverse();
     // Claude's own question sits under a header right below the edge of the
     // dialog, which starts at the first column. A command, a file or an answer
-    // is indented, so nothing they show passes for that.
+    // is indented, so nothing they show passes for that. A header without
+    // that edge, as when the top is cut off, could be either: name nothing.
     let mut above = above.filter(|line| !line.trim().is_empty());
-    let asks = above.next().is_some_and(|line| is_header(line.trim()))
-        && above
+    let asks = above.next().is_some_and(|line| is_header(line.trim()));
+    if asks
+        && !above
             .next()
-            .is_some_and(|line| line.starts_with('─') && is_rule(line.trim_end()));
+            .is_some_and(|line| line.starts_with('─') && is_rule(line.trim_end()))
+    {
+        return None;
+    }
     let question = asked.join(" ");
     if question.is_empty() {
         return None;
@@ -258,6 +263,21 @@ mod tests {
         );
         assert!(screen.contains("PRIVATE"));
         assert_eq!(asked(&screen), None);
+    }
+
+    #[test]
+    fn a_question_whose_top_is_cut_off_is_not_taken_for_a_permission() {
+        let screen = captured("2.1.358 n110 twoquestions\n");
+        for question in ["Would you like to proceed?", "Do you want to proceed?"] {
+            let screen = screen.replace("Which database?", question);
+            assert_eq!(asked(&screen).as_deref(), Some(question));
+            let header = screen
+                .lines()
+                .position(|line| is_header(line.trim()))
+                .unwrap();
+            let cut: Vec<_> = screen.lines().skip(header).collect();
+            assert_eq!(asked(&cut.join("\n")), None);
+        }
     }
 
     #[test]
