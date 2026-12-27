@@ -486,8 +486,8 @@ Korean) is [EXTERNAL.md](EXTERNAL.md).
    ([EXTERNAL.md](EXTERNAL.md); off by default). A reply to a
    participant's question or message always waits for your approval, with no
    size exemption. Inputs above the engagement's input
-   level are refused. `tend external outbound` lists what went out and what
-   waits.
+   level are refused. `tend external outbound` lists what went out, what
+   waits, and why a request was refused or closed.
 
 A `tex_` bearer sees exactly these tools, and a device token sees none of
 them:
