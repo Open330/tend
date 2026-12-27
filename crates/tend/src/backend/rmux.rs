@@ -662,8 +662,7 @@ const UNREACHABLE_SOCKET: &str = "/nonexistent/tend-not-the-users-daemon/rmux";
 /// and draws a fresh nonce every time the server starts, so an endpoint
 /// recorded before a restart — in a snapshot, or by `tend reload` across its
 /// own `kill-server` — names a pipe that no longer exists. The rest of the
-/// name is the same user and socket label, which is the server meant. The
-/// pipe directory is only listed, never opened, so no server sees a client.
+/// name is the same user and socket label, which is the server meant.
 #[must_use]
 pub fn live_endpoint(endpoint: &str) -> String {
     if !cfg!(windows) {
@@ -672,13 +671,9 @@ pub fn live_endpoint(endpoint: &str) -> String {
     let Some(name) = endpoint.strip_prefix(r"\\.\pipe\") else {
         return endpoint.to_owned();
     };
-    let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") else {
+    let Some(names) = pipe_names() else {
         return endpoint.to_owned();
     };
-    let names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
     restarted_pipe(name, &names)
         .map_or_else(|| endpoint.to_owned(), |live| format!(r"\\.\pipe\{live}"))
 }
@@ -733,21 +728,29 @@ pub(crate) fn activity_listing(
     Ok(Some((sessions, clients)))
 }
 
-fn rmux_binary() -> &'static Path {
-    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        if Command::new("rmux")
-            .arg("-V")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            return PathBuf::from("rmux");
-        }
+/// The rmux CLI to run. Only one that was found is remembered: until then
+/// each call looks again, so a daemon that started before rmux was installed
+/// finds it without a restart.
+fn rmux_binary() -> PathBuf {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return found.clone();
+    }
+    let found = if Command::new("rmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        Some(PathBuf::from("rmux"))
+    } else {
         rmux_fallback_candidates(dirs::home_dir().as_deref())
             .into_iter()
             .find(|path| path.is_file())
-            .unwrap_or_else(|| PathBuf::from("rmux"))
-    })
+    };
+    match found {
+        Some(found) => FOUND.get_or_init(|| found).clone(),
+        None => PathBuf::from("rmux"),
+    }
 }
 
 fn rmux_fallback_candidates(home: Option<&Path>) -> Vec<PathBuf> {
@@ -762,7 +765,85 @@ fn rmux_fallback_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin/rmux"));
     candidates.push(PathBuf::from("/usr/local/bin/rmux"));
+    #[cfg(windows)]
+    candidates.extend(
+        saved_path_dirs()
+            .into_iter()
+            .map(|directory| directory.join(program)),
+    );
     candidates
+}
+
+/// The `Path` a new terminal would get, from the registry. winget and
+/// installers add to it, and a running process keeps the one it started with.
+#[cfg(windows)]
+fn saved_path_dirs() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    [
+        (HKEY_CURRENT_USER, "Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(root, key)| {
+        winreg::RegKey::predef(root)
+            .open_subkey(key)
+            .ok()?
+            .get_value::<String, _>("Path")
+            .ok()
+    })
+    .flat_map(|path| path_dirs(&path, |name| std::env::var(name).ok()))
+    .collect()
+}
+
+/// The absolute directories of a saved Windows `Path`, `%NAME%` expanded.
+#[cfg(any(windows, test))]
+fn path_dirs(path: &str, env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    path.split(';')
+        .map(|entry| {
+            let mut parts = entry.trim().trim_matches('"').split('%');
+            let mut expanded = parts.next().unwrap_or_default().to_owned();
+            while let Some(name) = parts.next() {
+                match parts.next() {
+                    Some(rest) => {
+                        expanded.push_str(&env(name).unwrap_or_default());
+                        expanded.push_str(rest);
+                    }
+                    None => expanded.push_str(name),
+                }
+            }
+            PathBuf::from(expanded)
+        })
+        .filter(|directory| directory.is_absolute())
+        .collect()
+}
+
+/// Whether the server behind a recorded `endpoint` is certainly gone: its
+/// socket file, or on Windows its pipe, no longer exists. Every start of a
+/// Windows server draws a new pipe name (see [`live_endpoint`]), so rows of
+/// the one before it are never named by a later observation.
+#[must_use]
+pub fn endpoint_gone(endpoint: &str) -> bool {
+    if !cfg!(windows) {
+        return Path::new(endpoint).is_absolute()
+            && std::fs::symlink_metadata(endpoint)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    }
+    let Some(name) = endpoint.strip_prefix(r"\\.\pipe\") else {
+        return false;
+    };
+    pipe_names().is_some_and(|names| !names.iter().any(|pipe| pipe == name))
+}
+
+/// Every named pipe now, or `None` when they could not all be listed. The
+/// pipe directory is only listed, never opened, so no server sees a client.
+fn pipe_names() -> Option<Vec<String>> {
+    std::fs::read_dir(r"\\.\pipe\")
+        .ok()?
+        .map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
 }
 
 fn successful_stdout(command: Command) -> Option<String> {
@@ -988,6 +1069,37 @@ mod tests {
         let candidates = rmux_fallback_candidates(Some(home));
         assert_eq!(candidates[0], home.join(".local").join("bin").join(program));
         assert_eq!(candidates[1], home.join(".cargo").join("bin").join(program));
+    }
+
+    // Its absolute paths are unix ones; the splitting is the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_windows_path_expands_names_and_skips_what_is_not_a_directory() {
+        let env = |name: &str| (name == "HOME_DIR").then(|| "/home/me".to_owned());
+        assert_eq!(
+            path_dirs(r#"/a/bin;;"/b c";%HOME_DIR%/links;relative;%NONE%"#, env),
+            ["/a/bin", "/b c", "/home/me/links"].map(PathBuf::from)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_is_gone_only_when_its_socket_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("rmux.sock");
+        let endpoint = socket.to_str().unwrap();
+        assert!(endpoint_gone(endpoint));
+        std::fs::write(&socket, "").unwrap();
+        assert!(!endpoint_gone(endpoint));
+        assert!(!endpoint_gone("default"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_that_is_not_listed_is_gone() {
+        assert!(pipe_names().is_some_and(|names| !names.is_empty()));
+        assert!(endpoint_gone(r"\\.\pipe\rmux-tend-test-never-made-0"));
+        assert!(!endpoint_gone("default"));
     }
 
     #[test]

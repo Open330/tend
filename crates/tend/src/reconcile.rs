@@ -262,6 +262,10 @@ pub struct Reconciler<L: LivenessSource> {
     /// has to stay unanswered for the whole inactivity window — one timed-out
     /// `tmux list-panes` under load must not stop every long-idle tmux agent.
     last_protected: std::sync::Mutex<HashMap<HostKind, Instant>>,
+    /// The rmux endpoints that did not exist at the last pass. Rows go only
+    /// when the next pass finds the same, since a Windows server may have no
+    /// pipe listed for a moment between two clients.
+    gone_rmux: std::sync::Mutex<HashSet<String>>,
     agent_directory: Option<Arc<crate::agent_directory::AgentDirectory>>,
     /// Reads a fingerprint of what a candidate's own pane shows, for the
     /// unverified-Working sweep ([`Self::with_pane_output_reader`]). `None`
@@ -471,6 +475,7 @@ impl<L: LivenessSource> Reconciler<L> {
             #[cfg(test)]
             process_source: || Some(process_tree::ProcessSource::capture()),
             pane_outputs: std::sync::Mutex::new(HashMap::new()),
+            gone_rmux: std::sync::Mutex::default(),
             last_protected: std::sync::Mutex::new(
                 kinds
                     .into_iter()
@@ -911,6 +916,35 @@ impl<L: LivenessSource> Reconciler<L> {
             .collect()
     }
 
+    /// Drop the rows of rmux servers whose endpoint was missing at the last
+    /// pass and still is. Needs no pane list: after the last server ends there
+    /// is none to ask.
+    async fn sweep_ended_rmux_servers(&self) -> usize {
+        let endpoints = self.store.rmux_endpoints().await;
+        let gone: HashSet<String> = if endpoints.is_empty() {
+            HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                endpoints
+                    .into_iter()
+                    .filter(|endpoint| crate::backend::rmux::endpoint_gone(endpoint))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let twice = {
+            let mut last = self
+                .gone_rmux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let twice = gone.intersection(&last).cloned().collect();
+            *last = gone;
+            twice
+        };
+        self.store.reap_ended_rmux_servers(&twice).await
+    }
+
     /// Run a single reconciliation pass on demand. Useful for tests, for
     /// surfacing a "force reconcile" CLI command later, and for triggering
     /// a pass right after startup discovery so the user doesn't wait a full
@@ -1085,6 +1119,11 @@ impl<L: LivenessSource> Reconciler<L> {
             report.synthetic_demoted += r.synthetic_demoted;
             report.duplicates_collapsed += r.duplicates_collapsed;
         }
+        let ended = self.sweep_ended_rmux_servers().await;
+        if ended > 0 {
+            tracing::info!(rows = ended, "dropped agent rows of ended rmux servers");
+        }
+        report.stale_panes_reaped += ended;
         let workload_changed = if complete_kinds.is_empty() || !processes_read {
             0
         } else {
@@ -1536,6 +1575,54 @@ mod tests {
         fn observe_panes(&self) -> PaneObservation {
             self.0.observe_panes()
         }
+    }
+
+    /// A restarted rmux server on Windows has a new endpoint, and after the
+    /// last one ends there is no pane list at all: neither says anything about
+    /// the old server's rows, which used to stay in Your turn for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rows_of_an_ended_rmux_server_go_on_the_second_pass_that_misses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = dir.path().join("running");
+        std::fs::write(&running, "").unwrap();
+        let ended = dir.path().join("ended");
+        let row = |session: &str, pane: &str, socket: &std::path::Path| AgentEvent::Started {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: session.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                tmux_socket: Some(socket.to_str().unwrap().into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        };
+        let store = Store::shared();
+        store.apply(&row("old", "rmux:%0", &ended)).await;
+        store.apply(&row("live", "rmux:%0", &running)).await;
+        store.apply(&row("tmux", "%0", &ended)).await;
+        let runner = Reconciler::new(
+            store.clone(),
+            FakeLiveness::incomplete(Vec::new()).with_kind(HostKind::Rmux),
+            Duration::from_secs(1),
+        );
+        let mut transitions = store.subscribe();
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        // It is back for one pass: missing twice means twice in a row.
+        std::fs::write(&ended, "").unwrap();
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        std::fs::remove_file(&ended).unwrap();
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 0);
+        assert_eq!(runner.reconcile_once().await.stale_panes_reaped, 1);
+        assert!(store.by_session("old").await.is_none());
+        assert!(store.by_session("live").await.is_some());
+        assert!(store.by_session("tmux").await.is_some());
+        let gone = transitions.try_recv().unwrap();
+        assert_eq!(
+            (gone.agent.session_id.as_str(), gone.to),
+            ("old", AgentState::Stopped)
+        );
     }
 
     #[tokio::test]

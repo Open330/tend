@@ -249,6 +249,22 @@ pub fn active_backends() -> Vec<SharedBackend> {
     if crate::tmux::scanner::own_tmux_dir_only() {
         return restricted_backends();
     }
+    ambient_backends(rmux::binary_available)
+}
+
+/// [`active_backends`] for the daemon, which outlives the check: on Windows
+/// rmux is the native pane host, and installing it after Tend must not need a
+/// daemon restart, so its backend is there before the CLI is. Until then its
+/// observations are incomplete and reap nothing. `TEND_HOSTS` and `TEND_HOST`
+/// still decide when set.
+pub fn daemon_backends() -> Vec<SharedBackend> {
+    if crate::tmux::scanner::own_tmux_dir_only() {
+        return restricted_backends();
+    }
+    ambient_backends(|| cfg!(windows) || rmux::binary_available())
+}
+
+fn ambient_backends(rmux: impl Fn() -> bool) -> Vec<SharedBackend> {
     active_backends_from(
         |name| std::env::var(name).ok(),
         |kind| match kind {
@@ -257,7 +273,7 @@ pub fn active_backends() -> Vec<SharedBackend> {
             // its backend must exist before a server starts so login-launched
             // tendd can discover later sessions and route hook endpoints.
             HostKind::Herdr => herdr::server_reachable(&herdr::default_socket_path()),
-            HostKind::Rmux => rmux::binary_available(),
+            HostKind::Rmux => rmux(),
             // tmux/zellij reachability is not probed here; see the
             // resolution rules above.
             HostKind::Cmux | HostKind::Tmux | HostKind::Zellij => false,

@@ -386,10 +386,10 @@ async fn run() -> Result<()> {
     // while the few consumers that genuinely need a single handle take the
     // `primary` (first) backend — or, for a host-specific consumer, the
     // matching backend from the set.
-    let backends: Vec<tend::SharedBackend> = tend::active_backends();
-    // Never empty (see `active_backends`); `primary` is the conventional
+    let backends: Vec<tend::SharedBackend> = tend::daemon_backends();
+    // Never empty (see `daemon_backends`); `primary` is the conventional
     // single-backend handle for consumers a namespace can't disambiguate.
-    // `active_backends` orders the set by env preference, so `backends[0]` is
+    // `daemon_backends` orders the set by env preference, so `backends[0]` is
     // the env-preferred host (e.g. herdr when running herdr-inside-herdr) — the
     // same host the old single-backend daemon detected. Consumers that must
     // match that legacy single-host behavior (the web dashboard scanner) take
