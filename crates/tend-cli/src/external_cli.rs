@@ -860,7 +860,10 @@ mod tests {
         );
         assert_eq!(closed_because(&json!({"state": "refused"})), "");
         // `sent` keeps a working note of its own; a decline explains itself.
-        assert_eq!(closed_because(&json!({"state": "sent", "note": "dispatching"})), "");
+        assert_eq!(
+            closed_because(&json!({"state": "sent", "note": "dispatching"})),
+            ""
+        );
         assert_eq!(
             closed_because(&json!({"state": "declined", "note": "declined by the owner"})),
             ""
