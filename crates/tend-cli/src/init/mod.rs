@@ -238,6 +238,10 @@ pub(crate) async fn run_for_start(
         &extra,
     );
 
+    if report.service_failed {
+        anyhow::bail!("tendd.service was not set up; the warning above says why");
+    }
+
     let outro_msg = if args.uninstall {
         "Uninstalled."
     } else {

@@ -34,6 +34,8 @@ pub struct ApplyReport {
     pub deleted: Vec<PathBuf>,
     pub backups: Vec<PathBuf>,
     pub systemd_enabled: bool,
+    /// The service was asked for and does not run.
+    pub service_failed: bool,
     pub systemd_disabled: bool,
     pub launchd_enabled: bool,
     pub launchd_disabled: bool,
@@ -107,9 +109,12 @@ fn apply_one(action: &Action, dry_run: bool, stamp: i64, report: &mut ApplyRepor
             }
             match files::systemd::enable_service(unit, *changed) {
                 Ok(()) => report.systemd_enabled = true,
-                Err(e) => report
-                    .warnings
-                    .push(format!("tendd.service is not running tendd: {e:#}")),
+                Err(e) => {
+                    report.service_failed = true;
+                    report
+                        .warnings
+                        .push(format!("tendd.service is not running tendd: {e:#}"));
+                }
             }
             Ok(())
         }

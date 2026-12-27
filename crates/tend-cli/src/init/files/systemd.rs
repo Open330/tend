@@ -81,6 +81,7 @@ fn choose_tendd(
     let beside = beside?;
     let same = tend::paths::canonicalize(&beside).ok();
     on_path
+        .filter(|path| path.is_absolute())
         .find(|path| same.is_some() && tend::paths::canonicalize(path).ok() == same)
         .or(Some(beside))
 }
@@ -154,11 +155,20 @@ pub fn enable_service(unit: &Path, changed: bool) -> Result<()> {
             unit.display()
         ));
     }
+    if let Some(changed) = overridden(show) {
+        return Err(anyhow!(
+            "an override of tendd.service sets {changed}, which keeps tendd from working; see \
+             `systemctl --user cat tendd`"
+        ));
+    }
     run_systemctl(&["--user", "enable", UNIT_FILENAME])?;
 
     let socket = crate::daemon::service_socket();
     if let Some(pid) = daemon_pid(&socket) {
         if pid != main_pid() {
+            // Between two attempts of its own, the unit would start as soon as
+            // the socket is free.
+            run_systemctl(&["--user", "stop", UNIT_FILENAME])?;
             stop_daemon(&socket, pid)?;
         } else if !changed {
             return Ok(());
@@ -182,6 +192,7 @@ pub fn enable_service(unit: &Path, changed: bool) -> Result<()> {
 /// Stop the daemon `pid` and wait for it to exit: it lets go of the socket
 /// before it has written its last state, which its successor reads.
 fn stop_daemon(socket: &Path, pid: u32) -> Result<()> {
+    let started = start_time(pid);
     let tend = std::env::current_exe().context("finding this tend")?;
     let stopped = Command::new(tend)
         .arg("--socket")
@@ -189,13 +200,43 @@ fn stop_daemon(socket: &Path, pid: u32) -> Result<()> {
         .args(["daemon", "stop"])
         .output()
         .is_ok_and(|out| out.status.success())
-        && within(TAKEOVER_TIMEOUT, || !tend::pane_process::is_alive(pid));
+        && within(TAKEOVER_TIMEOUT, || {
+            start_time(pid).is_none_or(|now| Some(now) != started)
+        });
     if stopped {
         return Ok(());
     }
     Err(anyhow!(
         "the tendd already running (pid {pid}) did not stop; end it and run this again"
     ))
+}
+
+/// When `pid` started, in the kernel's ticks, or `None` once it has exited,
+/// reaped by its parent or not. The time tells a reused pid apart.
+fn start_time(pid: u32) -> Option<u64> {
+    parse_start_time(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn parse_start_time(stat: &str) -> Option<u64> {
+    // The command, in parentheses, may hold anything: read past its end.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// A setting in force that a drop-in changed to one tendd cannot work under.
+fn overridden(show: impl Fn(&str) -> String) -> Option<String> {
+    ["ProtectHome", "ProtectSystem", "PrivateTmp", "KillMode"]
+        .into_iter()
+        .map(|name| (name, show(name)))
+        .find(|(name, value)| match *name {
+            "KillMode" => matches!(value.as_str(), "control-group" | "mixed"),
+            "ProtectSystem" => value == "strict",
+            _ => !matches!(value.as_str(), "" | "no"),
+        })
+        .map(|(name, value)| format!("{name}={value}"))
 }
 
 fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -225,13 +266,26 @@ fn main_pid() -> u32 {
     show("MainPID").parse().unwrap_or(0)
 }
 
-/// The process listening on `socket`, if one is.
+/// The process that listens on `socket` and answers there. Asked from a
+/// thread: connecting to a hung daemon can block for good.
 #[cfg(target_os = "linux")]
 fn daemon_pid(socket: &Path) -> Option<u32> {
     use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
-    let peer = getsockopt(&stream, PeerCredentials).ok()?;
-    u32::try_from(peer.pid()).ok()
+    const WAIT: Duration = Duration::from_secs(2);
+    let (tell, told) = std::sync::mpsc::channel();
+    let socket = socket.to_path_buf();
+    std::thread::spawn(move || {
+        let hello = serde_json::json!({
+            "protocol": tend::event::PROTOCOL_VERSION, "kind": "hello", "client": "tend-cli"
+        });
+        let pid = tend::ipc::blocking_call(&socket, &hello, WAIT).and_then(|_| {
+            let stream = std::os::unix::net::UnixStream::connect(&socket).ok()?;
+            let peer = getsockopt(&stream, PeerCredentials).ok()?;
+            u32::try_from(peer.pid()).ok()
+        });
+        let _ = tell.send(pid);
+    });
+    told.recv_timeout(WAIT * 2).ok().flatten()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -314,14 +368,29 @@ mod tests {
         assert_eq!(choose(&[&other]), ours);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn the_listening_process_is_known_by_its_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("s");
-        assert_eq!(daemon_pid(&socket), None);
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert_eq!(daemon_pid(&socket), Some(std::process::id()));
+    fn an_exited_process_has_no_start_time() {
+        let stat = |state: &str| {
+            format!("7 (a) b) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0")
+        };
+        assert_eq!(parse_start_time(&stat("S")), Some(4242));
+        assert_eq!(parse_start_time(&stat("Z")), None);
+    }
+
+    #[test]
+    fn an_override_that_breaks_tendd_is_named() {
+        let with = |name: &'static str, value: &'static str| {
+            overridden(move |asked| if asked == name { value } else { "no" }.to_string())
+        };
+        assert_eq!(with("KillMode", "process"), None);
+        assert_eq!(
+            with("KillMode", "control-group").as_deref(),
+            Some("KillMode=control-group")
+        );
+        assert_eq!(
+            with("ProtectHome", "read-only").as_deref(),
+            Some("ProtectHome=read-only")
+        );
     }
 
     #[test]
