@@ -322,7 +322,8 @@ before the next, so **a slow tick skips rather than overlaps**):
    capture only the recap metadata, at most every 15 s while it is Working and
    every 30 s otherwise unless its state or activity changed; otherwise run endpoint-scoped
    `capture_pane_on` inside `spawn_blocking` (bounded by tmux's 1s command
-   timeout), `prepare_capture`, `classify`, and **on a state change** ingest the
+   timeout), `prepare_capture`, `classify`, and **on a state change**, or when a
+   Claude dialog asks something else (`screen::claude_question`), ingest the
    synthetic events through `synthetic::apply_if_unowned` (which re-checks
    authoritative ownership as a final guard against races).
 
