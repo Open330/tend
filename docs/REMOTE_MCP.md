@@ -502,7 +502,9 @@ them:
 
 Every write takes the client's own idempotency `key`: the same key with the
 same arguments returns the first result (`replayed: true`), the same key
-with other arguments is refused (`409`). Every call re-checks the
+with other arguments is refused (`409`). Whitespace around the `summary` of
+`ext_submit` does not count: a retry that differs only there returns the first
+result, and the first submission stands. Every call re-checks the
 engagement: a revoked or expired one answers `401` from the next call, an
 engagement of another participant looks like one that does not exist
 (`404`), a participant with no open engagement is told so (`409`, not a

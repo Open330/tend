@@ -150,7 +150,8 @@ const TOOLS: &[Tool] = &[
             "id": { "type": "string" }, "attempt": { "type": "string" }, "key": key_schema(),
             "generation": { "type": "integer", "minimum": 0, "description": "The generation you worked against (from ext_get_assignment). A stale generation is refused — read again first." },
             "status": { "enum": ["completed", "failed", "blocked"], "default": "completed" },
-            "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES },
+            "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES,
+                "description": "Outer space is ignored on retry." },
             "report": report_schema(),
             "evidence": { "type": "array", "maxItems": MAX_EVIDENCE_ITEMS, "items": { "type": "object",
                 "required": ["label", "text"], "additionalProperties": false, "properties": {
@@ -1172,7 +1173,8 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         .and_then(Value::as_str)
         .filter(|summary| !summary.trim().is_empty())
         .unwrap_or("");
-    if summary.len() > MAX_SUMMARY_BYTES {
+    // Whitespace around it is not counted: the mailbox limits what is stored.
+    if summary.trim().len() > MAX_SUMMARY_BYTES {
         return Err(refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
             "summary_too_large",
@@ -1282,8 +1284,8 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
     let me = endpoint(&engagement);
     // The key covers the generation the caller named, so a retry replays only
     // when it carries the same generation.
-    // The summary is trimmed here only, as it always was: a retry of a call
-    // made before an upgrade still has the same payload.
+    // Whitespace around the summary does not make a retry another request
+    // (docs/REMOTE_MCP.md); the first submission stands as it was shown.
     let payload = json!({
         "id": id, "attempt": attempt, "generation": generation, "status": status,
         "summary": summary.trim(), "report": args.get("report"), "evidence": evidence,

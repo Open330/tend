@@ -199,6 +199,79 @@ async fn a_summary_is_the_same_as_evidence_only_when_exactly_so() {
     }
 }
 
+/// Whitespace around the summary does not make a retry another request, as
+/// the contract says; anything else does, and the first submission stands.
+#[tokio::test]
+async fn a_retry_may_differ_in_whitespace_around_the_summary_only() {
+    let env = env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let mut call = text_example(&id, &attempt);
+    call["summary"] = json!("abc");
+    call["evidence"] = json!([{"label": "answer", "text": "abc"}]);
+    let shown = async || {
+        let mailbox = &env.state.collaboration;
+        let request = mailbox.peek_for(&relay_console(), &id).await.unwrap();
+        request.reply.unwrap().body
+    };
+    let (first, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(!is_error, "{first}");
+    let body = shown().await;
+    assert!(body.ends_with("(the same text as the summary)"), "{body}");
+
+    let mut padded = call.clone();
+    padded["summary"] = json!("abc\n");
+    let (again, is_error) = env.tool(&token, "ext_submit", padded).await;
+    assert!(!is_error, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(shown().await, body);
+
+    for (field, value) in [
+        ("/summary", "a bc"),
+        ("/evidence/0/text", "abc\n"),
+        ("/evidence/0/label", "other"),
+    ] {
+        let mut other = call.clone();
+        *other.pointer_mut(field).unwrap() = json!(value);
+        let (refused, is_error) = env.tool(&token, "ext_submit", other).await;
+        assert!(is_error, "{field}: {refused}");
+        assert_eq!(refused["status"], 409, "{field}: {refused}");
+        assert_eq!(shown().await, body, "{field}");
+    }
+}
+
+/// The summary's limit does not count whitespace around it.
+#[tokio::test]
+async fn the_summary_limit_is_for_its_text() {
+    let env = env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let full = "a".repeat(4096);
+    let mut call = text_example(&id, &attempt);
+    call["summary"] = json!(format!("{full}a"));
+    let (refused, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["status"], 413, "{refused}");
+    // The mailbox still limits all that would be stored, and takes nothing.
+    call["summary"] = json!(format!("{full}{}", " ".repeat(20_000)));
+    call["evidence"] = json!([{"label": "aside", "text": "b"}]);
+    call["key"] = json!("submit-padded");
+    let (refused, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(is_error, "{refused}");
+    let mailbox = &env.state.collaboration;
+    let request = mailbox.peek_for(&relay_console(), &id).await.unwrap();
+    assert!(request.reply.is_none());
+
+    call["summary"] = json!(format!("{full}\n"));
+    call["evidence"] = json!([]);
+    call["key"] = json!("submit-full");
+    for replayed in [false, true] {
+        let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+        assert!(!is_error, "{out}");
+        assert_eq!(out["replayed"] == true, replayed, "{out}");
+    }
+    let request = mailbox.peek_for(&relay_console(), &id).await.unwrap();
+    assert_eq!(request.reply.unwrap().body, full);
+}
+
 fn ask(objective: &str) -> ExternalProposal {
     ExternalProposal {
         from: agent(None),
