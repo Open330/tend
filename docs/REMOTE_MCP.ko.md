@@ -232,8 +232,8 @@ public_url = "https://tend.example.com"
    [EXTERNAL.md](EXTERNAL.md)). 승인 카드는 보낼 내용
    전체와 수신자를 그대로 보여 줍니다. 외부 질문에 대한 답과 메시지에 대한 답은
    길이에 상관없이 항상 승인을 받습니다. 참여의
-   입력 단계보다 높은 입력은 거부됩니다. `tend external outbound`로 나간 것과
-   기다리는 것을 봅니다.
+   입력 단계보다 높은 입력은 거부됩니다. `tend external outbound`로 나간 것,
+   기다리는 것, 거절되거나 닫힌 이유를 봅니다.
 
 `tex_` 토큰에는 아래 도구만 보이고, 기기 토큰에는 하나도 보이지 않습니다.
 

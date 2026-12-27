@@ -187,7 +187,9 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
       // Sent without asking, or why the text check asked: said on the
       // request itself.
       if (status === "sent" && row.unasked) return words.externalAssignment(row.payload.objective, words.externalUnasked);
-      const why = status === "awaiting_approval" ? askReason(row.ask_findings, words) : null;
+      // A refused or closed request says why, in the server's words.
+      const why = status === "awaiting_approval" ? askReason(row.ask_findings, words)
+        : ["refused", "expired"].includes(status) ? row.note : null;
       const state = words.externalSendStates[status];
       return words.externalAssignment(row.payload.objective, why ? words.externalAsksBecause(state, why) : state);
     });

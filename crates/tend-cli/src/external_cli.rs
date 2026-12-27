@@ -445,7 +445,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
     );
     for row in rows {
         println!(
-            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}",
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
             row["state"].as_str().unwrap_or("?"),
@@ -455,7 +455,8 @@ async fn outbound(cfg: &Config) -> Result<()> {
                 .as_str()
                 .or_else(|| row["approval_request_id"].as_str())
                 .unwrap_or("-"),
-            unasked(&row)
+            unasked(&row),
+            closed_because(&row)
         );
     }
     Ok(())
@@ -478,6 +479,23 @@ fn unasked(row: &Value) -> String {
         String::new()
     } else {
         format!("  asked because of: {}", found.join(", "))
+    }
+}
+
+/// Why a row was refused, or closed unanswered. The reason can quote other
+/// text, so it stays on the row's line. It does not say "not sent": an older
+/// build could refuse a row after its send. Empty for every other row.
+fn closed_because(row: &Value) -> String {
+    let closed = matches!(row["state"].as_str(), Some("refused" | "expired"));
+    match row["note"].as_str() {
+        Some(note) if closed => format!(
+            "  reason: {}",
+            crate::collaboration_output::sanitize_terminal(note)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        _ => String::new(),
     }
 }
 
@@ -828,6 +846,28 @@ mod tests {
             "  asked because of: email, phone or id number"
         );
         assert_eq!(unasked(&json!({"state": "sent"})), "");
+    }
+
+    #[test]
+    fn a_refused_or_expired_row_says_why_on_one_line() {
+        assert_eq!(
+            closed_because(&json!({"state": "refused", "note": "the engagement\nended\u{1b}[2J"})),
+            "  reason: the engagement ended\\x1b[2J"
+        );
+        assert_eq!(
+            closed_because(&json!({"state": "expired", "note": "the card closed"})),
+            "  reason: the card closed"
+        );
+        assert_eq!(closed_because(&json!({"state": "refused"})), "");
+        // `sent` keeps a working note of its own; a decline explains itself.
+        assert_eq!(
+            closed_because(&json!({"state": "sent", "note": "dispatching"})),
+            ""
+        );
+        assert_eq!(
+            closed_because(&json!({"state": "declined", "note": "declined by the owner"})),
+            ""
+        );
     }
 
     #[test]
