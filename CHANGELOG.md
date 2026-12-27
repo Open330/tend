@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An external participant (Muse, Dots) is told that text limits count bytes, and a text that is too long is refused with its size, the limit and what to do. A Korean answer over about 1,365 characters was within the length the tool gave and was refused without either. The limits are the same.
+- An external participant whose events have all aged out is told once to read its state again, not on every `ext_events` call.
+
 ## [0.10.92] - 2026-12-27
 
 ### Changed
@@ -15,8 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A Claude Code you started yourself, without Tend's hooks, reaches Your turn when it asks a question with choices, wants a permission or has a plan to approve. Claude Code changed the wording of these dialogs, so `tend status` said nothing needed you and `tend go` had nowhere to go while the agent waited. Checked on Claude Code 2.1.335 and 2.1.358.
 - The x86_64 Linux release no longer prints `GLIBC_2.39 not found` before every command on Debian 12, Ubuntu 22.04 and other systems with an older glibc.
-- An external participant (Muse, Dots) is told that text limits count bytes, and a text that is too long is refused with its size, the limit and what to do. A Korean answer over about 1,365 characters was within the length the tool gave and was refused without either. The limits are the same.
-- An external participant whose events have all aged out is told once to read its state again, not on every `ext_events` call.
 
 ## [0.10.91] - 2026-12-27
 
