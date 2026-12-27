@@ -3,17 +3,22 @@
 //! A browser that completes the authorization-code flow (PKCE S256, state,
 //! nonce) receives an in-memory operator session cookie when the verified
 //! account is an operator: its ID token's group claim contains
-//! `required_group`, or its `(issuer, subject)` was enrolled. That session is
-//! equivalent to the dashboard bearer token for the browser that holds it;
-//! the token itself keeps working for CLI/API clients and as the
-//! break-glass path when the provider is unavailable.
+//! `required_group`, or its `(issuer, subject)` was enrolled. That session does
+//! everything the dashboard bearer token does, for the browser that holds it,
+//! and one thing more: only it can let texts go to an external participant
+//! without asking (`external_work::unread::SignedInOwner`), because an agent
+//! on this computer can read the token. The token itself keeps working for
+//! CLI/API clients and as the break-glass path when the provider is
+//! unavailable.
 //!
 //! Enrollment lets the token holder link an account without touching the
 //! provider's group configuration: a verified account that is not yet an
 //! operator gets a short-lived pending enrollment bound to its browser, and
 //! presenting the dashboard token on the enrollment page records the account
-//! durably. Enrollment therefore grants nothing the token did not already
-//! grant, and a pending enrollment authorizes no API by itself.
+//! durably. So whoever holds the token and an account at the provider can
+//! enroll and gain that one thing the token alone does not give. Removing the
+//! enrollment ends its sessions, and a pending enrollment authorizes no API by
+//! itself.
 //!
 //! Sign-in is deny-by-default and has two roles. An **operator** (group
 //! member or enrolled account) has full access. A **viewer** matches

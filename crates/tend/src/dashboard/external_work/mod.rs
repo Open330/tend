@@ -15,10 +15,11 @@
 //! - **Out** ([`Relay`]): every payload for an external participant — an
 //!   assignment from the owner CLI (`tend external assign`) or from a local
 //!   agent's `tend_call_peer @name`, or an answer to an external question —
-//!   is a [`Payload`] row. The engagement's first send, any input outside its
-//!   fixed input set, and long free text open a `human_action` approval
-//!   showing the exact payload and recipient; only an approved row goes out
-//!   (owner decision 1, 2026-12-10). Inputs above the engagement's
+//!   is a [`Payload`] row. The engagement's first send, anything with an
+//!   input or a basis commit, every answer and any new text open a
+//!   `human_action` approval showing the exact payload and recipient. What
+//!   goes without one is a text-only assignment identical to an approved one,
+//!   or one the participant's standing text setting covers. Inputs above the engagement's
 //!   `input_level` are refused outright (owner decision 2).
 //! - **Back to local agents**: an external update on an assignment a local
 //!   agent delegated reaches it as a metadata-only notice; the body is read
@@ -36,13 +37,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use store::{Row, State};
+use store::{Charge, Row, State};
 
 pub(in crate::dashboard) mod routes;
 pub(in crate::dashboard) mod store;
 #[cfg(test)]
 mod tests;
 pub(in crate::dashboard) mod tools;
+pub(in crate::dashboard) mod unread;
 
 /// Serializes sends across the process (budget check, then dispatch).
 static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -288,6 +290,17 @@ impl Payload {
             Self::Assignment { inputs, .. } => inputs,
             _ => &[],
         }
+    }
+
+    /// Whether a standing text setting may cover this: an assignment that
+    /// carries nothing of a repository. A basis revision counts as something:
+    /// it is a commit id, part of what the `repo` input level discloses and
+    /// rendered to the participant. Answers are never covered.
+    fn text_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Assignment { inputs, basis_revision: None, .. } if inputs.is_empty()
+        )
     }
 
     /// Shape and size, and that every input fits under `level`.
@@ -593,6 +606,19 @@ impl Blocked {
 const ANSWER_CONFLICT: &str =
     "a different answer to this question was already sent; this one was not sent";
 
+/// Why a text-only assignment needs the owner: its text is not one the owner
+/// approved. The one reason a standing text setting can stand in for
+/// ([`Payload::text_only`]).
+const TEXT_CHANGED: &str = "the assignment's text changed from what the owner approved";
+
+/// Why anything else needs the owner, whatever was approved before.
+const ATTACHED: &str = "it carries a file, a repository or a commit, which asks you every time";
+
+/// Why a text that was to go without asking asks after all. The count of such
+/// texts knows them by it (`USED` in `store/standing.rs`): change both.
+const STANDING_ENDED: &str =
+    "you turned off sending text without asking, its time ran out, or this text waited a day, before it was sent";
+
 /// The refusal of an assignment whose dispatch id holds another request.
 fn different_request(id: &str) -> SendFailure {
     SendFailure::Refused(format!(
@@ -601,7 +627,7 @@ fn different_request(id: &str) -> SendFailure {
 }
 
 /// The refusal of an assignment the mailbox committed already cancelled.
-const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment could be sent";
+const EXPIRED_BEFORE_SENT: &str = "the engagement, or the time it could go without asking, ended before the assignment could be sent";
 
 /// The mailbox request an approved assignment row is dispatched as: its
 /// proposer, the request (its dispatch id the row's own uuid) and that uuid.
@@ -664,6 +690,8 @@ pub(in crate::dashboard) struct Relay {
     pub work_store: Arc<tokio::sync::Mutex<crate::dashboard::work_store::WorkStore>>,
     pub local_node: Option<String>,
     pub audit: Option<PathBuf>,
+    /// The names a text sent without asking may not carry.
+    pub private_names: unread::PrivateNames,
 }
 
 /// What a local agent's `@name` resolves to on a Work.
@@ -682,6 +710,16 @@ enum NameLookup {
     /// No external participant by that name: the caller falls through (it may
     /// be a peer, or nothing).
     NoParticipant,
+}
+
+/// What became of a text-only proposal the owner has not seen.
+enum Unasked {
+    /// No setting in force for the participant: the owner is asked, as ever.
+    NotSet,
+    /// On record as a send that skips the owner; `true` when it is new.
+    Recorded(Box<Row>, bool),
+    /// The setting is on, but this one asks, and why.
+    Asks(String),
 }
 
 /// Who an outbound row's receipt is for.
@@ -751,6 +789,9 @@ impl Relay {
                 .clone()
                 .or_else(crate::worktree_change::local_node),
             audit: state.decision_audit.clone(),
+            private_names: unread::PrivateNames::new(
+                state.fleet.as_ref().map(|fleet| fleet.store.clone()),
+            ),
         }
     }
 
@@ -774,7 +815,7 @@ impl Relay {
     }
 
     async fn audit(&self, row: &Row, by: &str, outcome: &str) {
-        let entry = json!({
+        let mut entry = json!({
             "at": time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339).ok(),
             "by": by, "action": "external_outbound", "id": row.id,
@@ -783,6 +824,13 @@ impl Relay {
             "approval_request_id": row.approval_request_id,
             "request_id": row.request_id, "outcome": outcome,
         });
+        // This one went out without asking, under the participant's standing
+        // text setting.
+        match self.store.charged_rows() {
+            Ok(charged) if charged.contains(&row.id) => entry["unasked"] = json!(true),
+            Ok(_) => {}
+            Err(_) => entry["unasked"] = json!("unreadable"),
+        }
         crate::dashboard::decisions::audit(self.audit.as_ref(), entry).await;
     }
 
@@ -957,9 +1005,7 @@ impl Relay {
         engagement_id: &str,
         payload: &Payload,
     ) -> Result<Option<String>, String> {
-        // Owner decision 1: only content inside the engagement's approved
-        // fixed input set goes without approval. Free text is never in that
-        // set (the set holds input locators: repo / excerpt / private_repo),
+        // Owner decision 1: nothing goes out that the owner has not seen,
         // so a reply to an external question always needs the owner to see
         // the exact text and recipient. There is no size exemption.
         if let Payload::Answer { .. } = payload {
@@ -990,21 +1036,20 @@ impl Relay {
                 outside.join(", ")
             )));
         }
-        // The fixed input set covers only the input locators. Every other
-        // projected field — objective, acceptance criteria, brief, basis
-        // revision, and an excerpt's captured text — must also have been
-        // approved: a change to any of them, even with the same inputs (or
-        // none), is a new payload the owner has not seen. Approval is keyed on
-        // the whole payload's hash, so only an identical payload goes without
+        // Files, repositories and commits ask every time, an identical
+        // request included. An approval covers its own row only.
+        if !payload.text_only() {
+            return Ok(Some(ATTACHED.into()));
+        }
+        // Text only: every field must have been approved. Approval is keyed
+        // on the whole payload's hash, so only an identical one goes without
         // asking again.
         let approved = self
             .store
             .payload_approved(engagement_id, &payload.approval_hash())
             .map_err(|e| e.to_string())?;
         if !approved {
-            return Ok(Some(
-                "the assignment's text or basis changed from what the owner approved".into(),
-            ));
+            return Ok(Some(TEXT_CHANGED.into()));
         }
         Ok(None)
     }
@@ -1081,7 +1126,7 @@ impl Relay {
         }
         let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
         let at = now_unix();
-        let reason = self.approval_reason(&engagement.id, &payload)?;
+        let mut reason = self.approval_reason(&engagement.id, &payload)?;
         let mut row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
             engagement_id: engagement.id.clone(),
@@ -1101,21 +1146,35 @@ impl Relay {
             approval_reason: reason.clone(),
             card_body: None,
         };
+        let by = if proposer.console {
+            "owner".to_owned()
+        } else {
+            proposer.label()
+        };
+        // Text only, to a participant the owner lets text go to without
+        // asking: recorded as a direct send and charged in one transaction.
+        // Anything else goes on to ask the owner, which itself needs a store
+        // that can record the card: without one the proposal fails.
+        if reason.as_deref() == Some(TEXT_CHANGED) && row.payload.text_only() {
+            match self.send_unasked(&row, &engagement).await {
+                Unasked::Recorded(stored, fresh) => return self.route(&stored, fresh, &by).await,
+                Unasked::Asks(because) => {
+                    reason = Some(format!("{TEXT_CHANGED}, and {because}"));
+                    row.approval_reason.clone_from(&reason);
+                }
+                Unasked::NotSet => {}
+            }
+        }
         // Freeze the approval card at insert: render its body ONCE, now, so
         // every later create (foreground nudge or recovery sweep) reuses the
         // exact same body with the same deterministic dispatch id. The mailbox
         // then dedupes a re-create to the one card instead of refusing a
         // differently-rendered body with `DispatchConflict`.
         if let Some(reason) = reason.as_deref() {
-            let body = self.card(&row, &engagement, proposer, reason)?.body;
+            let body = Self::card(&row, &engagement, proposer, reason)?.body;
             self.check_card_fits(&body)?;
             row.card_body = Some(body);
         }
-        let by = if proposer.console {
-            "owner".to_owned()
-        } else {
-            proposer.label()
-        };
         // Dedupe-and-insert atomically by (participant, dispatch_id): a retry
         // carrying the same dispatch id — sequential or concurrent — reuses the
         // existing proposal in any state, so a lost response cannot create a
@@ -1130,18 +1189,177 @@ impl Relay {
         // even if the first proposer crashes right after the insert — the card
         // body is frozen, so every create returns the same mailbox card.
         let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
+        self.route(&stored, fresh, &by).await
+    }
+
+    /// The receipt of a row [`Self::propose`] put on record, after nudging
+    /// the worker for a fresh one.
+    async fn route(&self, stored: &Row, fresh: bool, by: &str) -> Result<Value, String> {
         if !fresh {
             return Ok(receipt(
-                &stored,
+                stored,
                 "already on record for this dispatch id (retry reused it)",
             ));
         }
         // Nudge the worker to card/send now instead of on its next tick; it is
         // idempotent, so a lost nudge only delays, never doubles.
-        self.recover_unlinked(&stored).await;
-        let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
-        self.audit(&latest, &by, latest.state.as_audit()).await;
+        self.recover_unlinked(stored).await;
+        let latest = self
+            .store
+            .get(&stored.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| stored.clone());
+        self.audit(&latest, by, latest.state.as_audit()).await;
         receipt_for(&latest)
+    }
+
+    /// Put `row` on record as a send that skips the owner, if its
+    /// participant's standing text setting and the text check both allow it.
+    /// Every doubt asks: a setting that cannot be read, a text that cannot be
+    /// checked, a charge that cannot be written.
+    async fn send_unasked(&self, row: &Row, engagement: &Engagement) -> Unasked {
+        let unreadable = |error: std::io::Error| {
+            tracing::warn!(%error, participant = %row.participant_id, "the standing text setting could not be used; asking the owner");
+            Unasked::Asks("whether it may go without asking could not be read".into())
+        };
+        // Off is the ordinary case, and its card says nothing of any of this.
+        match self
+            .store
+            .standing_in_force(&row.participant_id, now_unix())
+        {
+            Ok(true) => {}
+            Ok(false) => return Unasked::NotSet,
+            Err(error) => return unreadable(error),
+        }
+        let names = self.private_names.read().await;
+        let cleared = match unread::read(&row.payload, names.as_deref()) {
+            Ok(cleared) => cleared,
+            Err(asks) => {
+                // The kinds only. The card's reason has them too, so a list
+                // that cannot be written loses nothing the owner decides by.
+                if let Err(error) = self.store.set_ask_findings(&row.id, &asks.values()) {
+                    tracing::warn!(%error, row = %row.id, "why a text asks the owner could not be recorded");
+                }
+                return Unasked::Asks(asks.sentence());
+            }
+        };
+        let live = || {
+            self.external
+                .participants()
+                .iter()
+                .any(|p| p.id == row.participant_id && p.revoked_at.is_none())
+                && self
+                    .live_engagement(
+                        &row.participant_id,
+                        &row.participant_name,
+                        &engagement.id,
+                        Action::TextResult,
+                        &row.workspace_id,
+                        &row.work_id,
+                    )
+                    .is_ok()
+        };
+        match self
+            .store
+            .insert_charged(row, &cleared, now_unix(), live)
+        {
+            Ok(Some((stored, fresh))) => Unasked::Recorded(Box::new(stored), fresh),
+            Ok(None) => Unasked::Asks(
+                "the texts it may get without asking in 24 hours are used up, or that was just turned off"
+                    .into(),
+            ),
+            Err(error) => unreadable(error),
+        }
+    }
+
+    /// Turn a participant's standing text setting off, and make every text
+    /// charged to it that the mailbox does not have ask the owner. Both under
+    /// the send lock, so no send is between its last check and the mailbox.
+    ///
+    /// The texts are turned into cards here, not left to the recheck, because
+    /// a released build has no recheck: started next, it would send a row
+    /// without a card. How many could not be turned (`None`: that could not be
+    /// read) is returned. The recheck still catches those on this build
+    /// ([`Self::ask_first`]).
+    pub(in crate::dashboard) async fn end_standing_text(
+        &self,
+        participant_id: &str,
+    ) -> std::io::Result<Option<usize>> {
+        let mut asking = Vec::new();
+        let left = {
+            let _sending = SENDING.lock().await;
+            self.store.end_standing(participant_id, now_unix())?;
+            match self.store.charged_unsent(participant_id) {
+                Ok((rows, undecodable)) => {
+                    let mut left = undecodable.len();
+                    for row in rows {
+                        match self.ask_unsent(&row).await {
+                            Ok(true) => asking.push(row.id),
+                            Ok(false) => {}
+                            Err(error) => {
+                                left += 1;
+                                tracing::warn!(%error, row = %row.id, "an unsent text could not be made to ask the owner when its setting was turned off");
+                            }
+                        }
+                    }
+                    Some(left)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the unsent texts could not be read when their setting was turned off");
+                    None
+                }
+            }
+        };
+        // Their cards now rather than on the next sweep, which makes any that
+        // fail here.
+        for id in asking {
+            if let Ok(Some(row)) = self.store.get(&id) {
+                self.recover_unlinked(&row).await;
+            }
+        }
+        Ok(left)
+    }
+
+    /// Make one charged row whose setting was just turned off ask the owner:
+    /// whether it does. One the mailbox holds has left, and stays as it is
+    /// for the sweep to record; one that can no longer be sent is refused.
+    /// The caller holds the send lock.
+    async fn ask_unsent(&self, row: &Row) -> Result<bool, String> {
+        let asked = match self.committed_dispatch(row).await {
+            Ok(Some(_)) => return Ok(false),
+            Ok(None) => self
+                .live_engagement(
+                    &row.participant_id,
+                    &row.participant_name,
+                    &row.engagement_id,
+                    Action::TextResult,
+                    &row.workspace_id,
+                    &row.work_id,
+                )
+                .and_then(|engagement| self.ask_instead(row, &engagement, STANDING_ENDED)),
+            Err(error) => Err(error),
+        };
+        match asked {
+            Ok(asks) => Ok(asks),
+            Err(SendFailure::Pending(error)) => Err(error),
+            Err(SendFailure::Refused(reason)) => {
+                self.store
+                    .transition(
+                        &row.id,
+                        row.state,
+                        State::Refused,
+                        None,
+                        Some(&reason),
+                        now_unix(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mut done = row.clone();
+                done.state = State::Refused;
+                self.audit(&done, "recovery", done.state.as_audit()).await;
+                Ok(false)
+            }
+        }
     }
 
     /// A local agent named `@name` on a Work where that participant has no
@@ -1260,7 +1478,7 @@ impl Relay {
              Work: {workspace}/{work}\n\
              Proposed by: {by}\n\
              Needs you because: @{name} has no open engagement on this Work.\n\n\
-             Approving opens an engagement with: actions converse + text_result, input level {level}, expires in 7 days, up to {budget} concurrent subtasks — then sends the assignment below. This also fixes its inputs as the engagement's fixed input set.\n\n\
+             Approving opens an engagement with: actions converse + text_result, input level {level}, expires in 7 days, up to {budget} concurrent subtasks — then sends the assignment below. A later request with a file, a repository or a commit asks again.\n\n\
              Exact assignment, sent as-is and nothing else:\n{exact}\n",
             name = row.participant_name,
             participant = row.participant_id,
@@ -1288,14 +1506,12 @@ impl Relay {
 
     /// The approval card: exact payload and recipient.
     fn card(
-        &self,
         row: &Row,
         engagement: &Engagement,
         proposer: &Participant,
         reason: &str,
     ) -> Result<NewRequest, String> {
         let exact = serde_json::to_string_pretty(&row.payload).map_err(|e| e.to_string())?;
-        let first = !self.store.has_sent(&engagement.id).unwrap_or(false);
         let mut body = format!(
             "Send to external participant @{name} (outside the Fleet)?\n\
              Recipient: @{name} ({participant}), engagement {engagement_id}\n\
@@ -1315,9 +1531,9 @@ impl Relay {
                 proposer.label()
             },
         );
-        if first && !row.payload.inputs().is_empty() {
+        if matches!(row.payload, Payload::Assignment { .. }) && !row.payload.text_only() {
             body.push_str(
-                "\nApproving also fixes these inputs as the engagement's fixed input set: later sends that use only them (and short text) go without asking.\n",
+                "\nApproving covers this one send. A later request with a file, a repository or a commit asks again, an identical one included.\n",
             );
         }
         Ok(NewRequest {
@@ -1392,6 +1608,17 @@ impl Relay {
         // One send at a time, so the budget check and the dispatch it
         // guards cannot interleave with another send.
         let _sending = SENDING.lock().await;
+        // `row` was read before the lock. A direct send that was made to ask
+        // the owner since is not sent from that older copy.
+        if row.card_body.is_none()
+            && self
+                .store
+                .get(&row.id)
+                .map_err(pending)?
+                .is_some_and(|stored| stored.card_body.is_some())
+        {
+            return Err(SendFailure::Pending("it asks the owner now".into()));
+        }
         // Bind an unbound row by opening the engagement the owner approved.
         let row = if row.engagement_id.is_empty() {
             self.bind_open_engagement(row)?
@@ -1594,8 +1821,9 @@ impl Relay {
                 .map_err(pending)?;
         }
         // Record this exact payload as approved on the engagement, so a later
-        // identical assignment goes without asking again while any change to
-        // its text, basis or inputs is a fresh approval. (Answers and messages
+        // identical text-only assignment goes without asking again while any
+        // change to it is a fresh approval. ([`Self::approval_reason`] asks
+        // for one with inputs or a basis whatever is recorded here. Answers and messages
         // are always-approve free text and keep no hash.)
         if matches!(row.payload, Payload::Assignment { .. }) {
             self.store
@@ -1695,16 +1923,49 @@ impl Relay {
         row: &Row,
         engagement: &Engagement,
     ) -> Result<String, SendFailure> {
+        // The last thing before the write, on every path to it: a text that
+        // was to go without asking still may. Pending, not refused: the row
+        // waits for the owner now, and the next sweep makes its card.
+        let charge = self.store.charge(&row.id, now_unix()).map_err(pending)?;
+        let mut deadline = engagement_deadline(engagement);
+        match charge {
+            Charge::None => {}
+            Charge::Lapsed => {
+                self.ask_instead(row, engagement, STANDING_ENDED)?;
+                return Err(SendFailure::Pending(STANDING_ENDED.into()));
+            }
+            // The write may wait. The mailbox refuses it from this time on,
+            // checked under its own lock.
+            Charge::Until(until) => {
+                let until = time::OffsetDateTime::from_unix_timestamp(until)
+                    .map_err(|error| SendFailure::Pending(error.to_string()))?;
+                deadline = Some(deadline.map_or(until, |deadline| deadline.min(until)));
+            }
+        }
         let (proposer, request, _) = assignment_request(row)?;
+        #[cfg(test)]
+        let _written = self.store.write_gate.lock().await;
         let dispatched = Box::pin(self.collaboration.external_dispatch(
             proposer,
             endpoint(engagement),
             request,
-            engagement_deadline(engagement),
+            deadline,
         ))
-        .await
-        .map_err(SendFailure::from)?;
+        .await;
+        // Nothing was written: the owner is asked, unless it was the
+        // engagement that ran out.
+        if matches!(
+            dispatched,
+            Err(collaboration::CollaborationError::EndpointExpired(_))
+        ) && self.ask_if_lapsed(row, engagement)?
+        {
+            return Err(SendFailure::Pending(STANDING_ENDED.into()));
+        }
+        let dispatched = dispatched.map_err(SendFailure::from)?;
         if dispatched.status.is_terminal() {
+            self.store
+                .date_closed_delivery(&row.id, now_unix())
+                .map_err(pending)?;
             return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
         }
         Ok(dispatched.id)
@@ -1741,12 +2002,26 @@ impl Relay {
                 continue;
             }
             let _sending = SENDING.lock().await;
+            // Read before the lock: whoever held it may have finished this
+            // row, or made it ask the owner.
+            let Some(stored) = blocked.hold(
+                &row.engagement_id,
+                "read a row on its way again",
+                self.store.get(&row.id),
+            ) else {
+                continue;
+            };
+            let Some(row) = stored.filter(|row| row.state == State::Sending) else {
+                continue;
+            };
             let mut done = row.clone();
             match self.redispatch(&row).await {
-                Ok(request_id) => {
+                Ok(Some(request_id)) => {
                     done.request_id = Some(request_id);
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
+                // It asks the owner now; its card is made with the others.
+                Ok(None) => {}
                 Err(SendFailure::Refused(error)) => {
                     if blocked
                         .hold(
@@ -1807,9 +2082,13 @@ impl Relay {
             // send stayed inside the real first set, so this never widens
             // it, and an input outside it asks the owner again.
             let common_keys: Vec<String> = common_input_keys(rows);
+            // Those with a card, that is: the owner saw no other.
             let hashes: Vec<String> = rows
                 .iter()
-                .filter(|row| matches!(row.payload, Payload::Assignment { .. }))
+                .filter(|row| {
+                    row.approval_request_id.is_some()
+                        && matches!(row.payload, Payload::Assignment { .. })
+                })
                 .map(|row| row.payload.approval_hash())
                 .collect();
             blocked.hold(
@@ -2029,6 +2308,9 @@ impl Relay {
                             retirement.evidence == collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE
                         })
                     {
+                        self.store
+                            .date_closed_delivery(&row.id, now_unix())
+                            .map_err(pending)?;
                         return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
                     }
                     return Ok(Some(found));
@@ -2102,7 +2384,55 @@ impl Relay {
         Ok(())
     }
 
-    async fn redispatch(&self, row: &Row) -> Result<String, SendFailure> {
+    /// An interrupted direct send about to be written to the mailbox for the
+    /// first time that the owner has to see after all: it carries an input or
+    /// a basis commit and was recorded by a build that let a repeat of an
+    /// approved one go, its text went out before only without asking
+    /// ([`store::Store::unseen_direct`]), or it was to go without asking and
+    /// may not any more. Whether it asks now. A row the owner approved has a
+    /// card, and passes.
+    fn ask_first(&self, row: &Row, engagement: &Engagement) -> Result<bool, SendFailure> {
+        if row.card_body.is_none()
+            && row.approval_request_id.is_none()
+            && matches!(row.payload, Payload::Assignment { .. })
+            && !row.payload.text_only()
+        {
+            return self.ask_instead(row, engagement, ATTACHED);
+        }
+        if self.store.unseen_direct(row).map_err(pending)? {
+            return self.ask_instead(row, engagement, TEXT_CHANGED);
+        }
+        self.ask_if_lapsed(row, engagement)
+    }
+
+    /// The recheck of a row that was to go without asking: the setting is
+    /// still on, not expired and the one it was charged to, and the row was
+    /// charged less than 24 hours ago.
+    fn ask_if_lapsed(&self, row: &Row, engagement: &Engagement) -> Result<bool, SendFailure> {
+        if self.store.charge(&row.id, now_unix()).map_err(pending)? != Charge::Lapsed {
+            return Ok(false);
+        }
+        self.ask_instead(row, engagement, STANDING_ENDED)
+    }
+
+    /// Make a direct send wait for the owner, with its card frozen.
+    fn ask_instead(
+        &self,
+        row: &Row,
+        engagement: &Engagement,
+        reason: &str,
+    ) -> Result<bool, SendFailure> {
+        let (proposer, _, _) = assignment_request(row)?;
+        let body = Self::card(row, engagement, &proposer, reason)?.body;
+        self.check_card_fits(&body)?;
+        self.store
+            .ask_instead(&row.id, reason, &body, now_unix())
+            .map_err(pending)?;
+        Ok(true)
+    }
+
+    /// The request `row` went out as, or `None` when it asks the owner now.
+    async fn redispatch(&self, row: &Row) -> Result<Option<String>, SendFailure> {
         let request_id = if let Some(found) = self.committed_dispatch(row).await? {
             found
         } else {
@@ -2114,6 +2444,9 @@ impl Relay {
                 &row.workspace_id,
                 &row.work_id,
             )?;
+            if self.ask_first(row, &engagement)? {
+                return Ok(None);
+            }
             // The budget, rechecked as the uninterrupted send checks it: this
             // row holds one slot itself, so any more than the budget besides
             // it refuses it, the same way.
@@ -2131,7 +2464,7 @@ impl Relay {
             self.dispatch_assignment(row, &engagement).await?
         };
         self.confirm_committed(row, &request_id)?;
-        Ok(request_id)
+        Ok(Some(request_id))
     }
 
     /// Cancel the approval card for `row` by its deterministic dispatch id, so a
@@ -2173,7 +2506,7 @@ impl Relay {
     /// Recover ANY row left `AwaitingApproval` with no linked approval card,
     /// bound or unbound: a crash between `insert_deduped` and either linking a
     /// card (a proposal that needs approval, incl. the unbound open-engagement
-    /// flow) or `execute` (a direct send within the fixed set). Idempotent — the
+    /// flow) or `execute` (a direct send). Idempotent — the
     /// card body and its dispatch id are frozen at insert, so the mailbox dedupes
     /// a re-create to the one card; `set_approval` links only while still
     /// unlinked; and `execute` is deduped by the assignment's dispatch id. So
@@ -2184,6 +2517,7 @@ impl Relay {
 
     /// [`Self::recover_unlinked`] within a sweep: a direct send for an
     /// engagement already blocked waits, and one left pending blocks it.
+    #[allow(clippy::too_many_lines)] // one path: the frozen card, or the direct send and its checks
     async fn recover_unlinked_in(&self, row: &Row, blocked: &mut Blocked) {
         // A row whose card was frozen at insert needs its (one) card created and
         // linked — true for every unbound row (the open-engagement flow always
@@ -2253,7 +2587,7 @@ impl Relay {
             }
             return;
         }
-        // No frozen card: a bound direct send (within the fixed input set). An
+        // No frozen card: a bound direct send. An
         // unbound row always carries a card, so it never reaches here.
         if row.engagement_id.is_empty() {
             return;
@@ -2266,25 +2600,52 @@ impl Relay {
         }
         // The engagement must still be live for a direct send. If it is gone
         // (revoked or expired), mark the row failed rather than leaving it
-        // AwaitingApproval forever.
-        if let Err(error) = self.live_engagement(
-            &row.participant_id,
-            &row.participant_name,
-            &row.engagement_id,
-            match row.payload {
-                Payload::Answer { .. } => Action::Converse,
-                _ => Action::TextResult,
-            },
-            &row.workspace_id,
-            &row.work_id,
-        ) {
-            match error {
-                SendFailure::Refused(error) => {
-                    self.refuse_awaiting(row, &error, blocked);
+        // AwaitingApproval forever. One the owner has to see after all
+        // asks the owner; the next sweep makes its card.
+        let asks = {
+            // Under the send lock, and only while the row still waits: a send
+            // that holds it may be writing this very row to the mailbox.
+            let _sending = SENDING.lock().await;
+            let Some(stored) = blocked.hold(
+                &row.engagement_id,
+                "read a direct send again",
+                self.store.get(&row.id),
+            ) else {
+                return;
+            };
+            let waits = stored.is_some_and(|stored| {
+                if stored.state == State::Sending {
+                    blocked.block(&row.engagement_id);
                 }
-                SendFailure::Pending(_) => blocked.block(&row.engagement_id),
+                stored.state == State::AwaitingApproval && stored.card_body.is_none()
+            });
+            if !waits {
+                return;
             }
-            return;
+            self.live_engagement(
+                &row.participant_id,
+                &row.participant_name,
+                &row.engagement_id,
+                match row.payload {
+                    Payload::Answer { .. } => Action::Converse,
+                    _ => Action::TextResult,
+                },
+                &row.workspace_id,
+                &row.work_id,
+            )
+            .and_then(|engagement| self.ask_first(row, &engagement))
+        };
+        match asks {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(SendFailure::Refused(error)) => {
+                self.refuse_awaiting(row, &error, blocked);
+                return;
+            }
+            Err(SendFailure::Pending(_)) => {
+                blocked.block(&row.engagement_id);
+                return;
+            }
         }
         // Resend the direct send. The mailbox dedupes by dispatch id, so an
         // interrupted send is completed, not doubled.
@@ -2667,6 +3028,7 @@ struct Hook {
     work_store: Arc<tokio::sync::Mutex<crate::dashboard::work_store::WorkStore>>,
     local_node: Option<String>,
     audit: Option<PathBuf>,
+    private_names: unread::PrivateNames,
 }
 
 impl ExternalOutbound for Hook {
@@ -2683,6 +3045,7 @@ impl ExternalOutbound for Hook {
                 work_store: self.work_store.clone(),
                 local_node: self.local_node.clone(),
                 audit: self.audit.clone(),
+                private_names: self.private_names.clone(),
             };
             Box::pin(relay.propose_from_agent(proposal)).await
         })
@@ -2909,6 +3272,7 @@ pub(in crate::dashboard) fn start(state: &crate::dashboard::server::AppState) ->
         work_store: relay.work_store.clone(),
         local_node: relay.local_node.clone(),
         audit: relay.audit.clone(),
+        private_names: relay.private_names.clone(),
     }));
     let mut mailbox = relay.collaboration.subscribe();
     let task = tokio::spawn(async move {

@@ -691,11 +691,13 @@ dialog.share-dialog .share-message:empty { display: none; }
 .access-external, .access-devices { display: grid; gap: 8px; }
 .access-external .share-row, .access-devices .share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .access-external .share-row p, .access-devices .share-row p { flex: 1 1 220px; min-width: 0; }
+.access-standing { display: grid; gap: 6px; }
+.access-standing .share-row p { color: var(--text-secondary); font-size: var(--size-detail); }
 .access-external-engagements { display: grid; gap: 6px; }
 .access-external-engagements .line-buttons { display: inline-flex; gap: 6px; margin-left: 6px; vertical-align: middle; }
 .access-external-engagements li > p { margin-top: 2px; color: var(--text-secondary); font-size: var(--size-detail); }
 .access-external-engagements form { margin-top: 6px; }
-dialog.share-dialog :is(.access-open-engagement, .access-assign-external) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
+dialog.share-dialog :is(.access-open-engagement, .access-assign-external, .access-standing-text) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 /* Access ▸ Connect ChatGPT or Claude (remote MCP). */
 dialog.share-dialog .access-assistant { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 dialog.share-dialog .access-assistant[hidden] { display: none; }

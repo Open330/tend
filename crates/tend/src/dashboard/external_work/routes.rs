@@ -149,8 +149,31 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
 
 async fn outbound(State(state): State<AppState>) -> Response {
     let since = time::OffsetDateTime::now_utc().unix_timestamp() - 30 * 24 * 60 * 60;
-    match state.outbound.recent(since) {
-        Ok(rows) => Json(json!({ "outbound": rows })).into_response(),
+    let read = state.outbound.recent(since).and_then(|rows| {
+        Ok((
+            rows,
+            state.outbound.charged_rows()?,
+            state.outbound.ask_findings()?,
+        ))
+    });
+    match read {
+        Ok((rows, charged, mut findings)) => {
+            // `unasked`: it went out under the participant's standing text
+            // setting. `ask_findings`: what the text check found when that
+            // setting was on and the owner was asked instead (kinds only).
+            let rows: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|row| {
+                    let mut value = json!(row);
+                    value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
+                    if charged.contains(&row.id) {
+                        value["unasked"] = json!(true);
+                    }
+                    value
+                })
+                .collect();
+            Json(json!({ "outbound": rows })).into_response()
+        }
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the outbound store is unavailable",

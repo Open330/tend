@@ -68,6 +68,7 @@ pub mod discovery;
 pub mod error;
 pub mod event;
 pub mod excerpt;
+pub mod external_text_check;
 pub mod fleet;
 pub mod fleet_decisions;
 mod fleet_wait;
