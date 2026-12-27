@@ -8,13 +8,18 @@
 //! caller's current session before it is tried as a session.
 //!
 //! The test drives the real `tend` binary against a private tmux server, with
-//! a stand-in `claude` on `PATH` so no agent CLI has to exist on the machine.
+//! a stand-in `claude`, in a [`Sandbox`] where no installed agent, account or
+//! config of the operator's can be found.
 //! It skips when tmux is not installed.
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::process::Command;
+
+use common::Sandbox;
 
 fn tend() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tend"))
@@ -31,13 +36,24 @@ fn tmux_installed() -> bool {
 /// operator's `~/.tmux.conf` (hooks included) stays out of the test.
 struct Server {
     socket: PathBuf,
-    home: tempfile::TempDir,
+    sandbox: Sandbox,
+    _dir: tempfile::TempDir,
 }
 
 impl Server {
     fn start(dir: tempfile::TempDir) -> Self {
         let socket = dir.path().join("tmux.sock");
-        let server = Self { socket, home: dir };
+        let sandbox = Sandbox::new(dir.path());
+        sandbox.agent(
+            "claude",
+            "#!/bin/sh\nprintf '__TEND_STUB_AGENT__\\n'\nexec sleep 600\n",
+        );
+        sandbox.assert_isolated();
+        let server = Self {
+            socket,
+            sandbox,
+            _dir: dir,
+        };
         server
             .tmux(&[
                 "new-session",
@@ -92,7 +108,12 @@ impl Server {
     }
 
     fn tmux(&self, args: &[&str]) -> Result<String, String> {
-        let out = tend::tmux::tmux_command()
+        // The server keeps the environment its first client brought, and hands
+        // it to every pane.
+        let mut tmux = Command::new(tend::tmux::tmux_binary());
+        self.sandbox.apply(&mut tmux);
+        let out = tmux
+            .env("LC_ALL", "en_US.UTF-8")
             .arg("-f")
             .arg("/dev/null")
             .arg("-S")
@@ -119,23 +140,8 @@ impl Drop for Server {
     }
 }
 
-/// A `claude` that stays in its pane and needs nothing installed.
-fn stub_agent_dir(root: &Path) -> PathBuf {
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).expect("create stub bin dir");
-    let claude = bin.join("claude");
-    tend::test_support::write_executable(
-        &claude,
-        "#!/bin/sh\nprintf '__TEND_STUB_AGENT__\\n'\nexec sleep 600\n",
-        0o755,
-    );
-    bin
-}
-
-/// What every launch in this test shares: where the stub lives, and the
-/// environment of a caller sitting in the `caller` session.
+/// The environment of a caller sitting in the `caller` session.
 struct Launch<'a> {
-    stub_bin: &'a Path,
     tmux_env: &'a str,
     caller_pane: &'a str,
 }
@@ -143,11 +149,7 @@ struct Launch<'a> {
 /// Start one agent addressed by `target`, then assert where it landed:
 /// `owner`'s session, at an index tmux picked, running the stub.
 fn launch_and_assert(server: &Server, launch: &Launch<'_>, target: &str, owner: &str, name: &str) {
-    let path = format!(
-        "{}:{}",
-        launch.stub_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = server.sandbox.path();
     server
         .tmux(&["set-option", "-g", "default-shell", "/bin/sh"])
         .expect("use a shell without operator startup files");
@@ -157,7 +159,9 @@ fn launch_and_assert(server: &Server, launch: &Launch<'_>, target: &str, owner: 
     server
         .tmux(&["set-environment", "-t", owner, "PATH", &path])
         .expect("set the destination session PATH");
-    let out = Command::new(tend())
+    let mut start = Command::new(tend());
+    server.sandbox.apply(&mut start);
+    let out = start
         .args([
             "agent",
             "start",
@@ -173,15 +177,7 @@ fn launch_and_assert(server: &Server, launch: &Launch<'_>, target: &str, owner: 
             "/tmp",
             "--json",
         ])
-        .env("PATH", path)
         .env("TEND_TMUX_SOCKET", &server.socket)
-        // Keep the launch away from the operator's daemon and data dir: it
-        // writes launch archives under `$XDG_DATA_HOME/tend/spawns`.
-        .env("TEND_SOCKET", server.home.path().join("tendd.sock"))
-        .env("XDG_DATA_HOME", server.home.path().join("data-home"))
-        .env("XDG_STATE_HOME", server.home.path().join("state-home"))
-        .env_remove("RMUX")
-        .env_remove("RMUX_PANE")
         .env("TMUX", launch.tmux_env)
         .env("TMUX_PANE", launch.caller_pane)
         .output()
@@ -245,7 +241,6 @@ fn window_placement_lands_in_the_target_session_beside_a_same_named_window() {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
-    let stub_bin = stub_agent_dir(dir.path());
     let server = Server::start(dir);
 
     let session_id = server.query(&["display-message", "-p", "-t", "junia:", "#{session_id}"]);
@@ -281,7 +276,6 @@ fn window_placement_lands_in_the_target_session_beside_a_same_named_window() {
         launch_and_assert(
             &server,
             &Launch {
-                stub_bin: &stub_bin,
                 tmux_env: &tmux_env,
                 caller_pane: &caller_pane,
             },
@@ -310,4 +304,11 @@ fn window_placement_lands_in_the_target_session_beside_a_same_named_window() {
         1,
         "only the window-name address belongs to the caller; windows:\n{windows}",
     );
+}
+
+/// The sandbox itself, checked without launching anything.
+#[test]
+fn a_launch_here_cannot_find_an_installed_agent_or_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    Sandbox::new(dir.path()).assert_isolated();
 }

@@ -96,7 +96,7 @@ pub(crate) async fn run(client: &Client, config: &Config, args: Args) -> Result<
     if args.preview {
         return preview(client, config, &request).await;
     }
-    let result = crate::mcp::call_peer(client, &request, config).await;
+    let result = Box::pin(crate::mcp::call_peer(client, &request, config)).await;
     print_result(&result)
 }
 

@@ -195,12 +195,14 @@ pub(crate) fn route(name: &str, args: Value) -> Result<Routed, String> {
 /// The kind of a wait handle, from its id alone (where it runs is `host`'s
 /// business): a mailbox request id (`req_…`, `xreq_…` for an external row,
 /// or `dispatch-<uuid>` / `xdispatch-<uuid>-x` for an
-/// idempotent send, Fleet ones included), a remembered Fleet request, a
+/// idempotent send, Fleet ones included), a send to an external participant
+/// (`xo_…`, which has no request yet while the owner decides), a remembered Fleet request, a
 /// swap job (`swap-<uuid>`), or a bare dispatch UUID. Anything else is taken
 /// as a caller-chosen swap `request_key`.
 fn handle_kind(id: &str) -> &'static str {
     if id.starts_with("req_")
         || id.starts_with("dispatch-")
+        || id.starts_with(tend::collaboration::OUTBOUND_ID_PREFIX)
         || tend::collaboration::external_id_shape(id)
         || fleet_handle(id).is_some()
     {
@@ -814,6 +816,10 @@ mod tests {
             request.args,
             json!({"request_id": "req_1", "timeout_secs": 40})
         );
+        // A send to an external participant the owner has yet to decide on.
+        let outbound = route_ok("tend_wait", json!({"id": "xo_1"}));
+        assert_eq!(outbound.name, "tend_wait_reply");
+        assert_eq!(outbound.args["request_id"], "xo_1");
         let uuid = "2843585f-9b23-40c9-8b7d-f129aadf6974";
         assert_eq!(
             route_ok("tend_wait", json!({"id": uuid})).name,

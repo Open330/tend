@@ -94,8 +94,15 @@ of that route applies unchanged. Every authenticated call — refused ones
 (unknown tool, wrong scope) included — also writes an `mcp_tool`
 line to the decision audit: the device, its OAuth client reference (kept with
 the device, the same one `mcp_token_issued` names), who approved it, the tool,
-the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
-`idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
+the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`)
+and the status, never a body (`answer`, `request`, `note`). An identifier is
+written as sent when the call succeeded. On a refused call it is written as
+sent only when it equals a host, session, project folder, request, review or
+follow-up this Tend already knows; the right form is not enough. Otherwise it
+is `<unrecognized:…>` with a short fingerprint, and so is a known name in the
+form of a credential. A pipeline, and a folder only another host's settings
+name, are not known here. The `idempotency_key` is always only a fingerprint
+(`key_fingerprint`).
 Tool calls are not rate limited: a client is one the owner approved, and
 removing it in Access stops it at the next call.
 
@@ -273,8 +280,9 @@ the client's access is checked again after the hand-off's audit line,
 under the same lock that removes or limits clients, and the follow-up is
 stored as `dispatching` before anything is sent.
 Every change of state is an audit line (`device_followup_*`: device,
-approver, follow-up id, key, host, session, state, phase, reason, the
-mailbox request id and the text's size, never the text), and the
+approver, follow-up id, the key's fingerprint, host, session, state, phase,
+reason, the mailbox request id and the text's size, never the text; a session
+that was not found when it was sent is only a fingerprint), and the
 `device_followup_accepted` and `_handoff` lines are written before anything
 is sent; if they cannot be, nothing is (a follow-up still `reserving` when
 tendd restarts fails as `audit_unavailable`).
@@ -486,7 +494,7 @@ them:
 
 | Tool | What it does | Engagement needs |
 | --- | --- | --- |
-| `ext_events(after, engagement?)` | its event feed (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`), oldest first after the cursor; poll it | a live engagement |
+| `ext_events(after?, engagement?)` | its events (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`) from all its open engagements, or the named one, oldest first; poll it, passing each answer's `cursor` back as `after` (a number, the highest `seq` seen, needs `engagement`) | a live engagement |
 | `ext_get_assignment(id)` | one assignment (or its own message) projected to allowed fields: objective, acceptance criteria, approved inputs, basis revision, status, attempt, generation, and the thread with the requester | a live engagement |
 | `ext_claim(id, key)` | accept the attempt created at dispatch | `text_result` |
 | `ext_update(id, attempt, generation, key, body)` | progress or a question; refused against an older generation | `converse` |
@@ -495,7 +503,9 @@ them:
 
 Every write takes the client's own idempotency `key`: the same key with the
 same arguments returns the first result (`replayed: true`), the same key
-with other arguments is refused (`409`). Every call re-checks the
+with other arguments is refused (`409`). Whitespace around the `summary` of
+`ext_submit` does not count: a retry that differs only there returns the first
+result, and the first submission stands. Every call re-checks the
 engagement: a revoked or expired one answers `401` from the next call, an
 engagement of another participant looks like one that does not exist
 (`404`), a participant with no open engagement is told so (`409`, not a

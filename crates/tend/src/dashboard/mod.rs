@@ -28,6 +28,8 @@
 #[cfg(feature = "dashboard")]
 pub mod assets;
 #[cfg(feature = "dashboard")]
+mod audit_names;
+#[cfg(feature = "dashboard")]
 pub mod auth;
 pub mod config;
 #[cfg(feature = "dashboard")]

@@ -57,6 +57,7 @@ use super::followup_outcome as outcome;
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
 use crate::collaboration::refusal::SendRefusal;
 use crate::collaboration::{NewRequest, RequestStatus};
+use crate::dashboard::audit_names::AuditNames;
 use crate::dashboard::server::AppState;
 use crate::fleet::{FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode};
 use crate::topology::PaneKey;
@@ -1319,14 +1320,18 @@ fn actor(state: &AppState, device: &str) -> Value {
 }
 
 /// One state line: identifiers, state, phase, reason and the text's size,
-/// never the text.
+/// never the text. The session is named only if it was found when this was
+/// sent (its pane or folder was recorded then): otherwise it, and always the
+/// key, is whatever the device sent, so only a fingerprint is kept.
 fn line(state: &AppState, action: &str, followup: &Followup) -> Value {
+    use crate::dashboard::audit_names::{kept_if, key};
+    let found = followup.pane.is_some() || followup.project.is_some();
     let mut entry = actor(state, &followup.device);
     entry["action"] = json!(action);
     entry["followup"] = json!(followup.id);
-    entry["idempotency_key"] = json!(followup.key);
-    entry["host"] = json!(followup.host);
-    entry["session_id"] = json!(followup.session_id);
+    entry["key_fingerprint"] = json!(key(&followup.device, &followup.key));
+    entry["host"] = json!(kept_if(true, "host", &followup.host));
+    entry["session_id"] = json!(kept_if(found, "session_id", &followup.session_id));
     entry["state"] = json!(followup.state);
     entry["phase"] = json!(followup.phase);
     entry["reason"] = json!(followup.reason);
@@ -1450,7 +1455,9 @@ pub(super) async fn send(
     match accept(&state, &device, &body).await {
         Ok(followup) => answer(&state, &followup),
         Err((status, message)) => {
-            super::routes::audit_entry(&state, refused(status, &message, Some(&body.host))).await;
+            let names = AuditNames::read(&state, status).await;
+            let host = names.shown("host", &body.host).await;
+            super::routes::audit_entry(&state, refused(status, &message, Some(&host))).await;
             refuse(status, &message)
         }
     }

@@ -1630,18 +1630,36 @@ async fn collaboration_wait(
             collaboration_actor.take_request_panes(),
         )
         .await;
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_COLLABORATION_WAIT_SECS));
         let response = match topology.resolve_origin(&origin) {
+            // A send to an external participant that may still wait for the
+            // owner: it has an outbound id before it has a request id.
+            Ok(current) if request_id.starts_with(crate::collaboration::OUTBOUND_ID_PREFIX) => {
+                match Box::pin(until_server_shutdown(
+                    stopping,
+                    collaboration.wait_for_outbound(&current, &request_id, timeout),
+                ))
+                .await
+                {
+                    Some(Ok(crate::collaboration::OutboundWait::Request(request))) => {
+                        Response::with_collaboration_request(
+                            observe_recipient(store, *request).await,
+                        )
+                    }
+                    Some(Ok(crate::collaboration::OutboundWait::Receipt(receipt))) => {
+                        Response::with_external_outbound(receipt)
+                    }
+                    Some(Err(error)) => Response::err(error),
+                    None => Response::restarting(),
+                }
+            }
             // A read-only long poll may be cut short by shutdown,
             // but it is still answered before the drain deadline:
             // aborting it closed the socket with no reply, which
             // clients read as a broken response.
             Ok(current) => match Box::pin(until_server_shutdown(
                 stopping,
-                collaboration.wait_for_terminal(
-                    &current,
-                    &request_id,
-                    Duration::from_secs(timeout_secs.clamp(1, MAX_COLLABORATION_WAIT_SECS)),
-                ),
+                collaboration.wait_for_terminal(&current, &request_id, timeout),
             ))
             .await
             {
@@ -2302,13 +2320,14 @@ async fn external_propose(
             collaboration.external_outbound(),
             topology.durable_work(&sender),
         ) {
+            // Neither says whether such a participant exists.
             (None, _) => Response::err(format!(
-                "no peer or external participant named @{} (external participants are served by the dashboard, which is not running)",
-                recipient.trim_start_matches('@')
+                "{}no dashboard on this host serves external participants.",
+                crate::collaboration::NOT_CALLABLE_HERE
             )),
             (Some(_), None) => Response::err(format!(
-                "no peer or external participant named @{} (external participants are engaged on a Work, and this pane is in none)",
-                recipient.trim_start_matches('@')
+                "{}this pane is in no Work that Tend manages. Call from an agent started in a Work (tend_start_work, or `tend work up`).",
+                crate::collaboration::NOT_CALLABLE_HERE
             )),
             (Some(relay), Some((workspace_id, work_id))) => {
                 let proposal = crate::collaboration::ExternalProposal {

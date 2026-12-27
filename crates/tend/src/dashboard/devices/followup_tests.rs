@@ -606,6 +606,57 @@ async fn an_ended_session_fails_with_handoff_guidance() {
     assert!(rig.actions().contains(&"device_followup_failed".to_owned()));
 }
 
+/// No line of a follow-up, its alert's included, keeps a session name that
+/// was never found or any key; one that was found is named to the end.
+#[tokio::test]
+async fn no_later_line_of_a_follow_up_keeps_what_was_not_found() {
+    let known = json!([agent("s1", "%3", "stopped"), agent("s2", "%4", "working")]);
+    let rig = rig(known).await;
+    let (ended, queued) = (key(), key());
+    let secrets = [
+        "/tmp/PRIVATE-NOTE",
+        "5ec2e700-aaaa-4bbb-8ccc-0123456789ab",
+        "sk-live-PLANTED-0123456789",
+    ];
+    let mut keys = vec![ended.clone(), queued.clone()];
+    for secret in secrets {
+        keys.push(key());
+        let (status, out) = rig.send(keys.last().unwrap(), secret, "x").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{out}");
+        // A retry with its key.
+        rig.send(keys.last().unwrap(), secret, "x").await;
+    }
+    let (status, gone) = rig.send(&ended, "s1", "x").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{gone}");
+    let (status, late) = rig.send(&queued, "s2", "x").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{late}");
+    // Neither session is in the fleet any more when the rest is written.
+    set_host(&rig.store, "offline", json!([])).await;
+    rig.state.devices.age_followups(TTL + 1);
+    super::followup::reconcile(&rig.state).await;
+
+    let text = std::fs::read_to_string(&rig.audit).unwrap();
+    for hidden in secrets
+        .iter()
+        .copied()
+        .chain(keys.iter().map(String::as_str))
+    {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    let alerted = rig
+        .actions()
+        .iter()
+        .filter(|a| *a == "device_followup_alerted")
+        .count();
+    assert_eq!(alerted, 5, "{text}");
+    for (id, session, lines) in [(&gone["id"], "s1", 2), (&late["id"], "s2", 3)] {
+        let audit = rig.audit();
+        let own: Vec<_> = audit.iter().filter(|l| l["followup"] == *id).collect();
+        assert_eq!(own.len(), lines, "{own:#?}");
+        assert!(own.iter().all(|l| l["session_id"] == session), "{own:#?}");
+    }
+}
+
 #[tokio::test]
 async fn a_replaced_session_fails_and_is_never_rerouted() {
     let replaced = json!([agent("s1", "%3", "stopped"), agent("s2", "%3", "idle")]);

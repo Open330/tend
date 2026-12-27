@@ -24,6 +24,7 @@ use super::{
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use time::OffsetDateTime;
 
 /// The line every external text carries when a person or agent reads it.
@@ -73,6 +74,42 @@ pub trait ExternalOutbound: Send + Sync {
     /// Record a proposal and route it: straight out when the engagement's
     /// rules allow it, else to the owner's approval. The receipt says which.
     fn propose(&self, proposal: ExternalProposal) -> OutboundFuture<'_>;
+
+    /// Where one of `caller`'s own proposals stands now, as the receipt
+    /// [`Self::propose`] returns. Any other id, another agent's included, is
+    /// [`UNKNOWN_OUTBOUND`]. Reads only; it decides nothing.
+    fn outcome(&self, outbound_id: String, caller: Participant) -> OutboundFuture<'_> {
+        let _ = (outbound_id, caller);
+        Box::pin(async { Err(UNKNOWN_OUTBOUND.to_owned()) })
+    }
+}
+
+/// What a wait on an outbound id that is not the caller's hears.
+pub const UNKNOWN_OUTBOUND: &str =
+    "no send to an external participant with that id was made by this session";
+
+/// How `external_propose` starts its answer when the name it was given cannot
+/// be called from this pane; why follows. It never says whether an external
+/// participant has that name. A CLI that finds the start of it takes the peer
+/// route instead, so it keeps those words.
+pub const NOT_CALLABLE_HERE: &str =
+    "no peer or external participant named so can be called from here: ";
+
+/// The start of every outbound proposal's id.
+pub const OUTBOUND_ID_PREFIX: &str = "xo_";
+
+/// How long a waiter goes without looking at a proposal again. The owner's
+/// decision and the send both change the mailbox and wake it sooner.
+const OUTBOUND_RECHECK: Duration = Duration::from_secs(1);
+
+/// What a wait on an outbound proposal ended with.
+#[derive(Debug, Clone)]
+pub enum OutboundWait {
+    /// It went out: the participant's request, answered or as far as it is.
+    Request(Box<CollaborationRequest>),
+    /// It did not go out: the receipt says it is still waiting, or was
+    /// declined, expired or refused.
+    Receipt(serde_json::Value),
 }
 
 impl CollaborationStore {
@@ -90,6 +127,45 @@ impl CollaborationStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Wait on one of `caller`'s proposals until it has an answer: through the
+    /// owner's decision, then on the request it became. Ends early when it
+    /// was declined, expired or refused, and at `timeout` with where it is.
+    pub async fn wait_for_outbound(
+        &self,
+        caller: &Participant,
+        outbound_id: &str,
+        timeout: Duration,
+    ) -> Result<OutboundWait, String> {
+        let relay = self.external_outbound().ok_or_else(|| {
+            "sends to external participants are handled by the dashboard, which is not running on this host".to_owned()
+        })?;
+        let mut changes = self.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let receipt = relay
+                .outcome(outbound_id.to_owned(), caller.clone())
+                .await?;
+            let state = receipt["state"].as_str().unwrap_or_default();
+            if let ("sent", Some(request)) = (state, receipt["request_id"].as_str()) {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                return self
+                    .wait_for_terminal(caller, request, left)
+                    .await
+                    .map(|request| OutboundWait::Request(Box::new(request)))
+                    .map_err(|error| error.to_string());
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !matches!(state, "awaiting_approval" | "sending" | "sent") || left.is_zero() {
+                return Ok(OutboundWait::Receipt(receipt));
+            }
+            let pause = left.min(OUTBOUND_RECHECK);
+            if let Ok(Err(_)) = tokio::time::timeout(pause, changes.changed()).await {
+                // The store is closing: nothing wakes this again.
+                return Ok(OutboundWait::Receipt(receipt));
+            }
+        }
     }
 
     /// An external participant's message outside any assignment: a question

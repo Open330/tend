@@ -17,6 +17,7 @@ mod chat_cursor;
 
 use super::DeviceAuth;
 use crate::config::MAX_KNOWN_PROJECTS;
+use crate::dashboard::audit_names::AuditNames;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
 use crate::work_control::{WorkUpError, WorkUpRequest};
@@ -554,10 +555,15 @@ pub(super) async fn capture(
         Ok(_) => StatusCode::OK,
         Err((status, _)) => *status,
     };
+    let names = AuditNames::read(&state, status).await;
     let mut entry = device_actor(&device);
     entry["action"] = json!("device_capture");
-    entry["host"] = json!(host);
-    entry["session_id"] = json!(session);
+    entry["host"] = Value::Null;
+    entry["session_id"] = Value::Null;
+    if let (Some(host), Some(session)) = (host, session) {
+        entry["host"] = json!(names.shown("host", host).await);
+        entry["session_id"] = json!(names.shown("session_id", session).await);
+    }
     entry["status"] = json!(status.as_u16());
     super::routes::audit_entry(&state, entry).await;
     match outcome {
@@ -1157,8 +1163,9 @@ pub(super) async fn work(
     let mut similar = Vec::new();
     match prepare(&state, &body, &work, &mut similar).await {
         Err((status, message)) => {
-            super::routes::audit_entry(&state, audit_refusal(status, &message, Some(&body.host)))
-                .await;
+            let names = AuditNames::read(&state, status).await;
+            let host = names.shown("host", &body.host).await;
+            super::routes::audit_entry(&state, audit_refusal(status, &message, Some(&host))).await;
             if similar.is_empty() {
                 refuse(status, &message)
             } else {

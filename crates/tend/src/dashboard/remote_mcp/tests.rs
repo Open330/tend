@@ -966,9 +966,19 @@ async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
         assert_eq!(line["account"]["device"], device.id.as_str());
     }
     assert_eq!(lines[0]["tool"], "start_work");
-    assert_eq!(lines[0]["target"]["project"], "/p");
-    assert_eq!(lines[0]["target"]["pipeline"], "x");
-    assert_eq!(lines[0]["target"]["idempotency_key"], key.as_str());
+    // The start was refused: nothing it names is known here.
+    for field in ["host", "project", "pipeline"] {
+        let shown = lines[0]["target"][field].as_str().unwrap();
+        assert!(shown.starts_with("<unrecognized:"), "{field}: {shown}");
+    }
+    assert_eq!(
+        lines[0]["target"]["key_fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert!(!text.contains(&key), "the key itself is not kept");
     assert_eq!(lines[1]["tool"], "<unknown>");
     assert_eq!(lines[1]["status"], 404);
     assert!(lines[2]["tool"].is_null());
@@ -3066,7 +3076,225 @@ async fn a_follow_up_through_mcp_reaches_the_idle_session_once() {
         .collect();
     assert_eq!(tools[0]["tool"], "send_followup");
     assert_eq!(tools[0]["target"]["session_id"], "s1");
-    assert_eq!(tools[0]["target"]["idempotency_key"], key.as_str());
+    assert_eq!(tools[0]["target"]["host"], "mini");
+    // A retry reads as the same call, without the key.
+    let print = &tools[0]["target"]["key_fingerprint"];
+    assert_eq!(print.as_str().unwrap().len(), 12);
+    assert_eq!(&tools[1]["target"]["key_fingerprint"], print);
+    assert!(tools.iter().all(|line| !line.to_string().contains(&key)));
+    let read = tools.iter().find(|t| t["tool"] == "get_followup").unwrap();
+    assert_eq!(read["target"]["id"], id.as_str());
+}
+
+/// A client can put a secret in any field by mistake; the audit file must not
+/// keep it, whichever tool and field it was and whatever its form, while real
+/// names stay readable.
+#[tokio::test]
+async fn a_secret_in_any_field_of_a_refused_call_is_not_kept_in_the_audit() {
+    const SECRETS: [&str; 7] = [
+        "sk-live-PLANTED-0123456789",
+        "/tmp/PRIVATE-NOTE",
+        r"C:\PRIVATE-NOTE",
+        "5ec2e700-aaaa-4bbb-8ccc-0123456789ab",
+        "dispatch-5ec2e700-aaaa-4bbb-8ccc-0123456789ab",
+        "rv_5ec2e700aaaa4bbb8ccc0123456789ab",
+        "req_5ec2e700aaaa_1",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let (state, _host) = followup_state(true, log.clone()).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let listed = rpc(&app, &token, "tools/list", json!({})).await.json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let real = |field: &str| match field {
+        "host" => "mini".to_owned(),
+        "session_id" => "s1".to_owned(),
+        "project" => "/w/api".to_owned(),
+        _ => uuid::Uuid::new_v4().to_string(),
+    };
+    let mut planted = 0;
+    let mut refused = 0;
+    let mut seen = std::fs::read_to_string(&log).unwrap().len();
+    for tool_def in tools {
+        let name = tool_def["name"].as_str().unwrap();
+        let fields: Vec<&String> = tool_def["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        for (field, secret) in fields
+            .iter()
+            .flat_map(|field| SECRETS.map(|secret| (field, secret)))
+        {
+            let as_json = json!(secret).to_string().trim_matches('"').to_owned();
+            // The planted field alone, then beside otherwise plausible ones.
+            let mut full = serde_json::Map::new();
+            for other in &fields {
+                full.insert((*other).clone(), json!(real(other)));
+            }
+            full.insert((*field).clone(), json!(secret));
+            for args in [json!({(field.as_str()): secret}), Value::Object(full)] {
+                let answer = rpc(
+                    &app,
+                    &token,
+                    "tools/call",
+                    json!({"name": name, "arguments": args}),
+                )
+                .await
+                .json();
+                planted += 1;
+                let text = std::fs::read_to_string(&log).unwrap();
+                let written = &text[seen..];
+                seen = text.len();
+                // What an accepted call names is real, its key included.
+                if answer["result"]["isError"] != false {
+                    refused += 1;
+                    assert!(!written.contains(&as_json), "{name} {field}: {written}");
+                }
+            }
+        }
+    }
+    assert!(refused > 200, "{refused} of {planted}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &Value| line["action"] == "mcp_tool")
+        .collect();
+    assert_eq!(lines.len(), planted);
+    // Refused beside a planted value, a real host, session and folder read.
+    for (field, name) in [("session_id", "s1"), ("project", "/w/api")] {
+        assert!(lines.iter().any(|line| line["status"] != 200
+            && line["target"]["host"] == "mini"
+            && line["target"][field] == name));
+    }
+}
+
+/// On a refused call an id reads as sent when Tend holds that very id, and
+/// not when it only looks like one, nor when the known name is itself in the
+/// form of a credential.
+#[tokio::test]
+async fn a_refused_call_keeps_the_ids_tend_holds() {
+    use crate::dashboard::devices::followup_tests::agent;
+    use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+    const CREDENTIAL: &str = "sk-proj-0123456789abcdefghij";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let agents = json!([agent("s1", "%3", "idle"), agent(CREDENTIAL, "%4", "idle")]);
+    let (state, _host) = followup_state_with(true, log.clone(), agents).await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let state = state
+        .with_collaboration(Arc::clone(&mailbox))
+        .with_reviews(crate::review::ReviewStore::in_memory());
+    let asker: Participant = serde_json::from_value(json!({
+        "agent_kind": "codex", "agent_session_id": "asker", "pane": "%9",
+        "room": {"host": "tmux", "socket": "default", "window_id": "@1"},
+        "state": "idle", "launch_purpose": "worker"
+    }))
+    .unwrap();
+    let question = NewRequest {
+        body: "Which region?".into(),
+        human_action: Some(HumanAction::Choice),
+        ..NewRequest::default()
+    };
+    let to = Participant::console(asker.room.clone());
+    let question = mailbox.create(asker, to, question).await.unwrap().id;
+    let review = NewReview {
+        target: ReviewTarget::Session {
+            provider: None,
+            session_id: "s1".into(),
+        },
+        summary: "check".into(),
+        anchor: None,
+        idempotency_key: None,
+        requested_by: ReviewActor {
+            kind: ActorKind::Agent,
+            label: None,
+        },
+        decision: None,
+    };
+    let review = state.reviews.create(review).await.unwrap().id;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let last = || {
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_ne!(line["status"], 200, "{line}");
+        line["target"].clone()
+    };
+    let unknown = format!("rv_{}", uuid::Uuid::new_v4().simple());
+    for (id, kept) in [
+        (question.as_str(), true),
+        (&review, true),
+        ("s1", true),
+        (&unknown, false),
+        (CREDENTIAL, false),
+    ] {
+        // No unit has any of these ids.
+        let args = json!({"id": id, "review_key": "k"});
+        tool(&app, &token, "mark_reviewed", args).await;
+        let shown = last()["id"].as_str().unwrap().to_owned();
+        assert_eq!(shown == id, kept, "{id}: {shown}");
+        assert_eq!(shown.starts_with("<unrecognized:"), !kept, "{shown}");
+    }
+    let args = json!({"host": "nope", "session_id": CREDENTIAL});
+    tool(&app, &token, "capture_agent", args).await;
+    assert!(!std::fs::read_to_string(&log).unwrap().contains(CREDENTIAL));
+}
+
+/// A refused Looks Good: the unit on the board reads as sent, a key that is
+/// not the one it shows does not.
+#[tokio::test]
+async fn a_refused_mark_keeps_the_unit_on_the_board_and_not_the_key() {
+    use crate::event::{AgentEvent, AgentId, AgentKind};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let state = state_with(true).with_decision_audit(Some(log.clone()));
+    let id = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: "done-1".into(),
+        surface: None,
+        pane: Some("%4".into()),
+        cwd: Some("/w/tend".into()),
+    };
+    let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(3);
+    for event in [
+        AgentEvent::Started { id: id.clone(), at },
+        AgentEvent::PromptSubmitted {
+            id: id.clone(),
+            prompt: "fix the toast".into(),
+            at,
+        },
+        AgentEvent::TurnStopped {
+            id,
+            response: Some("Toast fixed.".into()),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: true,
+            at,
+        },
+    ] {
+        state.store.apply(&event).await;
+    }
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let home = content(&tool(&app, &token, "get_home", json!({"lane": "finished"})).await);
+    let unit = home["page"][0]["items"][0]["id"].as_str().unwrap();
+    let args = json!({"id": unit, "review_key": "/tmp/PRIVATE-NOTE"});
+    let refused = tool(&app, &token, "mark_reviewed", args).await;
+    assert_eq!(refused["structuredContent"]["status"], 409, "{refused}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("PRIVATE-NOTE"), "{text}");
+    let marked = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["action"] == "home_reviewed")
+        .unwrap();
+    assert_eq!(marked["id"], unit);
 }
 
 #[tokio::test]

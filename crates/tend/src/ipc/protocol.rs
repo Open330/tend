@@ -1685,6 +1685,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_DECLINE_CAPABILITY,
     collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
     collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
+    collaboration::EXTERNAL_OUTBOUND_WAIT_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
+mod advisor_ux;
 mod standing;
 
 const TOKEN: &str = "operator-token";
@@ -867,14 +868,11 @@ async fn another_participant_or_engagement_never_reaches_an_assignment() {
     assert!(is_error);
     assert_eq!(error["status"], 404);
 
-    // Dots, with a second engagement, must name which one to read.
+    // Dots, with a second engagement, still reads its own without naming one.
     let _second = env.engage(&dots, "local", "work-2", InputLevel::Excerpts);
-    let (error, is_error) = env.tool(&dots_token, "ext_events", json!({})).await;
-    assert!(is_error);
-    assert!(error["error"]
-        .as_str()
-        .unwrap()
-        .contains("name the engagement"));
+    let (out, is_error) = env.tool(&dots_token, "ext_events", json!({})).await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["events"][0]["engagement"], engagement.id.as_str());
 }
 
 #[tokio::test]
@@ -7597,19 +7595,27 @@ async fn a_refused_call_audits_a_fixed_reason_and_never_the_callers_text() {
     )
     .await;
     assert_eq!(tool_lines(&log).pop().unwrap()["target"]["id"], "<invalid>");
-    // Two open engagements and none named: the message lists both ids.
+    // Two open engagements and a place in one of them, which one not said:
+    // the message lists both ids.
     let pid = env.external.engagements()[0].participant_id.clone();
     let second = env.engage(&pid, "local", "work-2", InputLevel::Excerpts);
     let message = refused(
         "ext_events",
-        json!({"after": 0, "note": MARK}),
-        "engagement_ambiguous",
+        json!({"after": 1, "note": MARK}),
+        "cursor_ambiguous",
         "`engagement`",
     )
     .await;
     for engagement in env.external.engagements() {
         assert!(message.contains(&engagement.id), "{message}");
     }
+    refused(
+        "ext_events",
+        json!({"after": {(MARK): MARK}}),
+        "cursor_invalid",
+        "as it was returned",
+    )
+    .await;
     env.external.revoke_engagement(&second.id).unwrap();
 
     // The corrected call goes through, and no line holds the caller's text.
@@ -7713,11 +7719,14 @@ async fn a_devices_unknown_tool_call_audits_no_caller_text() {
         "{text}"
     );
 
-    env.tool(&device, "get_home", json!({"id": "agent:one"}))
-        .await;
+    // Its own tool, known by name: an id in the right form that names
+    // nothing is not kept either.
+    let id = format!("dispatch-{}", uuid::Uuid::new_v4());
+    env.tool(&device, "get_followup", json!({"id": id})).await;
     let line = tool_lines(&log).pop().unwrap();
-    assert_eq!(line["tool"], "get_home");
-    assert_eq!(line["target"]["id"], "agent:one");
+    assert_eq!(line["tool"], "get_followup");
+    let shown = line["target"]["id"].as_str().unwrap();
+    assert!(shown.starts_with("<unrecognized:"), "{shown}");
 }
 
 /// Whatever a client puts in a logged argument or a tool name, only what

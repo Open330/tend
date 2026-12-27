@@ -3075,7 +3075,12 @@ pub(crate) async fn preview_peer(
         }
         return resolve(target.to_owned()).await;
     }
-    let (selection, worker_program) = peer_worker_route(&room, target, args)?;
+    let (selection, worker_program) = peer_worker_route(&room, target, args).map_err(|error| {
+        match external_alias(&room, target) {
+            Some(_) => format!("{error} {EXTERNAL_GUIDANCE}"),
+            None => error,
+        }
+    })?;
     if let Some(selection) = selection {
         let logical = args["context_bound"] != true
             && args["user_authorized"] != true
@@ -3357,8 +3362,15 @@ pub(crate) async fn call_peer(
             return error_result(&format!("{key} must be a boolean"));
         }
     }
+    // An external participant gets the objective from the contract; whether
+    // `target` is one is known only further down.
+    let mut contract_only = false;
     let (body, expanded_skill) = match peer_call_body(args, &config.message.skills) {
         Ok(body) => body,
+        Err(error) if error == MISSING_PEER_BODY && args.get("task_contract").is_some() => {
+            contract_only = true;
+            (String::new(), None)
+        }
         Err(error) => return error_result(&error),
     };
     let (kind, work_mode) = match peer_call_contract(args) {
@@ -3415,27 +3427,37 @@ pub(crate) async fn call_peer(
     // participant engaged on this Work: tendd's outbound relay decides
     // (owner approval first, or straight out within the engagement's fixed
     // input set). Without the relay, the normal "no peer" error follows.
+    let mut not_external = String::new();
     if let Some(name) = external_alias(&room, target) {
-        if crate::require_capability(
-            client,
-            tend::collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
-            "external participants",
-        )
-        .await
-        .is_ok()
-        {
-            match client.external_propose(&origin, name, &request).await {
+        not_external = format!(" {EXTERNAL_GUIDANCE}");
+        let hello = client.hello(Duration::from_secs(2)).await;
+        let capable = |capability: &str| {
+            hello
+                .as_ref()
+                .is_ok_and(|hello| hello.capabilities.iter().any(|value| value == capability))
+        };
+        if capable(tend::collaboration::EXTERNAL_OUTBOUND_CAPABILITY) {
+            let outbound =
+                match external_request(args, name, &config.message.skills, kind, work_mode) {
+                    Ok(outbound) => outbound,
+                    Err(error) => return error_result(&error),
+                };
+            match client.external_propose(&origin, name, &outbound).await {
                 Ok(receipt) => {
-                    return json_result(&json!({
-                        "external": true,
-                        "receipt": receipt,
-                        "note": "The recipient is an external participant outside the Fleet. Nothing is typed into a pane; \
-                                 once it is sent you get its updates as metadata notices and its result as a reply.",
-                    }))
+                    return json_result(&external_receipt(
+                        &receipt,
+                        capable(tend::collaboration::EXTERNAL_OUTBOUND_WAIT_CAPABILITY),
+                    ))
                 }
-                // Not an external participant either: the usual peer route
-                // (and its own error) applies.
-                Err(error) if error.to_string().contains(NO_EXTERNAL_PARTICIPANT) => {}
+                // Not one that can be called from here: the usual peer route
+                // applies, and its error says what an external one needs.
+                Err(error) if error.to_string().contains(NO_EXTERNAL_PARTICIPANT) => {
+                    let error = error.to_string();
+                    if let Some((_, why)) = error.split_once(tend::collaboration::NOT_CALLABLE_HERE)
+                    {
+                        not_external = format!(" {EXTERNAL_GUIDANCE} Here, {why}");
+                    }
+                }
                 Err(error) => return error_result(&format!("@{name}: {error}")),
             }
         }
@@ -3445,9 +3467,12 @@ pub(crate) async fn call_peer(
     } else {
         match peer_worker_route(&room, target, args) {
             Ok(route) => route,
-            Err(error) => return error_result(&error),
+            Err(error) => return error_result(&format!("{error}{not_external}")),
         }
     };
+    if contract_only {
+        return error_result(MISSING_PEER_BODY);
+    }
     let mut spawned = None;
     let mut saved_before_start = None;
 
@@ -4661,9 +4686,107 @@ fn peer_call_body(
         message_skills,
     )
     .map_err(|error| error.to_string())?
-    .ok_or("call_peer requires body, skill, or context")?;
+    .ok_or(MISSING_PEER_BODY)?;
     Ok((composed.text, composed.skill))
 }
+
+const MISSING_PEER_BODY: &str = "call_peer requires body, skill, or context";
+
+/// `args` as the request an external participant named `name` gets: without
+/// the mention that only routed it, and with an empty body when the contract
+/// alone says what to do.
+fn external_request(
+    args: &Value,
+    name: &str,
+    message_skills: &BTreeMap<String, String>,
+    kind: RequestKind,
+    work_mode: WorkMode,
+) -> std::result::Result<NewRequest, String> {
+    let mut args = args.clone();
+    if let Some(body) = args.get("body").and_then(Value::as_str) {
+        args["body"] = json!(without_routing_mention(body, name));
+    }
+    if let Some(objective) = args["task_contract"]["objective"].as_str() {
+        let objective = without_routing_mention(objective, name);
+        if !objective.is_empty() {
+            args["task_contract"]["objective"] = json!(objective);
+        }
+    }
+    let body = match peer_call_body(&args, message_skills) {
+        Ok((body, _)) => body,
+        Err(error) if error == MISSING_PEER_BODY && args["task_contract"].is_object() => {
+            String::new()
+        }
+        Err(error) => return Err(error),
+    };
+    let paths = string_array(&args, "paths");
+    new_request_from_args(&args, kind, body, true, work_mode, paths)
+}
+
+/// `text` without the `@name` it opens with, which only said who to send it
+/// to. A mention that is part of a sentence (`@dots' answer`, `@dots에게`,
+/// one further in, another name) is what the caller wrote and stays.
+fn without_routing_mention<'a>(text: &'a str, name: &str) -> &'a str {
+    let opening = text.trim_start();
+    let Some(rest) = opening
+        .strip_prefix('@')
+        .and_then(|rest| Some((rest.get(..name.len())?, rest.get(name.len()..)?)))
+        .filter(|(mention, _)| mention.eq_ignore_ascii_case(name))
+        .map(|(_, rest)| rest)
+    else {
+        return text;
+    };
+    // One delimiter belongs to the mention; any after it is the message's
+    // (`@dots ::1 is down`), and two attached ones are not a delimiter.
+    let delimiter = [',', ':'];
+    if let Some(rest) = rest.strip_prefix(delimiter) {
+        if rest.starts_with(delimiter) {
+            text
+        } else {
+            rest.trim_start()
+        }
+    } else if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        rest.trim_start()
+    } else {
+        text
+    }
+}
+
+/// What the calling agent hears about a send to an external participant.
+fn external_receipt(receipt: &Value, can_wait: bool) -> Value {
+    let mut out = json!({
+        "external": true,
+        "receipt": receipt,
+        "note": "The recipient is an external participant outside the Fleet. Nothing is typed into a pane; \
+                 once it is sent you get its updates as metadata notices and its result as a reply.",
+    });
+    if let (true, Some(id)) = (can_wait, receipt["outbound_id"].as_str()) {
+        out["wait_id"] = json!(id);
+        out["next_step"] = json!("tend_wait(wait_id) waits through the owner's approval and then for the answer, and says so if the send was declined or expired. Do not send it again.");
+    }
+    out
+}
+
+/// A finished or timed-out wait on a send that has not gone out.
+fn external_wait_result(receipt: &Value) -> Value {
+    let state = receipt["state"].as_str().unwrap_or("unknown");
+    let open = matches!(state, "awaiting_approval" | "sending" | "sent");
+    let mut out = json!({
+        "external": true,
+        "sent": false,
+        "reason": if open { "timeout" } else { state },
+        "receipt": receipt,
+    });
+    if open {
+        out["next_step"] =
+            json!("It has not reached the participant yet. Wait on the same id again; do not send it again.");
+    }
+    out
+}
+
+/// What calling an external participant needs. The same whether or not one
+/// has the name asked for: this host may not know, and must not tell.
+const EXTERNAL_GUIDANCE: &str = "If you meant an external participant (an outside AI product): it can be called only by an agent in a Work on the host whose dashboard it is connected to. Ask an agent there with tend_call_peer(host, pane), or ask the owner to send it there with `tend external assign`.";
 
 /// What tendd's outbound relay answers for a name no participant has.
 const NO_EXTERNAL_PARTICIPANT: &str = "no peer or external participant named";
@@ -5682,6 +5805,7 @@ fn optional_string(args: &Value, key: &str) -> std::result::Result<Option<String
 }
 
 async fn wait_for_reply(client: &Client, args: &Value) -> Value {
+    use tend::collaboration::OutboundWait;
     let Some(request_id) = args.get("request_id").and_then(Value::as_str) else {
         return error_result("wait_reply requires a `request_id` argument");
     };
@@ -5695,7 +5819,7 @@ async fn wait_for_reply(client: &Client, args: &Value) -> Value {
         Err(error) => return error_result(&error),
     };
     match client
-        .collaboration_wait_view(
+        .collaboration_wait_outcome(
             &origin,
             request_id,
             timeout_secs,
@@ -5707,12 +5831,12 @@ async fn wait_for_reply(client: &Client, args: &Value) -> Value {
         )
         .await
     {
-        Ok(request) if request.status.is_terminal() || request.peer_interrupted() => {
-            json_result(&lean_outcome(&request, request_outcome(&request), args))
-        }
-        Ok(request) => {
+        Ok(OutboundWait::Receipt(receipt)) => json_result(&external_wait_result(&receipt)),
+        Ok(OutboundWait::Request(request)) => {
             let mut value = lean_outcome(&request, request_outcome(&request), args);
-            value["reason"] = json!("timeout");
+            if !request.status.is_terminal() && !request.peer_interrupted() {
+                value["reason"] = json!("timeout");
+            }
             json_result(&value)
         }
         Err(error) => error_result(&format!("wait_reply failed: {error}")),
@@ -8517,6 +8641,253 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["reservation:abc"]);
     }
 
+    /// Whether this process is the isolated one that runs `test`. When not,
+    /// runs it there: the caller's pane and session come from the environment.
+    #[cfg(unix)]
+    fn in_slot_probe(test: &str) -> bool {
+        const PROBE: &str = "TEND_CALL_PEER_SLOT_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            return true;
+        }
+        // This fixture models routing and has no real terminal backend.
+        // Make metadata explicit instead of querying the developer's tmux.
+        let control = tempfile::tempdir().unwrap();
+        let tmux = control.path().join("tmux");
+        tend::test_support::write_executable(&tmux, "#!/bin/sh\ncase \"$*\" in\n*-V*) printf 'tmux 3.6\\n';;\n*display-message*) printf '\\t\\t\\n';;\n*) exit 1;;\nesac\n", 0o700);
+        let mut paths = vec![control.path().to_owned()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("mcp::tests::{test}"), "--nocapture"])
+            .env(PROBE, "1")
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env_remove("TEND_HOST")
+            .env_remove("TEND_HOSTS")
+            .env_remove("RMUX")
+            .env_remove("RMUX_PANE")
+            .env_remove("CMUX_SOCKET_PATH")
+            .env_remove("HERDR_PANE")
+            .env("TMUX", "/tmp/tend-slot-test/default,0,0")
+            .env("TMUX_PANE", "%1")
+            .env("CODEX_THREAD_ID", "slot-sender")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        false
+    }
+
+    /// The dashboard's relay as the mailbox sees it: it knows only "dots".
+    #[cfg(unix)]
+    struct DotsRelay(std::sync::Mutex<Vec<tend::collaboration::ExternalProposal>>);
+
+    #[cfg(unix)]
+    impl tend::collaboration::ExternalOutbound for DotsRelay {
+        fn propose(
+            &self,
+            proposal: tend::collaboration::ExternalProposal,
+        ) -> tend::collaboration::OutboundFuture<'_> {
+            let known = matches!(&proposal.kind,
+                tend::collaboration::ExternalProposalKind::Assign { recipient, .. }
+                    if recipient == "dots");
+            self.0.lock().unwrap().push(proposal);
+            Box::pin(async move {
+                if known {
+                    Ok(json!({"outbound_id": "xo_1", "state": "awaiting_approval"}))
+                } else {
+                    Err("no peer or external participant named @other in this Work".into())
+                }
+            })
+        }
+
+        fn outcome(
+            &self,
+            outbound_id: String,
+            _caller: Participant,
+        ) -> tend::collaboration::OutboundFuture<'_> {
+            Box::pin(async move { Ok(json!({"outbound_id": outbound_id, "state": "expired"})) })
+        }
+    }
+
+    /// `@name` for an outside advisor: what is missing is said the same way
+    /// whether or not the name exists, and a call that works sends only what
+    /// was meant for the advisor and gives an id to wait on.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // each host and pane a call can come from
+    async fn calling_an_external_participant_says_what_it_needs() {
+        if !in_slot_probe("calling_an_external_participant_says_what_it_needs") {
+            return;
+        }
+        let origin = current_collaboration_origin().unwrap();
+        for in_work in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("external.sock");
+            let store = Store::shared();
+            let mut panes = Vec::new();
+            for (pane, index, session) in [("%1", "0", "slot-sender"), ("%2", "1", "slot-peer")] {
+                store
+                    .apply(&AgentEvent::Started {
+                        id: tend::event::AgentId {
+                            kind: AgentKind::Codex,
+                            session_id: session.into(),
+                            surface: None,
+                            pane: Some(pane.into()),
+                            tmux_socket: origin.socket.clone(),
+                            cwd: Some(TEST_REPO.into()),
+                        },
+                        at: time::OffsetDateTime::now_utc(),
+                    })
+                    .await;
+                let mut pane = registration_pane(pane, index);
+                pane.socket.clone_from(&origin.socket);
+                pane.workspace_id = in_work.then(|| "ws".into());
+                pane.work_id = in_work.then(|| "W1".into());
+                panes.push(pane);
+            }
+            let mailbox = tend::collaboration::CollaborationStore::in_memory(
+                tend::collaboration::CollaborationOptions::default(),
+            );
+            let backend: SharedBackend = Arc::new(RegistrationBackend { panes });
+            let server = Server::new(socket.clone(), store)
+                .with_backends(vec![backend])
+                .with_collaboration(mailbox.clone());
+            let (shutdown, rx) = broadcast::channel(1);
+            let daemon = tokio::spawn(async move { server.run(rx).await.unwrap() });
+            wait_for_socket(&socket).await;
+            let client = Client::new(socket);
+            let call = async |tool: &str, args: Value| {
+                let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name": tool, "arguments": args,
+                        "_meta":{"threadId":"slot-sender"}}});
+                let response = dispatch(&client, &request).await.unwrap();
+                let result = &response["result"];
+                (
+                    result["content"][0]["text"].as_str().unwrap().to_owned(),
+                    result["isError"] == true,
+                )
+            };
+            let to = |name: &str| json!({"target": name, "intent": "question", "body": "hi"});
+
+            // A host with no dashboard of its own, which is not the hub.
+            let (error, is_error) = call("tend_call_peer", to("@dots")).await;
+            assert!(is_error, "{error}");
+            for says in [
+                "no eligible peer",
+                "external participant",
+                "no dashboard on this host",
+                "tend external assign",
+            ] {
+                assert!(error.contains(says), "{says}: {error}");
+            }
+
+            let relay = Arc::new(DotsRelay(std::sync::Mutex::new(Vec::new())));
+            mailbox.set_external_outbound(relay.clone());
+            if !in_work {
+                let (error, _) = call("tend_call_peer", to("@dots")).await;
+                assert!(error.contains("this pane is in no Work"), "{error}");
+                let (unknown, _) = call("tend_call_peer", to("@other")).await;
+                assert_eq!(unknown.replace("@other", "@dots"), error);
+                assert!(relay.0.lock().unwrap().is_empty());
+                shutdown.send(()).unwrap();
+                daemon.await.unwrap();
+                continue;
+            }
+
+            let (error, _) = call("tend_call_peer", to("@other")).await;
+            assert!(error.contains(EXTERNAL_GUIDANCE), "{error}");
+            let contract = json!({"version": 1, "task_id": "T-1",
+                "objective": "@dots, compare this with @muse's answer",
+                "acceptance_criteria": ["names both"]});
+            let (sent, is_error) = call(
+                "tend_call_peer",
+                json!({"target": "@dots", "intent": "task", "task_contract": contract}),
+            )
+            .await;
+            assert!(!is_error, "{sent}");
+            let sent: Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(sent["wait_id"], "xo_1");
+            {
+                let proposals = relay.0.lock().unwrap();
+                let tend::collaboration::ExternalProposalKind::Assign { request, .. } =
+                    &proposals.last().unwrap().kind
+                else {
+                    panic!("an assignment");
+                };
+                assert_eq!(request.body, "");
+                assert_eq!(
+                    request.task_contract.as_ref().unwrap().objective,
+                    "compare this with @muse's answer"
+                );
+            }
+            let (ended, is_error) = call("tend_wait", json!({"id": sent["wait_id"]})).await;
+            assert!(!is_error, "{ended}");
+            let ended: Value = serde_json::from_str(&ended).unwrap();
+            assert_eq!(ended["reason"], "expired");
+            assert_eq!(ended["sent"], false);
+
+            // A pane agent still needs the message itself.
+            let (error, is_error) = call(
+                "tend_call_peer",
+                json!({"target": "%2", "intent": "task", "task_contract": contract}),
+            )
+            .await;
+            assert!(is_error);
+            assert_eq!(error, MISSING_PEER_BODY);
+            shutdown.send(()).unwrap();
+            daemon.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_mention_that_routed_a_message_is_removed() {
+        for (text, sent) in [
+            ("@dots review this", "review this"),
+            ("  @Dots: review this", "review this"),
+            ("@dots, @muse disagreed", "@muse disagreed"),
+            ("@dots\nreview this", "review this"),
+            ("@dots", ""),
+            ("@dots:", ""),
+            ("@dots: hi", "hi"),
+            ("@dots:hi", "hi"),
+            ("@dots, hi", "hi"),
+            ("@dots ::1 is unreachable", "::1 is unreachable"),
+            ("@dots: ::1 is unreachable", "::1 is unreachable"),
+            ("@dots::1", "@dots::1"),
+            ("@dots , and then", ", and then"),
+            ("@dots -v flag", "-v flag"),
+            ("@dots 안녕", "안녕"),
+            ("@dots:안녕", "안녕"),
+            ("@dotsy review this", "@dotsy review this"),
+            ("@dots에게 물어봐", "@dots에게 물어봐"),
+            ("@dots' last answer", "@dots' last answer"),
+            ("ask a@dots and @dots", "ask a@dots and @dots"),
+            ("@muse review this", "@muse review this"),
+            ("@é", "@é"),
+        ] {
+            assert_eq!(without_routing_mention(text, "dots"), sent, "{text}");
+            // The same in what is sent: the body, and an objective, which
+            // stays as written when nothing but the mention is in it.
+            let request = external_request(
+                &json!({"body": text, "task_contract": {"version": 1, "task_id": "T-1",
+                    "objective": text, "acceptance_criteria": ["done"]}}),
+                "dots",
+                &BTreeMap::new(),
+                RequestKind::Question,
+                WorkMode::ReadOnly,
+            )
+            .unwrap();
+            assert_eq!(request.body, sent, "{text}");
+            let objective = request.task_contract.unwrap().objective;
+            assert_eq!(objective, if sent.is_empty() { text } else { sent });
+        }
+    }
+
     /// `tend_call_peer` sends a named slot as itself, so the daemon records
     /// it and the request can follow a replaced holder: a
     /// `workspace/work/role` path (which local peer selection does not
@@ -8525,42 +8896,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one isolated transport lifecycle, including origin env
     async fn call_peer_sends_named_slots_as_slots() {
-        const PROBE: &str = "TEND_CALL_PEER_SLOT_PROBE";
-        if std::env::var_os(PROBE).is_none() {
-            // This fixture models routing and has no real terminal backend.
-            // Make metadata explicit instead of querying the developer's tmux.
-            let control = tempfile::tempdir().unwrap();
-            let tmux = control.path().join("tmux");
-            tend::test_support::write_executable(&tmux, "#!/bin/sh\ncase \"$*\" in\n*-V*) printf 'tmux 3.6\\n';;\n*display-message*) printf '\\t\\t\\n';;\n*) exit 1;;\nesac\n", 0o700);
-            let mut paths = vec![control.path().to_owned()];
-            paths.extend(std::env::split_paths(
-                &std::env::var_os("PATH").unwrap_or_default(),
-            ));
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "mcp::tests::call_peer_sends_named_slots_as_slots",
-                    "--nocapture",
-                ])
-                .env(PROBE, "1")
-                .env("PATH", std::env::join_paths(paths).unwrap())
-                .env_remove("TEND_HOST")
-                .env_remove("TEND_HOSTS")
-                .env_remove("RMUX")
-                .env_remove("RMUX_PANE")
-                .env_remove("CMUX_SOCKET_PATH")
-                .env_remove("HERDR_PANE")
-                .env("TMUX", "/tmp/tend-slot-test/default,0,0")
-                .env("TMUX_PANE", "%1")
-                .env("CODEX_THREAD_ID", "slot-sender")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
+        if !in_slot_probe("call_peer_sends_named_slots_as_slots") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
