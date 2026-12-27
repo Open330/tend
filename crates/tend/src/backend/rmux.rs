@@ -680,9 +680,9 @@ pub fn live_endpoint(endpoint: &str) -> String {
 
 /// Pure half of [`live_endpoint`]: `None` while `name` itself is listed (or
 /// it has no nonce to replace), else the one listed pipe that differs from it
-/// only in its final `-<nonce>`.
+/// only in its final `-<nonce>`. Windows ignores the case of a pipe name.
 fn restarted_pipe<'a>(name: &str, listed: &'a [String]) -> Option<&'a str> {
-    if listed.iter().any(|pipe| pipe == name) {
+    if listed.iter().any(|pipe| pipe.eq_ignore_ascii_case(name)) {
         return None;
     }
     let (stem, nonce) = name.rsplit_once('-')?;
@@ -690,8 +690,9 @@ fn restarted_pipe<'a>(name: &str, listed: &'a [String]) -> Option<&'a str> {
         return None;
     }
     let mut candidates = listed.iter().filter(|pipe| {
-        pipe.strip_prefix(stem)
-            .and_then(|rest| rest.strip_prefix('-'))
+        pipe.split_at_checked(stem.len())
+            .filter(|(start, _)| start.eq_ignore_ascii_case(stem))
+            .and_then(|(_, rest)| rest.strip_prefix('-'))
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
     });
     let live = candidates.next()?;
@@ -1108,6 +1109,10 @@ mod tests {
             restarted_pipe(old, &pipes),
             Some("rmux-S-1-5-21-1001-il-high-g-a2e5d6-ad57aac8")
         );
+        // Windows ignores the case of a pipe name.
+        let upper = old.to_uppercase();
+        assert_eq!(restarted_pipe(&upper, &listed(&[old])), None);
+        assert_eq!(restarted_pipe(&upper, &pipes), Some(pipes[0].as_str()));
         // Another label, or two candidates, is not a guess worth making.
         assert_eq!(
             restarted_pipe(old, &listed(&["rmux-S-1-5-21-1001-il-high-g-ffff00-0001"])),

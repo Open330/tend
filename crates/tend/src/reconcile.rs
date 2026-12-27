@@ -943,7 +943,7 @@ impl<L: LivenessSource> Reconciler<L> {
     /// the endpoint it was given across that server's restarts).
     async fn sweep_ended_rmux_servers(&self, answered: HashSet<String>) -> usize {
         let mut endpoints = self.store.rmux_endpoints().await;
-        endpoints.retain(|endpoint| !answered.contains(endpoint));
+        endpoints.retain(|endpoint| !answered.iter().any(|a| a.eq_ignore_ascii_case(endpoint)));
         let is_gone = self.rmux_gone;
         let gone: HashSet<String> = if endpoints.is_empty() {
             HashSet::new()
@@ -1634,7 +1634,7 @@ mod tests {
         let tmux_only = runner(FakeLiveness::incomplete(Vec::new()));
         // Its server answers under the endpoint it was pinned to.
         let mut answering = pane("rmux:%0");
-        answering.socket = Some("ended".into());
+        answering.socket = Some("Ended".into());
         let pinned = runner(FakeLiveness::incomplete(vec![answering]).with_kind(HostKind::Rmux));
         for spared in [&tmux_only, &pinned] {
             for _ in 0..3 {
