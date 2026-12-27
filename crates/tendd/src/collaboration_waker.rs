@@ -372,6 +372,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
     })
     .await
     .unwrap_or_default();
+    // A session that went with an earlier terminal server is gone, though
+    // its row may stand until something else reports from that pane.
+    let agents = tend::collaboration::without_earlier_servers(agents, &panes);
+    let stranded = stranded_requests(collaboration, &agents).await;
     collaboration.enrich_participants(&mut participants).await;
     collaboration
         .enrich_launch_purposes(&mut participants, &panes)

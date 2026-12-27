@@ -8485,6 +8485,39 @@ pub fn still_idle_owner(pane_agents: &[Agent], participant: &Participant) -> boo
         })
 }
 
+/// Whether `agent` was last heard of before the server holding `pane`
+/// started: it was in another pane that had the id, whatever its row still
+/// says. By the agent's own events where there are any: Tend's corrections
+/// of a row move `last_activity_at` without hearing from it.
+fn from_an_earlier_server(agent: &Agent, pane: &PaneInfo) -> bool {
+    let heard = agent.last_event_at.unwrap_or(agent.last_activity_at);
+    pane.server_started_at
+        .is_some_and(|started| heard.unix_timestamp() < started)
+}
+
+/// `agents` without the rows of sessions that went with an earlier terminal
+/// server while `panes` has a pane under their old id.
+#[must_use]
+pub fn without_earlier_servers(agents: Vec<Agent>, panes: &[PaneInfo]) -> Vec<Agent> {
+    let gone = |agent: &Agent| {
+        let Some(id) = agent.pane.as_deref() else {
+            return false;
+        };
+        let mut held = panes.iter().filter(|pane| {
+            pane.pane_id == id
+                && agent.tmux_socket.as_deref().is_none_or(|socket| {
+                    pane.socket.as_deref().is_some_and(|candidate| {
+                        crate::backend::pane_endpoints_match(Some(id), candidate, socket)
+                    })
+                })
+        });
+        held.next()
+            .is_some_and(|pane| from_an_earlier_server(agent, pane))
+            && held.all(|pane| from_an_earlier_server(agent, pane))
+    };
+    agents.into_iter().filter(|agent| !gone(agent)).collect()
+}
+
 pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participant> {
     let mut resolved: HashMap<(Option<String>, String), (OffsetDateTime, Participant)> =
         HashMap::new();
@@ -8516,12 +8549,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
         let Some(pane) = same_pane_seen_twice(&candidates) else {
             continue;
         };
-        // Last heard of before this server started: that session was in
-        // another pane that had the id, whatever its row still says.
-        if pane
-            .server_started_at
-            .is_some_and(|started| agent.last_activity_at.unix_timestamp() < started)
-        {
+        if from_an_earlier_server(agent, pane) {
             continue;
         }
         let socket = pane.socket.clone().or(agent_socket);

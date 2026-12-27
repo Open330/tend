@@ -94,24 +94,74 @@ async fn nothing_is_typed_once_the_server_that_was_scanned_is_gone() {
 }
 
 /// The server restarted before the scan while the registry still shows the
-/// old session idle: that session is not taken to be in the new pane.
+/// old session idle, by a correction of Tend's own made after the restart:
+/// nothing is typed into its pane, and the request says why.
 #[tokio::test]
-async fn a_session_last_heard_of_before_the_server_started_is_not_in_its_pane() {
+async fn a_session_from_an_earlier_server_is_gone_whatever_its_row_says() {
+    use tend::collaboration::undelivered::Reason;
     let store = tend::Store::shared();
     add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
-    add_agent(&store, "%2", "worker", AgentKind::Codex).await;
-    let agents = store.snapshot().await;
-    let mut panes = [collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
-    let in_panes = |panes: &[PaneInfo]| {
-        tend::collaboration::participants_from(&agents, panes)
-            .iter()
-            .any(|p| p.agent_session_id == "worker")
+    let hour_ago = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let id = AgentId {
+        kind: AgentKind::Codex,
+        session_id: "worker".into(),
+        surface: None,
+        pane: Some("%2".into()),
+        tmux_socket: Some("default".into()),
+        cwd: Some(TEST_REPO.into()),
     };
-    assert!(in_panes(&panes));
-    panes[1].server_started_at = None;
-    assert!(in_panes(&panes));
-    panes[1].server_started_at = Some(OffsetDateTime::now_utc().unix_timestamp() + 5);
-    assert!(!in_panes(&panes));
+    for event in [
+        AgentEvent::Started {
+            id: id.clone(),
+            at: hour_ago,
+        },
+        AgentEvent::PromptSubmitted {
+            id,
+            at: hour_ago,
+            prompt: "work".into(),
+        },
+    ] {
+        store.apply_with_ask(&event, None).await;
+    }
+    let working = tend::AgentState::Working;
+    let minute = std::time::Duration::from_secs(60);
+    assert_eq!(store.mark_stuck_idle_from(working, minute).await, 1);
+
+    let mut panes = vec![collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+    let before = worker_participants(&store.snapshot().await, &panes);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &before).await;
+    let find = |session: &str| {
+        let found = before.iter().find(|p| p.agent_session_id == session);
+        found.unwrap().clone()
+    };
+    let request = mailbox
+        .create(
+            find("sender"),
+            find("worker"),
+            NewRequest {
+                body: "delete the old branch".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    panes[1].server_started_at = Some(hour_ago.unix_timestamp() + 1800);
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
+        panes,
+        sends: sends.clone(),
+    });
+    wake_idle_collaboration_peers(&mailbox, &store, std::slice::from_ref(&backend)).await;
+    assert!(sends.lock().unwrap().is_empty(), "{sends:?}");
+    let mut read = mailbox
+        .peek_for(&find("sender"), &request.id)
+        .await
+        .unwrap();
+    assert_eq!(read.status, RequestStatus::Queued);
+    mailbox.observe_undelivered(&mut read);
+    let note = read.execution_observation.unwrap().undelivered.unwrap();
+    assert_eq!(note.reason, Reason::SessionGone);
 }
 
 #[cfg(target_os = "linux")]
