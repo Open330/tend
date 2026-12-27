@@ -390,3 +390,137 @@ async fn a_send_that_waits_for_the_owner_can_be_waited_on_to_its_answer() {
         .contains("nothing was sent"));
     drop(engagement);
 }
+
+/// A Korean answer within the `maxLength` a client checks is over the bytes
+/// Tend stores. The tool says so before it is sent, the refusal says by how
+/// much and what to do, and the shorter call goes with the same key.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // every text field of the three writes
+async fn a_long_korean_text_is_refused_with_its_size_and_a_way_out() {
+    let env = env().await;
+    let (token, id, attempt) = claimed(&env).await;
+    let (_, reply) = env.rpc(&token, "tools/list", json!({})).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    for (name, path, bytes) in [
+        ("ext_submit", "summary", 4096),
+        ("ext_submit", "evidence/items/properties/text", 4096),
+        ("ext_update", "body", 8192),
+        ("ext_message", "body", 8192),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let schema = tool.pointer(&format!("/inputSchema/properties/{path}"));
+        assert_eq!(schema.unwrap()["maxLength"], bytes, "{name} {path}");
+        let says = tool["description"].as_str().unwrap();
+        assert!(says.contains(super::super::tools::IN_BYTES), "{says}");
+    }
+
+    let korean = |bytes: usize| "가".repeat(bytes / 3);
+    let refused = |out: &Value, is_error: bool, characters: usize, way_out: &str| {
+        assert!(is_error, "{out}");
+        assert_eq!(out["status"], 413, "{out}");
+        let says = out["error"].as_str().unwrap();
+        for part in [
+            format!("{} bytes ({characters} characters)", characters * 3),
+            way_out.to_owned(),
+        ] {
+            assert!(says.contains(&part), "{says}");
+        }
+        assert!(!says.contains('가'), "{says}");
+    };
+
+    let engagement = env.external.engagements()[0].id.clone();
+    let mut message = json!({"engagement": engagement, "key": "m1", "body": korean(8193)});
+    let (out, is_error) = env.tool(&token, "ext_message", message.clone()).await;
+    refused(&out, is_error, 2731, "several messages");
+    message["body"] = json!(korean(8192));
+    let (out, is_error) = env.tool(&token, "ext_message", message).await;
+    assert!(!is_error, "{out}");
+
+    let (read, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let mut update = json!({"id": id, "attempt": attempt, "key": "u1",
+        "generation": read["generation"], "body": korean(8193)});
+    let (out, is_error) = env.tool(&token, "ext_update", update.clone()).await;
+    refused(&out, is_error, 2731, "several updates");
+    update["body"] = json!(korean(8192));
+    let (out, is_error) = env.tool(&token, "ext_update", update).await;
+    assert!(!is_error, "{out}");
+
+    let (read, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let mut call = text_example(&id, &attempt);
+    call["generation"] = read["generation"].clone();
+    call["summary"] = json!(korean(4098));
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    refused(&out, is_error, 1366, "put the rest in `evidence`");
+    call["summary"] = json!(korean(4096));
+    call["evidence"] = json!([{"label": "rest", "text": korean(4098)}]);
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    refused(&out, is_error, 1366, "more entries");
+    // All of it at once: the full summary and the full evidence are stored.
+    call["evidence"] = json!([
+        {"label": "rest 1", "text": korean(4096)},
+        {"label": "rest 2", "text": format!("나{}", korean(4093))},
+    ]);
+    let (out, is_error) = env.tool(&token, "ext_submit", call).await;
+    assert!(!is_error, "{out}");
+}
+
+/// A mailbox configured with a lower cap is the one that counts: a write over
+/// it is refused with that cap, and what fits is stored. An accepted call is
+/// still answered as before, however the cap or the text's blanks changed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // the three writes, then their replays
+async fn a_lower_mailbox_cap_refuses_new_texts_and_never_a_replay() {
+    const CAP: usize = 2048;
+    let env = env_tuned(true, Some(CAP)).await;
+    let (token, id, attempt) = claimed(&env).await;
+    let engagement = env.external.engagements()[0].clone();
+    let endpoint = Participant::external(&engagement.participant_id, &engagement.id);
+    let label = crate::collaboration::external_message_label(endpoint.external.as_ref().unwrap());
+    let update = json!({"id": id, "attempt": attempt, "generation": 0});
+    let message = json!({"engagement": engagement.id});
+    for (tool, mut call, room) in [
+        ("ext_update", update, CAP),
+        ("ext_message", message, CAP - label.len()),
+    ] {
+        call["key"] = json!("over");
+        call["body"] = json!("a".repeat(room + 1));
+        let (out, is_error) = env.tool(&token, tool, call.clone()).await;
+        assert!(is_error, "{out}");
+        assert_eq!(out["status"], 413, "{out}");
+        let says = out["error"].as_str().unwrap();
+        assert!(says.contains(&format!("at most {room} bytes")), "{says}");
+        assert!(says.contains("with a new key"), "{says}");
+        call["key"] = json!("fits");
+        call["body"] = json!("a".repeat(room));
+        let (out, is_error) = env.tool(&token, tool, call.clone()).await;
+        assert!(!is_error, "{out}");
+    }
+
+    let (read, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let mut call = text_example(&id, &attempt);
+    call["generation"] = read["generation"].clone();
+    call["summary"] = json!("a".repeat(CAP));
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(is_error, "{out}");
+    assert_eq!(out["status"], 413, "{out}");
+    let says = out["error"].as_str().unwrap();
+    assert!(says.contains(&format!("at most {CAP} bytes")), "{says}");
+    // The same text twice is stored once, and fits. With a blank after the
+    // summary it would be stored twice, and would not: still a replay.
+    let answer = "a".repeat(1200);
+    call["key"] = json!("submit-fits");
+    call["summary"] = json!(answer);
+    call["evidence"] = json!([{"label": "again", "text": answer}]);
+    let (out, is_error) = env.tool(&token, "ext_submit", call.clone()).await;
+    assert!(!is_error, "{out}");
+    call["summary"] = json!(format!("{answer} "));
+    let (out, is_error) = env.tool(&token, "ext_submit", call).await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["replayed"], true, "{out}");
+}
