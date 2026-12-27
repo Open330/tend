@@ -55,9 +55,23 @@ impl Server {
         std::thread::sleep(Duration::from_millis(1100));
     }
 
+    /// `kill-server` returns before the server has gone, and a session asked
+    /// of one on its way out fails, so wait for the process to end.
     fn restart(&self) {
         std::thread::sleep(Duration::from_millis(1100));
+        let shown = tmux(&self.socket, &["display-message", "-p", "#{pid}"]);
+        let pid = String::from_utf8(shown.stdout).unwrap().trim().to_string();
+        assert!(!pid.is_empty(), "the server did not name its process");
         assert!(tmux(&self.socket, &["kill-server"]).status.success());
+        let running = || {
+            let probe = Command::new("kill").args(["-0", &pid]).output();
+            probe.expect("run kill").status.success()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while running() {
+            assert!(std::time::Instant::now() < deadline, "server {pid} stayed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.boot();
     }
 
