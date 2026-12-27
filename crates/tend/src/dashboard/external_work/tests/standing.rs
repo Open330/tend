@@ -1283,6 +1283,109 @@ fn a_send_that_may_still_go_keeps_its_place() {
     assert!(charge(&store, "xo_b", went + DAY));
 }
 
+/// How a charged text ended, for [`a_lost_line_gives_no_send_back`].
+#[derive(Debug, Clone, Copy)]
+enum Ended {
+    Delivered,
+    /// The mailbox stored it closed, so it was refused.
+    Closed,
+    Asked,
+}
+
+/// A was charged at 1000 and ended at one second under a day; then its charge
+/// line is lost. B gets no place until A's 24 hours are over: from its
+/// delivery, or, if it asked the owner, from its charge.
+fn a_lost_line_gives_no_send_back(ended: Ended, reopened: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbound.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    set(&store, 30, 1, 1000);
+    assert!(charge(&store, "xo_a", 1000));
+    let at = 1000 + DAY - 1;
+    let sending = State::Sending;
+    assert!(store
+        .transition("xo_a", State::AwaitingApproval, sending, None, None, at)
+        .unwrap());
+    let from = match ended {
+        Ended::Delivered => {
+            assert!(store
+                .confirm_dispatch("xo_a", "r", "e1", None, "hash", at)
+                .unwrap());
+            at
+        }
+        Ended::Closed => {
+            store.date_closed_delivery("xo_a", at).unwrap();
+            assert!(store
+                .transition("xo_a", sending, State::Refused, None, Some("no"), at)
+                .unwrap());
+            at
+        }
+        Ended::Asked => {
+            let why = super::super::STANDING_ENDED;
+            assert!(store.ask_instead("xo_a", why, "card", at).unwrap());
+            1000
+        }
+    };
+    store.execute_for_test("DELETE FROM standing_text_charges");
+    if reopened {
+        drop(store);
+        store = Store::open(&path).unwrap();
+        assert!(store.standing_in_force("p1", at).unwrap());
+    }
+    // One second later, or the last second of A's 24 hours.
+    for now in [(at + 1).min(from + DAY - 1), from + DAY - 1] {
+        assert_eq!(store.standing("p1", now).unwrap().unwrap().used_24h, 1);
+        assert!(!charge(&store, "xo_b", now), "{ended:?} {now}");
+    }
+    assert!(charge(&store, "xo_b", from + DAY), "{ended:?}");
+}
+
+#[test]
+fn a_lost_line_gives_no_delivered_send_back() {
+    a_lost_line_gives_no_send_back(Ended::Delivered, false);
+}
+
+#[test]
+fn a_lost_line_gives_no_send_back_after_reopening() {
+    a_lost_line_gives_no_send_back(Ended::Delivered, true);
+}
+
+#[test]
+fn a_lost_line_gives_no_closed_delivery_back() {
+    a_lost_line_gives_no_send_back(Ended::Closed, false);
+}
+
+#[test]
+fn a_lost_line_gives_no_text_that_asked_after_all_back() {
+    a_lost_line_gives_no_send_back(Ended::Asked, false);
+}
+
+/// The other record lost: the line alone keeps the delivery date.
+#[test]
+fn a_lost_row_gives_no_send_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
+    set(&store, 30, 1, 1000);
+    assert!(charge(&store, "xo_a", 1000));
+    let went = 1000 + DAY - 1;
+    assert!(store
+        .transition(
+            "xo_a",
+            State::AwaitingApproval,
+            State::Sending,
+            None,
+            None,
+            went
+        )
+        .unwrap());
+    assert!(store
+        .confirm_dispatch("xo_a", "r", "e1", None, "hash", went)
+        .unwrap());
+    store.execute_for_test("DELETE FROM outbound");
+    assert!(!charge(&store, "xo_b", went + DAY - 1));
+    assert!(charge(&store, "xo_b", went + DAY));
+}
+
 /// One that waits past a day, on its way or not, blocks the next for as long
 /// as it may still go. Asking the owner or refusing it lets go of the place.
 #[test]

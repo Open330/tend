@@ -614,7 +614,8 @@ const TEXT_CHANGED: &str = "the assignment's text changed from what the owner ap
 /// Why anything else needs the owner, whatever was approved before.
 const ATTACHED: &str = "it carries a file, a repository or a commit, which asks you every time";
 
-/// Why a text that was to go without asking asks after all.
+/// Why a text that was to go without asking asks after all. The count of such
+/// texts knows them by it (`USED` in `store/standing.rs`): change both.
 const STANDING_ENDED: &str =
     "you turned off sending text without asking, its time ran out, or this text waited a day, before it was sent";
 

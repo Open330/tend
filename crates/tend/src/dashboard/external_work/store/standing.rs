@@ -67,13 +67,24 @@ const IN_FORCE: &str = "(enabled = 1 AND daily_limit BETWEEN 1 AND 25 \
 /// ([`date_delivery`]). One that asks the owner or is refused stops holding
 /// it in the write that makes it so, and counts for the rest of the 24 hours
 /// from when it was charged: an attempt is never given back early.
+///
+/// The line and the row each do this alone, in case the other is lost. The
+/// row has no delivery date, so its last change stands for it: no write moves
+/// that back, and [`Store::confirm_dispatch`] makes it with the date. Without
+/// the line, a refused row counts from its refusal, which may be too long but
+/// is never too short. A row that asks the owner after all is known by its
+/// reason (`STANDING_ENDED`, which only a charged row gets).
 const USED: &str = "(SELECT COUNT(*) FROM (\
      SELECT row_id FROM standing_text_charges \
        WHERE participant_id = :participant AND charged_at > :since \
      UNION SELECT id FROM outbound WHERE participant_id = :participant \
-       AND card_body IS NULL AND approval_reason = 'standing text' \
-       AND (created_at > :since OR state = 'awaiting_approval' \
-         OR (state = 'sent' AND note = 'dispatching'))))";
+       AND ((card_body IS NULL AND approval_reason = 'standing text' \
+           AND (created_at > :since OR state = 'awaiting_approval' \
+             OR (state = 'sent' AND note = 'dispatching') \
+             OR (updated_at > :since AND (state = 'sent' OR NOT EXISTS \
+               (SELECT 1 FROM standing_text_charges WHERE row_id = outbound.id))))) \
+         OR (created_at > :since AND approval_reason = 'you turned off sending text \
+without asking, its time ran out, or this text waited a day, before it was sent'))))";
 
 /// What the setting says of a row about to be written to the mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
