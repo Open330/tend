@@ -1083,6 +1083,13 @@ mod tests {
         let row = store.by_pane("%1").await.remove(0);
         assert_eq!(row.state, AgentState::WaitingInput);
         assert_eq!(row.last_notification.as_deref(), Some("Which database?"));
+        assert_eq!(
+            tend::automation::AutomationSubject::from_agent(&row)
+                .last_notification
+                .as_deref(),
+            Some("claude is waiting"),
+            "no rule acts on words read off the screen"
+        );
         assert_eq!(det.run_tick().await, 0, "the same question is a no-op");
         captures
             .lock()

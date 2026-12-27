@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `tend status` lists what is waiting under its project when there are five or fewer: the window, how long it has waited and the question. It only said `shop · local (1)`, so you had to open the window to learn what it asked. A longer list stays folded, and `--verbose` still shows it.
-- A Claude Code without Tend's hooks shows the question from its dialog in `tend status`, Home and notifications instead of `claude is waiting`. A permission dialog shows its kind and question, not the command.
+- A Claude Code without Tend's hooks shows the question from its dialog in `tend status`, Home and notifications instead of `claude is waiting`. A permission dialog says that it asks for permission, not the command. Automation rules still see `claude is waiting` for it.
 
 ### Fixed
 - An external participant (Muse, Dots) is told that text limits count bytes, and a text that is too long is refused with its size, the limit and what to do. A Korean answer over about 1,365 characters was within the length the tool gave and was refused without either. The limits are the same.
