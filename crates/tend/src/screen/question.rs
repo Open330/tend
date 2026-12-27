@@ -102,9 +102,10 @@ fn asked(text: &str) -> Option<String> {
     // Claude's own question sits under a header right below the edge of the
     // dialog, which starts at the first column. A command, a file or an answer
     // is indented, so nothing they show passes for that. A header without
-    // that edge, as when the top is cut off, could be either: name nothing.
+    // that edge, or a question with nothing above it, has its top cut off and
+    // could be either: name nothing.
     let mut above = above.filter(|line| !line.trim().is_empty());
-    let asks = above.next().is_some_and(|line| is_header(line.trim()));
+    let asks = is_header(above.next()?.trim());
     if asks
         && !above
             .next()
@@ -275,8 +276,15 @@ mod tests {
                 .lines()
                 .position(|line| is_header(line.trim()))
                 .unwrap();
-            let cut: Vec<_> = screen.lines().skip(header).collect();
-            assert_eq!(asked(&cut.join("\n")), None);
+            // From the header, from below it, and from the question itself.
+            let at = screen
+                .lines()
+                .position(|line| line.contains(question))
+                .unwrap();
+            for from in [header, header + 1, at] {
+                let cut: Vec<_> = screen.lines().skip(from).collect();
+                assert_eq!(asked(&cut.join("\n")), None);
+            }
         }
     }
 
