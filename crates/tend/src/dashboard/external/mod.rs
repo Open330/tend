@@ -846,6 +846,19 @@ impl External {
             .collect()
     }
 
+    /// Whether an engagement is over for good: expired, or durably revoked.
+    /// Never for one that is unknown or only marked revoked in memory
+    /// ([`Self::expired_endpoints`] says why).
+    pub(in crate::dashboard) fn engagement_ended(&self, id: &str) -> bool {
+        let at = now_unix();
+        let registry = self.registry();
+        registry.durable_revoked_engagements.contains(id)
+            || registry
+                .engagements
+                .iter()
+                .any(|e| e.id == id && e.expires_at <= at)
+    }
+
     /// Bytes of recorded mutation results held for one engagement — what
     /// counts against its storage budget. A reservation (no result yet) is
     /// zero. Stream C checks this against the engagement's `storage_bytes`
