@@ -50,7 +50,7 @@ Rust가 필요 없고 설정도 바꾸지 않습니다. 단, tendd를 시작하�
 `TEND_FROM_SOURCE=1`이면 cargo로 빌드합니다.
 
 그다음 `tend status`를 실행하세요. `tend init`은 선택 사항이며 tmux, agent hook,
-systemd, dashboard를 연결합니다. 스크립트는 `sh -s --` 뒤에 flag를 줄 때만 이를
+systemd, dashboard를 연결합니다. 위의 서비스 교체 말고는, 스크립트는 `sh -s --` 뒤에 flag를 줄 때만 이를
 실행합니다:
 
 ```bash

@@ -50,7 +50,7 @@ if Homebrew manages Tend, unless you set `TEND_INSTALL_DIR`. `TEND_VERSION=v0.10
 another copy first), and `TEND_FROM_SOURCE=1` builds with cargo.
 
 Then run `tend status`. `tend init` is optional: it wires tmux, agent hooks,
-systemd and the dashboard. The script runs it only when you give it flags,
+systemd and the dashboard. Apart from renewing that service, the script runs it only when you give it flags,
 after `sh -s --`:
 
 ```bash

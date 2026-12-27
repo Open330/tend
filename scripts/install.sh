@@ -241,7 +241,10 @@ main() {
   cli=$("$install_dir/tend" --version) || fail "$install_dir/tend does not run"
   "$install_dir/tendd" --version >/dev/null || fail "$install_dir/tendd does not run"
   say "installed $cli in $install_dir"
-  renew_service
+  case " $* " in
+    *' --dry-run '*) ;; # asked to change no settings
+    *) renew_service ;;
+  esac
   [ -z "$had_tend" ] || say 'updated. Restart a running daemon with: tend daemon restart'
 
   run=tend
