@@ -81,7 +81,7 @@ detect_release_target() {
 
 fetch_url() { # url [dest]; prints to stdout when no dest is given
   if command -v curl >/dev/null 2>&1; then
-    if [ "$#" -ge 2 ]; then curl -fsSL "$1" -o "$2"; else curl -fsSL "$1"; fi
+    if [ "$#" -ge 2 ]; then curl -fsSL --retry 2 "$1" -o "$2"; else curl -fsSL --retry 2 "$1"; fi
   elif command -v wget >/dev/null 2>&1; then
     if [ "$#" -ge 2 ]; then wget -qO "$2" "$1"; else wget -qO- "$1"; fi
   else

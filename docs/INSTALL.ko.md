@@ -119,18 +119,18 @@ tend init
 - `aarch64-unknown-linux-gnu`
 - `x86_64-apple-darwin`
 - `aarch64-apple-darwin`
-- `x86_64-pc-windows-msvc`(v0.10.23 다음 릴리스부터): `tend.exe`, `tendd.exe`,
+- `x86_64-pc-windows-msvc`: `tend.exe`, `tendd.exe`,
   `tend-app.exe`가 든 zip이며 `install-tend.ps1`로 설치합니다.
   [WINDOWS.md](WINDOWS.md#install-a-release)를 참고하세요.
 
 ## Windows
 
-v0.10.23 다음 릴리스부터 `install-tend.ps1`이 CLI, 데몬, Tend for Windows
+`install-tend.ps1`이 CLI, 데몬, Tend for Windows
 트레이 앱을 관리자 권한 없이 현재 사용자에게 설치합니다. 바이너리는 코드 서명이
 되어 있지 않고 winget 패키지도 없습니다. 설치 명령, 스크립트가 바꾸는 내용,
 업그레이드와 제거, 서명되지 않은 바이너리에 Windows가 표시하는 내용은
-[WINDOWS.md](WINDOWS.md#install-a-release)에 있습니다. 그 릴리스가 나오기 전에는
-같은 문서에 따라 소스에서 빌드합니다.
+[WINDOWS.md](WINDOWS.md#install-a-release)에 있습니다. 소스에서 빌드하는
+방법도 같은 문서에 있습니다.
 
 ## Tend for iPhone and iPad
 

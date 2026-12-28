@@ -185,14 +185,14 @@ fleet are all still there for when you want them; see
 
 | | macOS | Linux | Windows 11 (x64) | iPhone and iPad |
 | --- | --- | --- | --- | --- |
-| `tend` and `tendd` | Homebrew, release archive, source | Homebrew, release archive, source | `install-tend.ps1` (releases after v0.10.23), source | no |
+| `tend` and `tendd` | Homebrew, release archive, source | Homebrew, release archive, source | `install-tend.ps1`, source | no |
 | Panes it watches | tmux, herdr, rmux | tmux, herdr, rmux | rmux, or tmux inside WSL2 | no |
 | App | Tend for Mac (Homebrew cask, notarized DMG) | none; use the dashboard | Tend for Windows tray app (in the release zip) | Tend for iPhone and iPad (TestFlight, owner's devices only; build it yourself otherwise) |
 | Web dashboard | yes | yes | yes | in Safari, or through the app |
 
 Release archives exist for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-`aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, and, from the
-first release after v0.10.23, `x86_64-pc-windows-msvc`. None of the apps are
+`aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` and
+`x86_64-pc-windows-msvc`. None of the apps are
 in the App Store, the Mac App Store or winget. The Mac app is signed and
 notarized; the Windows binaries are not code-signed.
 

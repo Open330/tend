@@ -82,9 +82,18 @@ release_target() {
   printf '%s-%s' "$target_arch" "$target_os"
 }
 
-fetch() { # url file
+fetch() { # url file; tries a cut-off download again, up to three times
+  fetch_try=1
+  until fetch_once "$1" "$2"; do
+    [ "$fetch_try" -lt 3 ] || return 1
+    sleep "$fetch_try"
+    fetch_try=$((fetch_try + 1))
+  done
+}
+
+fetch_once() { # url file
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 "$1" -o "$2"
+    curl -fsSL "$1" -o "$2"
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$2" "$1"
   else
@@ -105,7 +114,7 @@ sha256_of() {
 latest_version() {
   # The page redirects to the tag; unlike the API it has no hourly limit.
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSLI -o /dev/null -w '%{url_effective}' "$releases/latest" | sed -n 's|.*/releases/tag/||p'
+    curl -fsSLI --retry 2 -o /dev/null -w '%{url_effective}' "$releases/latest" | sed -n 's|.*/releases/tag/||p'
   else
     fetch https://api.github.com/repos/Open330/tend/releases/latest "$work_dir/latest.json"
     sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work_dir/latest.json" | head -n 1

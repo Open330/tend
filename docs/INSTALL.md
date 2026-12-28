@@ -130,18 +130,17 @@ Current release targets:
 - `aarch64-unknown-linux-gnu`
 - `x86_64-apple-darwin`
 - `aarch64-apple-darwin`
-- `x86_64-pc-windows-msvc` (releases after v0.10.23): a zip with `tend.exe`,
+- `x86_64-pc-windows-msvc`: a zip with `tend.exe`,
   `tendd.exe` and `tend-app.exe`, installed by `install-tend.ps1`; see
   [WINDOWS.md](WINDOWS.md#install-a-release)
 
 ## Windows
 
-From the first release after v0.10.23, `install-tend.ps1` installs the CLI,
-the daemon and the Tend for Windows tray app per user, with no administrator
+`install-tend.ps1` installs the CLI, the daemon and the Tend for Windows tray app per user, with no administrator
 rights. The binaries are not code-signed and there is no winget package.
 [WINDOWS.md](WINDOWS.md#install-a-release) has the commands, what the script
 changes, upgrading, uninstalling, and what Windows shows for unsigned
-binaries. Until that release, build from source as that page describes.
+binaries, and how to build from source.
 
 ## Tend for iPhone and iPad
 
