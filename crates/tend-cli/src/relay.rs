@@ -881,7 +881,7 @@ async fn answer_request(
             })
             .await
             .context("send task panicked")?;
-            if !outcome.as_ref().is_some_and(|outcome| outcome.submitted) {
+            if !outcome.as_ref().is_ok_and(|outcome| outcome.submitted) {
                 if let Some(token) = expected {
                     let _ = client.forget_expected_prompt(token).await;
                 }

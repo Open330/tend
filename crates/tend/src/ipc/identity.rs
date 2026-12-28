@@ -198,7 +198,7 @@ pub(super) fn observe_collaboration_actor(stream: &Stream) -> CollaborationConne
 /// One request's pane inventory, per backend in `backends` order. Taken
 /// fresh for every request that observes its caller; it is the same
 /// inventory participant discovery would otherwise list again.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct RequestPaneScan {
     pub(super) per_backend: Vec<(HostKind, PaneObservation)>,
 }
