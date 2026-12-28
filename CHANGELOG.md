@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Home warns about an approval for an external participant that is about to expire. The time left stands at the top of Your turn from 24 hours before the end, and more clearly from 3 hours and 30 minutes.
-- `tend external status` says where one send to an external participant stands: its state, its approval and its delivery. The external participants settings show the same for the last 10 requests, with the progress in the mailbox and whether the requester read the reply.
+- `tend external status` says where one send to an external participant stands: its state, its approval and its delivery. The external participants settings show the same for the last 10 requests. Under an open engagement they also show how far its last three requests are and whether the requester read the reply.
 - `tend external result` and Home show an external participant's full reply. Home showed only its first line.
 - `tend external approve-send` previews one send that waits for approval, and approves it once you confirm. You run it in your own terminal on that computer; an agent is refused.
 - A text request that expired before it was sent can be renewed, in the external participants settings or with `tend external renew`. It asks you again before anything is sent.

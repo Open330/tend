@@ -54,6 +54,17 @@ test("a request that ended says what to do next, in both languages", () => {
   }
 });
 
+test("a renewed request names the new one and never says to send it again", () => {
+  for (const words of [en, ko]) {
+    const said = words.externalTrace;
+    for (const status of [{ state: "expired" }, { state: "refused" }, { state: "expired", revoked_at: 40 }]) {
+      const shown = lines({ delivery: "not_sent", renewed_as: "xo_2", ...status }, words);
+      assert.equal(shown.at(-1), said.renewed("xo_2"));
+      for (const advice of [said.expired, said.refused, said.revokedUnsent]) assert.ok(!shown.includes(advice));
+    }
+  }
+});
+
 test("a revoked engagement is not shown as open until its expiry", () => {
   for (const words of [en, ko]) {
     const said = words.externalTrace;
@@ -179,8 +190,8 @@ test("a host without the route says unknown, not the error, and can be asked aga
 
 test("recent requests that cannot be read are said; none adds nothing", async (t) => {
   const failed = await open(t, null);
-  assert.ok(failed.list.textContent.includes(en.externalTrace.unavailable));
+  assert.equal(failed.list.textContent.split(en.externalOutboundUnavailable).length, 2, "said once");
   const none = await open(t, []);
   assert.equal(none.list.all("details").length, 0);
-  assert.ok(!none.list.textContent.includes(en.externalTrace.unavailable));
+  assert.ok(!none.list.textContent.includes(en.externalOutboundUnavailable));
 });

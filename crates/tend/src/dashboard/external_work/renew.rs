@@ -1,8 +1,8 @@
 //! Owner recovery of one expired, unsent text assignment. A renewal never
 //! reuses a decision, even after another assignment on the same successor.
 use super::{
-    assignment_request, is_local, now_unix, Engagement, Relay, Row, SendFailure, State,
-    CARD_CLOSED_WITH_ENGAGEMENT, ENGAGEMENT_CLOSED,
+    assignment_request, is_local, now_unix, store::Store, Engagement, Relay, Row, SendFailure,
+    State, CARD_CLOSED_WITH_ENGAGEMENT, ENGAGEMENT_CLOSED,
 };
 use crate::dashboard::{
     external::routes::{audit, created_by},
@@ -39,12 +39,13 @@ fn key(row: &Row) -> String {
     format!("renew:{}", row.id)
 }
 
+/// The row `row` was renewed as, if it was. It may have gone out since.
+pub(super) fn successor(store: &Store, row: &Row) -> std::io::Result<Option<Row>> {
+    store.by_dispatch(&row.participant_id, &key(row))
+}
+
 pub(super) fn eligible(relay: &Relay, row: &Row) -> bool {
-    terms(relay, row).is_some()
-        && matches!(
-            relay.store.by_dispatch(&row.participant_id, &key(row)),
-            Ok(None)
-        )
+    terms(relay, row).is_some() && matches!(successor(&relay.store, row), Ok(None))
 }
 
 type Failure = (StatusCode, Json<Value>);
@@ -79,11 +80,7 @@ pub(super) async fn renew(
         conflict("only expired, unsent text assignments on a non-revoked local engagement can be renewed")
     };
     let next = terms(&relay, &old).ok_or_else(denied)?;
-    if let Some(existing) = relay
-        .store
-        .by_dispatch(&old.participant_id, &key(&old))
-        .map_err(unavailable)?
-    {
+    if let Some(existing) = successor(&relay.store, &old).map_err(unavailable)? {
         return Ok(Json(super::receipt(&existing, "already renewed")));
     }
     if relay.open_assignments(&next.id).await.map_err(conflict)?

@@ -243,7 +243,8 @@ export function traceLines(status, id, words, when) {
   const expires = revoked || delivery === "replied" ? null : time(status.expires_at);
   // "Nothing was sent" only when the delivery agrees.
   const unsent = delivery === "not_sent";
-  const advice = revoked
+  // Renewed: the new request is the one to follow, and it may have gone out.
+  const advice = typeof status.renewed_as === "string" ? said.renewed(status.renewed_as) : revoked
     ? (delivery === "replied" || status.state === "declined" ? null : unsent ? said.revokedUnsent : said.revokedUncertain)
     : unsent && ["expired", "refused"].includes(status.state) ? said[status.state]
       : delivery === "closed" ? said.closed : null;
@@ -862,8 +863,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   function renderTraces(outbound) {
     const said = words.externalTrace;
     const rows = traceRows(outbound, words);
-    if (!rows) return [note(said.unavailable)];
-    if (!rows.length) return [];
+    // A failed read is said once, above the participants.
+    if (!rows?.length) return [];
     const summary = document.createElement("summary");
     summary.textContent = said.title(rows.length);
     traces.replaceChildren(summary, ...rows.map((sent) => {

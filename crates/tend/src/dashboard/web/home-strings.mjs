@@ -180,7 +180,6 @@ const EN = {
   externalAssignment: (what, state) => `${what} — ${state}`,
   externalTrace: {
     title: (n) => `Recent requests and their delivery (${n})`,
-    unavailable: "Couldn't load recent requests.",
     show: "Delivery",
     failed: "Couldn't read the delivery detail. Whether it was approved, delivered or answered is unknown here. This host may run an older version of Tend.",
     approval: (state) => `Your approval: ${state}`,
@@ -192,6 +191,7 @@ const EN = {
     deliveredAt: (time) => `delivered ${time}`,
     expires: (time) => `Expiry: ${time}`,
     expired: "Nothing was sent. If you still need it, press Ask on an open engagement to send a new request, or open an engagement first.",
+    renewed: (id) => `You renewed this request as ${id}. Follow that one instead of sending it again.`,
     refused: "Nothing was sent. Check that the engagement is still open, then press Ask to send a new request.",
     closed: "The request closed with no reply recorded. The participant may have worked on it, so check with them before asking again.",
     revoked: (time) => `Engagement closed (revoked): ${time}`,
@@ -1058,7 +1058,6 @@ const KO = {
   externalAssignment: (what, state) => `${what} — ${state}`,
   externalTrace: {
     title: (n) => `최근 요청과 전달 상태 (${n})`,
-    unavailable: "최근 요청을 불러오지 못했습니다.",
     show: "전달 상태",
     failed: "전달 상태를 읽지 못했습니다. 승인, 전달, 답변 여부를 여기서는 알 수 없습니다. 이 호스트의 Tend가 이전 버전일 수 있습니다.",
     approval: (state) => `내 승인: ${state}`,
@@ -1070,6 +1069,7 @@ const KO = {
     deliveredAt: (time) => `${time}에 전달됨`,
     expires: (time) => `만료 시각: ${time}`,
     expired: "아무것도 보내지 않았습니다. 아직 필요하면 열린 참여에서 맡기기를 눌러 새로 요청하세요. 열린 참여가 없으면 먼저 참여를 여세요.",
+    renewed: (id) => `이 요청은 ${id}로 갱신했습니다. 다시 맡기지 말고 그 요청을 확인하세요.`,
     refused: "아무것도 보내지 않았습니다. 참여가 아직 열려 있는지 확인한 뒤 맡기기를 눌러 새로 요청하세요.",
     closed: "답변 기록 없이 요청이 닫혔습니다. 참가자가 이미 작업했을 수 있으니 다시 맡기기 전에 참가자에게 확인하세요.",
     revoked: (time) => `참여를 닫은 시각(해제됨): ${time}`,

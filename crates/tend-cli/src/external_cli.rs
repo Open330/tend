@@ -788,6 +788,12 @@ fn status_text(status: &Value, now: i64) -> String {
 /// refuse a row after its send, so only `not_sent` leads to a new send; for
 /// any other delivery the participant has to be asked first.
 fn next_step(status: &Value, now: i64) -> Option<String> {
+    // The renewal may have gone out already: never offer to repeat this one.
+    if let Some(renewed) = id_in(status, "renewed_as").map(one_line) {
+        return Some(format!(
+            "it was renewed as {renewed}; follow that one with `tend external status {renewed}`"
+        ));
+    }
     let revoked = status["revoked_at"].as_i64().is_some();
     let expired = status["expires_at"].as_i64().is_some_and(|at| at <= now);
     let delivery = status["delivery"].as_str();
@@ -1393,6 +1399,16 @@ mod tests {
             row("something_new", "unknown", json!(1)),
         ] {
             assert_eq!(next_step(&quiet, 400), None, "{quiet}");
+        }
+
+        // Renewed: the new one is followed, this one is not repeated.
+        for state in ["expired", "refused"] {
+            let mut renewed = row(state, "not_sent", json!(400));
+            renewed["renewed_as"] = json!("xo_2");
+            let next = next_step(&renewed, 400).unwrap();
+            assert!(next.contains("tend external status xo_2`"), "{next}");
+            assert!(!next.contains("tend external assign"), "{next}");
+            assert!(!next.contains("tend external engage"), "{next}");
         }
 
         let mut shown = row("refused", "not_sent", json!(1000));

@@ -12,7 +12,7 @@ use crate::collaboration::{
 };
 use crate::dashboard::external_work::store::{Row, State as RowState};
 use crate::dashboard::external_work::{
-    assignment_request, relay_console, Payload, SendFailure, OUTBOUND_SESSION,
+    assignment_request, relay_console, renew, Payload, SendFailure, OUTBOUND_SESSION,
 };
 use crate::dashboard::server::AppState;
 use axum::{
@@ -64,6 +64,10 @@ struct Status {
     revoked_at: Option<i64>,
     approval: Approval,
     delivery: Delivery,
+    /// The outbound id it was renewed as, if it was: that one is to be
+    /// followed, and this one not repeated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewed_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,6 +137,12 @@ pub(super) async fn outbound_status(
             )
         }
     };
+    let Ok(renewed) = renew::successor(&state.outbound, &row) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the outbound store is unavailable",
+        );
+    };
     let engagement = state
         .external
         .engagements()
@@ -161,6 +171,7 @@ pub(super) async fn outbound_status(
         revoked_at: engagement.and_then(|engagement| engagement.revoked_at),
         approval: approval.approval,
         delivery: delivery.delivery,
+        renewed_as: renewed.map(|row| row.id),
         reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
         approved_at: approval.approved_at,
         delivered_at: delivery.delivered_at,

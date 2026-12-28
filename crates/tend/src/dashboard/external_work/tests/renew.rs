@@ -55,6 +55,21 @@ async fn renewal_shares_one_successor_but_always_requires_a_fresh_decision() {
     .await;
     assert_eq!(row(&renewed).state, State::Sent);
     assert_eq!(row(&first).state, State::Expired);
+    // The original stays expired, but names the one to follow.
+    let status = |receipt: &Value| {
+        format!(
+            "/api/external/outbound/{}/status",
+            receipt["outbound_id"].as_str().unwrap()
+        )
+    };
+    let (_, original) = env.get(&status(&first), TOKEN).await;
+    assert_eq!(original["state"], "expired", "{original}");
+    assert_eq!(original["renewed_as"], renewed["outbound_id"], "{original}");
+    for other in [&renewed, &second] {
+        let (code, other) = env.get(&status(other), TOKEN).await;
+        assert_eq!(code, StatusCode::OK, "{other}");
+        assert!(other.get("renewed_as").is_none(), "{other}");
+    }
     let (status, another) = env.post(&uri(&second), TOKEN, &body).await;
     assert_eq!(status, StatusCode::OK, "{another}");
     assert_eq!(another["engagement"], renewed["engagement"]);
