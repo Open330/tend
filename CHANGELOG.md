@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `tend upgrade` finds a new version on a Homebrew install. Homebrew looks for new versions only once a day by itself, so a release from the last hours was missed, and `tend upgrade` still said `Upgraded to` with the version you already had. It now runs `brew update` first, names the version that is really installed, and says `up to date` when there is nothing to do.
+- `tend upgrade` finds a new version on a Homebrew install. Homebrew looks for new versions only once a day by itself, so a release from the last hours was missed, and `tend upgrade` still said `Upgraded to` with the version you already had. It now runs `brew update` first, names the version that is really installed, and says so when it was already there.
 - `tend doctor` recognises the service of `brew services start tend`. It called it missing and told you to set up a second one with `tend init`.
 
 ## [0.10.95] - 2026-12-28

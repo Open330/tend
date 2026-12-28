@@ -1209,7 +1209,12 @@ fn running_homebrew_service() -> Option<&'static str> {
             systemd_files::legacy_unit_path(),
         ]
     };
-    if ours.iter().flatten().any(|path| path.exists()) {
+    // A link whose target is gone is ours too.
+    if ours
+        .iter()
+        .flatten()
+        .any(|path| path.symlink_metadata().is_ok())
+    {
         return None;
     }
     HOMEBREW_SERVICES.into_iter().find(|name| {

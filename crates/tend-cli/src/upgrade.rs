@@ -300,20 +300,17 @@ verify IPC generation/socket",
     let new_tend = homebrew_bin(exe).unwrap_or_else(|| exe.to_path_buf());
     let installed = version_of(&new_tend);
     // The keg, not the version: a formula revision replaces the binaries of
-    // the same version.
+    // the same version. tendd is restarted either way: it may still run an
+    // earlier build that was installed without a restart.
     let unchanged = new_tend.canonicalize().is_ok_and(|now| now == exe);
-    if unchanged && daemon_is_current(socket).await {
-        let _ = cliclack::outro(format!("up to date (v{})", env!("CARGO_PKG_VERSION")));
-        return Ok(());
-    }
     check_config_with(
         &new_tend,
         config,
         if unchanged {
             "tendd was NOT restarted. Fix the config, then run `tend daemon restart`."
         } else {
-            "brew has installed the new build, but tendd was NOT restarted and keeps running \
-             the previous one. Fix the config, then run `tend daemon restart`."
+            "brew has installed the new build, but tendd was NOT restarted: one that runs \
+             is still the previous one. Fix the config, then run `tend daemon restart`."
         },
     )?;
     finish_with_restart(
@@ -619,14 +616,6 @@ fn version_of(tend: &Path) -> Option<String> {
 /// `0.10.95` out of `tend 0.10.95`.
 fn parse_version(text: &str) -> Option<String> {
     text.split_whitespace().nth(1).map(str::to_owned)
-}
-
-/// Whether a daemon answers and is this build, so that there is nothing to restart.
-async fn daemon_is_current(socket: &Path) -> bool {
-    tend::ipc::Client::new(socket.to_path_buf())
-        .hello(Duration::from_secs(5))
-        .await
-        .is_ok_and(|hello| hello.version_skew().is_none())
 }
 
 fn homebrew_result(installed: Option<&str>, unchanged: bool) -> String {
