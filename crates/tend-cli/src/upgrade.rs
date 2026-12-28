@@ -181,59 +181,7 @@ async fn run_without_repo(args: &Args, socket: &Path, config: Option<&Path>) -> 
     let exe = exe.canonicalize().unwrap_or(exe);
 
     if is_homebrew_managed(&exe) {
-        let _ = cliclack::log::info(format!("channel: homebrew ({})", exe.display()));
-        if args.dry_run {
-            let _ = cliclack::note(
-                "Plan",
-                "brew update
-brew upgrade tend
-check the live config with the new tend (no restart if it fails)
-ask tendd to re-exec itself (service-manager fallback for an older/stopped daemon)
-verify IPC generation/socket",
-            );
-            let _ = cliclack::outro("Dry run — no changes made.");
-            return Ok(());
-        }
-        let before = snapshot_before_upgrade(socket).await;
-        // On its own `brew upgrade` looks for new versions once a day, so for
-        // the first hours of a release it would find nothing to do.
-        let _ = cliclack::log::step("brew update");
-        if let Err(error) = run_streaming(Command::new("brew").arg("update")) {
-            let _ = cliclack::log::warning(format!(
-                "brew update failed ({error}); a newer Tend may be missed"
-            ));
-        }
-        let _ = cliclack::log::step("brew upgrade tend");
-        run_streaming(Command::new("brew").args(["upgrade", "tend"]))
-            .context("brew upgrade tend")?;
-        // brew has already swapped the files; what is left to protect is the
-        // running daemon, which must not be restarted onto this build.
-        let new_tend = homebrew_bin(&exe).unwrap_or_else(|| exe.clone());
-        let installed = version_of(&new_tend);
-        // The keg, not the version: a formula revision replaces the binaries of
-        // the same version.
-        let unchanged = new_tend.canonicalize().is_ok_and(|now| now == exe);
-        if unchanged && daemon_is_current(socket).await {
-            let _ = cliclack::outro(format!("up to date (v{})", env!("CARGO_PKG_VERSION")));
-            return Ok(());
-        }
-        check_config_with(
-            &new_tend,
-            config,
-            if unchanged {
-                "tendd was NOT restarted. Fix the config, then run `tend daemon restart`."
-            } else {
-                "brew has installed the new build, but tendd was NOT restarted and keeps running \
-                 the previous one. Fix the config, then run `tend daemon restart`."
-            },
-        )?;
-        return finish_with_restart(
-            args,
-            socket,
-            &homebrew_result(installed.as_deref(), unchanged),
-            before.as_deref(),
-        )
-        .await;
+        return upgrade_homebrew(args, socket, config, &exe).await;
     }
 
     let triple = release_target_triple(std::env::consts::OS, std::env::consts::ARCH)
@@ -314,6 +262,67 @@ verify IPC generation/socket",
 
     let done = format!("Upgraded to {latest}");
     finish_with_restart(args, socket, &done, before.as_deref()).await
+}
+
+/// The Homebrew channel: brew replaces the files, `exe` among them.
+async fn upgrade_homebrew(
+    args: &Args,
+    socket: &Path,
+    config: Option<&Path>,
+    exe: &Path,
+) -> Result<()> {
+    let _ = cliclack::log::info(format!("channel: homebrew ({})", exe.display()));
+    if args.dry_run {
+        let _ = cliclack::note(
+            "Plan",
+            "brew update
+brew upgrade tend
+check the live config with the new tend (no restart if it fails)
+ask tendd to re-exec itself (service-manager fallback for an older/stopped daemon)
+verify IPC generation/socket",
+        );
+        let _ = cliclack::outro("Dry run — no changes made.");
+        return Ok(());
+    }
+    let before = snapshot_before_upgrade(socket).await;
+    // On its own `brew upgrade` looks for new versions once a day, so for
+    // the first hours of a release it would find nothing to do.
+    let _ = cliclack::log::step("brew update");
+    if let Err(error) = run_streaming(Command::new("brew").arg("update")) {
+        let _ = cliclack::log::warning(format!(
+            "brew update failed ({error}); a newer Tend may be missed"
+        ));
+    }
+    let _ = cliclack::log::step("brew upgrade tend");
+    run_streaming(Command::new("brew").args(["upgrade", "tend"])).context("brew upgrade tend")?;
+    // brew has already swapped the files; what is left to protect is the
+    // running daemon, which must not be restarted onto this build.
+    let new_tend = homebrew_bin(exe).unwrap_or_else(|| exe.to_path_buf());
+    let installed = version_of(&new_tend);
+    // The keg, not the version: a formula revision replaces the binaries of
+    // the same version.
+    let unchanged = new_tend.canonicalize().is_ok_and(|now| now == exe);
+    if unchanged && daemon_is_current(socket).await {
+        let _ = cliclack::outro(format!("up to date (v{})", env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
+    check_config_with(
+        &new_tend,
+        config,
+        if unchanged {
+            "tendd was NOT restarted. Fix the config, then run `tend daemon restart`."
+        } else {
+            "brew has installed the new build, but tendd was NOT restarted and keeps running \
+             the previous one. Fix the config, then run `tend daemon restart`."
+        },
+    )?;
+    finish_with_restart(
+        args,
+        socket,
+        &homebrew_result(installed.as_deref(), unchanged),
+        before.as_deref(),
+    )
+    .await
 }
 
 /// Whether release `latest` is strictly newer than `current` (both `vX.Y.Z`).
