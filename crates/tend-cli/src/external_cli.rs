@@ -352,34 +352,42 @@ pub async fn run(args: Args, cfg: &Config, client: &Client) -> Result<()> {
     run_with_caller(args, cfg, client, || caller_in_ancestry(std::process::id())).await
 }
 
+/// --socket can point at a different daemon. Require the CLI's own ancestry
+/// too, then let tendd check the socket peer and tracked panes.
+async fn require_local_person(
+    client: &Client,
+    caller: impl FnOnce() -> Option<Caller>,
+) -> Result<()> {
+    if caller() != Some(Caller::Person) {
+        bail!("only the person at a local terminal can do this. Use the dashboard");
+    }
+    let response = client
+        .call(&serde_json::json!({"protocol":tend::PROTOCOL_VERSION,"kind":"external_owner_check"}))
+        .await
+        .context("could not check the local caller with tendd; use the dashboard")?;
+    if response["ok"] != true || response["external_owner"] != true {
+        bail!(
+            "{}",
+            response["error"]
+                .as_str()
+                .unwrap_or("tendd did not verify a local person; use the dashboard")
+        );
+    }
+    Ok(())
+}
+
 async fn run_with_caller(
     args: Args,
     cfg: &Config,
     client: &Client,
     caller: impl FnOnce() -> Option<Caller>,
 ) -> Result<()> {
-    // --socket can point at a different daemon. Require the CLI's own
-    // ancestry too, then let tendd check the socket peer and tracked panes.
     // Check before even previewing a card or reading an external reply.
     if matches!(
         args.action,
         ExternalCmd::ApproveSend { .. } | ExternalCmd::Renew { .. } | ExternalCmd::Result { .. }
     ) {
-        if caller() != Some(Caller::Person) {
-            bail!("only the person at a local terminal can do this. Use the dashboard");
-        }
-        let response = client
-            .call(&serde_json::json!({"protocol":tend::PROTOCOL_VERSION,"kind":"external_owner_check"}))
-            .await
-            .context("could not check the local caller with tendd; use the dashboard")?;
-        if response["ok"] != true || response["external_owner"] != true {
-            bail!(
-                "{}",
-                response["error"]
-                    .as_str()
-                    .unwrap_or("tendd did not verify a local person; use the dashboard")
-            );
-        }
+        require_local_person(client, caller).await?;
     }
 
     match args.action {
