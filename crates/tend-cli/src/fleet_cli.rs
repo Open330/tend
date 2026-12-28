@@ -659,16 +659,25 @@ async fn execute_simple(client: &Client, host: &str, operation: FleetOperation) 
 
 /// The pane `query` names on `host`. The list it is looked up in is read again
 /// before it counts as missing: a pane opened since the last refresh is not
-/// in it, nor is one whose tmux was too slow to answer that refresh.
+/// in it, nor is one whose tmux was too slow to answer that refresh. An exact
+/// key is not looked for again: it may name a pane of a server that is gone,
+/// and one started since reuses the ids.
 pub(crate) async fn resolve_pane(client: &Client, host: &str, query: &str) -> Result<PaneKey> {
     if let Some(key) = find_pane(client, host, query).await? {
         return Ok(key);
+    }
+    if is_exact(query) {
+        bail!("exact pane key is stale or absent on host '{host}'; list its panes again for the current one");
     }
     let reread = client.fleet_execute(host, &FleetOperation::Refresh).await;
     if let Some(key) = find_pane(client, host, query).await? {
         return Ok(key);
     }
     match reread {
+        // A host that is not connected accepts a refresh and reads nothing.
+        Ok(_) if !is_connected(client, host).await => bail!(
+            "pane '{query}' was not found on host '{host}', which is not connected now: see `tend fleet status`"
+        ),
         Ok(_) => bail!(
             "pane '{query}' was not found on host '{host}'. If it is open, its tmux may be too slow to answer: try again"
         ),
@@ -678,9 +687,25 @@ pub(crate) async fn resolve_pane(client: &Client, host: &str, query: &str) -> Re
     }
 }
 
+fn is_exact(query: &str) -> bool {
+    query.trim_start().starts_with('{')
+}
+
+async fn is_connected(client: &Client, host: &str) -> bool {
+    client.fleet_snapshot(None).await.is_ok_and(|fleet| {
+        fleet.hosts.iter().any(|known| {
+            known.alias == host
+                && matches!(
+                    known.state,
+                    FleetHostState::Online | FleetHostState::Degraded
+                )
+        })
+    })
+}
+
 async fn find_pane(client: &Client, host: &str, query: &str) -> Result<Option<PaneKey>> {
     let records = pane_records(client, host).await?;
-    if query.trim_start().starts_with('{') {
+    if is_exact(query) {
         let exact: PaneKey = serde_json::from_str(query).context("decoding exact PaneKey JSON")?;
         return Ok(records
             .iter()
@@ -2080,9 +2105,16 @@ mod tests {
         // In the list now, so nothing is read again.
         let exact = serde_json::to_string(&key).unwrap();
         assert_eq!(resolve_pane(&client, "dev", &exact).await.unwrap(), key);
+        let stale = exact.replace("%1", "%8");
+        let stale = resolve_pane(&client, "dev", &stale).await.unwrap_err();
+        assert!(stale.to_string().contains("stale or absent"), "{stale}");
         let missing = resolve_pane(&client, "dev", "%9").await.unwrap_err();
         assert!(missing.to_string().contains("try again"), "{missing}");
-        assert_eq!(answering.await.unwrap(), 2);
+        assert_eq!(
+            answering.await.unwrap(),
+            2,
+            "one for each pane id not in the list"
+        );
         let _ = shutdown.send(());
         let _ = server.await;
     }
