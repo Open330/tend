@@ -57,7 +57,7 @@ pub(super) async fn renew(cfg: &Config, id: &str, confirm: Option<&str>) -> Resu
             "recipient":row["participant_name"], "engagement":row["engagement_id"],
             "workspace":row["workspace_id"], "work":row["work_id"], "assignment":row["payload"]
         });
-        println!("Renew expired assignment {id}\n{}\nThis reopens the engagement and requests a fresh approval. Only with explicit owner authorization, run:\ntend external renew {id} --confirm {id}", quoted(&serde_json::to_string_pretty(&scope)?));
+        println!("Renew expired assignment {id}\n{}\nThis reopens the engagement and requests a fresh approval. To confirm from your own local terminal, run:\ntend external renew {id} --confirm {id}", quoted(&serde_json::to_string_pretty(&scope)?));
         return Ok(());
     }
     // A repeated confirmation can retrieve the successor even after renewal
@@ -176,7 +176,7 @@ pub(super) async fn run(cfg: &Config, id: &str, confirm: Option<&str>) -> Result
     let queue = call(cfg, Method::GET, &path, None).await?;
     let body = preview(&queue, &row, card)?;
     if confirm.is_none() {
-        println!("Pending approval for {id}\n{}\nOnly with explicit owner authorization, run:\ntend external approve-send {id} --confirm {card}", quoted(body));
+        println!("Pending approval for {id}\n{}\nTo confirm from your own local terminal, run:\ntend external approve-send {id} --confirm {card}", quoted(body));
         return Ok(());
     }
     let submission = Uuid::new_v4().to_string();
@@ -223,7 +223,11 @@ mod tests {
         assert!(renewal_confirmed(ID, Some(CARD)).is_err());
         assert!(renewal_confirmed(ID, Some(ID)).unwrap());
         assert!(renewal_confirmed("../", Some("../")).is_err());
-        assert_eq!(delivery(&json!({"renewable":true})), "  renewable");
+        assert_eq!(
+            delivery(&json!({"state":"expired","renewable":true})),
+            "  renewable"
+        );
+        assert_eq!(delivery(&json!({"state":"sent","renewable":true})), "");
     }
 
     #[test]
@@ -300,5 +304,176 @@ mod tests {
         row["reply_read"] = json!(true);
         assert_eq!(delivery(&row), "  mailbox: completed  reply read");
         assert_eq!(quoted("ok\n\u{1b}[2J"), "| ok\n| \\x1b[2J");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod owner_tests {
+    use super::*;
+    use crate::external_cli::{run_with_caller, Args, Caller, Client, ExternalCmd};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    const ID: &str = "xo_00000000000000000000000000000000";
+    const CARD: &str = "xdispatch-17cec66e-d781-492b-a495-7e1bef44b0bf-x";
+
+    // A local dashboard fixture that records exactly one valid approval and
+    // then reports delivery. It cannot reach a real daemon or participant.
+    async fn dashboard(listener: tokio::net::TcpListener) {
+        let mut sent = false;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let path = request.split_whitespace().nth(1).unwrap();
+            let response = if path == "/api/external/outbound" {
+                json!({"outbound":[{"id":ID,"workspace_id":"w","work_id":"task","approval_request_id":CARD,
+                    "state":if sent {"sent"} else {"awaiting_approval"}, "request_id":sent.then_some("mailbox")}]})
+            } else if path.starts_with("/api/decisions?") {
+                json!({"hosts":[{"local":true,"control":true,"queue":{"items":[{
+                    "kind":"human_request","action":"approval","request_id":CARD,"external":true,
+                    "group":"external","from_session_id":collaboration::EXTERNAL_OUTBOUND_SESSION,
+                    "workspace_id":"w","work_id":"task","generation":0,"body":"Send this?"
+                }]}}]})
+            } else {
+                assert_eq!(path,format!("/api/decisions/requests/{CARD}"));
+                assert!(!sent);
+                let mut bytes = vec![0; len];
+                stream.read_exact(&mut bytes).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["approval"], "approved");
+                sent = true;
+                json!({"request_id":CARD,"receipt":{"state":"recorded","submission":body["submission"]}})
+            }.to_string();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn external_owner_local_guard_applies_even_with_an_untrusted_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(dir.path().join("absent.sock"));
+        for caller in [
+            Some(Caller::Agent),
+            Some(Caller::PersonOverSsh),
+            Some(Caller::SshNoTerminal),
+            None,
+        ] {
+            for action in [
+                ExternalCmd::ApproveSend {
+                    outbound_id: ID.into(),
+                    confirm: Some(CARD.into()),
+                },
+                ExternalCmd::Renew {
+                    outbound_id: ID.into(),
+                    confirm: Some(ID.into()),
+                },
+                ExternalCmd::Result {
+                    outbound_id: ID.into(),
+                },
+            ] {
+                let err = run_with_caller(Args { action }, &Config::default(), &client, || caller)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("only the person"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_owner_missing_verdict_never_reaches_http() {
+        for action in [
+            ExternalCmd::ApproveSend {
+                outbound_id: ID.into(),
+                confirm: None,
+            },
+            ExternalCmd::Renew {
+                outbound_id: ID.into(),
+                confirm: Some(ID.into()),
+            },
+            ExternalCmd::Result {
+                outbound_id: ID.into(),
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("test.sock");
+            let daemon = crate::collaboration_output::mock_collaboration_responses(
+                &socket,
+                vec![(
+                    json!({"/kind":"external_owner_check","/protocol":tend::PROTOCOL_VERSION}),
+                    json!({"ok":true}),
+                )],
+            );
+            let err = run_with_caller(
+                Args { action },
+                &Config::default(),
+                &Client::new(socket),
+                || Some(Caller::Person),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("did not verify"), "{err}");
+            daemon.await.unwrap();
+        }
+    }
+
+    async fn approval(person: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let verdict = if person {
+            json!({"ok":true,"external_owner":true})
+        } else {
+            json!({"ok":false,"error":"only the person"})
+        };
+        let daemon = crate::collaboration_output::mock_collaboration_responses(
+            &socket,
+            vec![(
+                json!({"/kind":"external_owner_check","/protocol":tend::PROTOCOL_VERSION}),
+                verdict,
+            )],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        let client = Client::new(socket);
+        cfg.dashboard.bind = Some(listener.local_addr().unwrap().to_string());
+        cfg.dashboard.token = Some("test-only".into());
+        let server = tokio::spawn(dashboard(listener));
+        let args = Args {
+            action: ExternalCmd::ApproveSend {
+                outbound_id: ID.into(),
+                confirm: Some(CARD.into()),
+            },
+        };
+        let result = run_with_caller(args, &cfg, &client, || Some(Caller::Person)).await;
+        server.abort();
+        if person {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("only the person"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), daemon)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_owner_agent_cannot_approve() {
+        approval(false).await;
+    }
+    #[tokio::test]
+    async fn external_owner_person_can_approve() {
+        approval(true).await;
     }
 }

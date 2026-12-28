@@ -196,6 +196,8 @@ pub(super) enum RequestBody {
     HomeOutside {
         request: collaboration::outside::Change,
     },
+    /// Check the live local CLI caller before it uses the dashboard credential.
+    ExternalOwnerCheck,
     DecisionOutside {
         action: collaboration::outside::OnHost,
     },
@@ -2096,6 +2098,9 @@ pub struct Response {
     /// snapshot, or a restore plan — passed through untouched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mux_snapshot: Option<serde_json::Value>,
+    /// Positive caller check for this invocation only. Never a bearer credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_owner: Option<bool>,
     /// `trusted_hubs_local_v1`: `{hubs, code_path}` (public data only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_hubs: Option<serde_json::Value>,
@@ -2248,6 +2253,7 @@ impl Response {
             task_start_error: None,
             work_hold: None,
             mux_snapshot: None,
+            external_owner: None,
             trusted_hubs: None,
             mux_snapshot_operation: None,
             work_compose: None,

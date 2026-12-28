@@ -487,6 +487,39 @@ async fn wait_for_socket(sock: &Path) {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn external_owner_check_uses_the_socket_peer_not_a_declared_identity() {
+    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("owner.sock");
+    let server = Server::new(socket.clone(), Store::shared());
+    let (stop, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let response = Client::new(socket)
+        .call(&serde_json::json!({
+            "kind":"external_owner_check", "protocol":PROTOCOL_VERSION,
+            "external_owner":true, "caller":"person"
+        }))
+        .await
+        .unwrap();
+    let person = caller_in_ancestry(std::process::id()) == Some(Caller::Person);
+    assert_eq!(response["ok"], person, "{response}");
+    assert_eq!(response["external_owner"] == true, person, "{response}");
+    if !person {
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("only the person"),
+            "{response}"
+        );
+    }
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// Raw single-line request/response on a fresh connection. Bypasses
 /// `Client::call`'s built-in `hello` handshake so tests can exercise
 /// the legacy strict-match path and the negotiated downgrade path

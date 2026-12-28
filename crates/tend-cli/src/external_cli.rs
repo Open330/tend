@@ -16,7 +16,11 @@
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::time::Duration;
-use tend::config::Config;
+use tend::{
+    adapters::proc_ancestry::{caller_in_ancestry, Caller},
+    config::Config,
+    ipc::Client,
+};
 
 mod approve_send;
 
@@ -133,7 +137,7 @@ enum ExternalCmd {
         #[arg(long)]
         brief: Option<String>,
     },
-    /// Preview one pending local send. Only confirm with explicit owner authorization.
+    /// Preview one pending local send. Confirm from your own local terminal.
     ApproveSend {
         /// Exact xo_… ID from tend external outbound.
         outbound_id: String,
@@ -332,7 +336,40 @@ fn when(unix: i64) -> String {
         .unwrap_or_else(|| unix.to_string())
 }
 
-pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path>) -> Result<()> {
+pub async fn run(args: Args, cfg: &Config, client: &Client) -> Result<()> {
+    run_with_caller(args, cfg, client, || caller_in_ancestry(std::process::id())).await
+}
+
+async fn run_with_caller(
+    args: Args,
+    cfg: &Config,
+    client: &Client,
+    caller: impl FnOnce() -> Option<Caller>,
+) -> Result<()> {
+    // --socket can point at a different daemon. Require the CLI's own
+    // ancestry too, then let tendd check the socket peer and tracked panes.
+    // Check before even previewing a card or reading an external reply.
+    if matches!(
+        args.action,
+        ExternalCmd::ApproveSend { .. } | ExternalCmd::Renew { .. } | ExternalCmd::Result { .. }
+    ) {
+        if caller() != Some(Caller::Person) {
+            bail!("only the person at a local terminal can do this. Use the dashboard");
+        }
+        let response = client
+            .call(&serde_json::json!({"protocol":tend::PROTOCOL_VERSION,"kind":"external_owner_check"}))
+            .await
+            .context("could not check the local caller with tendd; use the dashboard")?;
+        if response["ok"] != true || response["external_owner"] != true {
+            bail!(
+                "{}",
+                response["error"]
+                    .as_str()
+                    .unwrap_or("tendd did not verify a local person; use the dashboard")
+            );
+        }
+    }
+
     match args.action {
         ExternalCmd::List => list(cfg).await,
         ExternalCmd::Approve {
@@ -526,7 +563,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
 
 /// A sent assignment may still be waiting in the participant's mailbox.
 fn delivery(row: &Value) -> String {
-    if row["renewable"] == true {
+    if row["renewable"] == true && matches!(send_status(row), "expired" | "refused") {
         return "  renewable".to_owned();
     }
     if send_status(row) != "sent" {
