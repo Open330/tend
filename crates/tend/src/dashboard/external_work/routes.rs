@@ -159,14 +159,20 @@ async fn outbound(State(state): State<AppState>) -> Response {
     match read {
         Ok((rows, charged, mut findings)) => {
             // `unasked`: it went out under the participant's standing text
-            // setting. `ask_findings`: what the text check found when that
+            // setting. A row is charged before it is sent, so that alone does
+            // not say so. `ask_findings`: what the text check found when that
             // setting was on and the owner was asked instead (kinds only).
             let rows: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|row| {
                     let mut value = json!(row);
                     value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
-                    if charged.contains(&row.id) {
+                    let sent = row.state == super::store::State::Sent
+                        && row
+                            .request_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty());
+                    if sent && charged.contains(&row.id) {
                         value["unasked"] = json!(true);
                     }
                     value

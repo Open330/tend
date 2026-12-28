@@ -167,10 +167,11 @@ export function assignmentInputs(repo = "", files = "") {
 /// Where a request stands, for a row of `GET /api/external/outbound` or the
 /// answer to a new one. "Sent" needs the mailbox request it became, and
 /// "waiting for you" the card you can answer; without them the relay still
-/// has work to do and nothing went out.
+/// has work to do and nothing went out. A blank id is a missing one.
 export function sendStatus({ state, request_id: sent, approval_request_id: card } = {}) {
-  if (state === "sent") return sent ? "sent" : "queued";
-  if (state === "awaiting_approval") return card ? "awaiting_approval" : "queued";
+  const present = (id) => typeof id === "string" && id.trim() !== "";
+  if (state === "sent") return present(sent) ? "sent" : "queued";
+  if (state === "awaiting_approval") return present(card) ? "awaiting_approval" : "queued";
   return ["declined", "expired", "refused"].includes(state) ? state : "queued";
 }
 
