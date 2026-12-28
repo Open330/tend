@@ -1198,7 +1198,20 @@ fn check_service_manager() -> CheckResult {
 /// it would only fight over the socket. Homebrew 7 renamed them.
 const HOMEBREW_SERVICES: [&str; 3] = ["sh.brew.tend", "homebrew.tend", "homebrew.mxcl.tend"];
 
+/// The Homebrew service whose tendd runs now, on a host without a service of
+/// ours: one that is installed and broken stays a fault.
 fn running_homebrew_service() -> Option<&'static str> {
+    let ours = if cfg!(target_os = "macos") {
+        [launchd::default_unit_path(), None]
+    } else {
+        [
+            systemd_files::default_unit_path(),
+            systemd_files::legacy_unit_path(),
+        ]
+    };
+    if ours.iter().flatten().any(|path| path.exists()) {
+        return None;
+    }
     HOMEBREW_SERVICES.into_iter().find(|name| {
         let mut command = if cfg!(target_os = "macos") {
             let mut command = Command::new("launchctl");
@@ -1206,11 +1219,20 @@ fn running_homebrew_service() -> Option<&'static str> {
             command
         } else {
             let mut command = Command::new("systemctl");
-            command.args(["--user", "is-active", name]);
+            command.args(["--user", "show", name, "-p", "SubState"]);
             command
         };
-        command.output().is_ok_and(|out| out.status.success())
+        command
+            .output()
+            .is_ok_and(|out| service_runs(&String::from_utf8_lossy(&out.stdout)))
     })
+}
+
+/// Whether `launchctl print` or `systemctl show -p SubState` tells of a live
+/// process, not of a service that is only known or waits to be started again.
+fn service_runs(text: &str) -> bool {
+    text.lines()
+        .any(|line| matches!(line.trim(), "state = running" | "SubState=running"))
 }
 
 /// `found`, unless it is a fault that Homebrew's own service makes moot.
@@ -2431,6 +2453,20 @@ mod tests {
             panic!("a healthy service of ours stays the answer");
         };
         assert_eq!(own, "own");
+    }
+
+    #[test]
+    fn a_service_that_is_only_loaded_does_not_run() {
+        assert!(service_runs(
+            "gui/501/sh.brew.tend = {\n\tstate = running\n\tpid = 7\n}"
+        ));
+        assert!(!service_runs(
+            "gui/501/sh.brew.tend = {\n\tstate = spawn scheduled\n}"
+        ));
+        assert!(service_runs("SubState=running\n"));
+        assert!(!service_runs("SubState=exited\n"));
+        assert!(!service_runs("SubState=auto-restart\n"));
+        assert!(!service_runs(""));
     }
 
     /// A shell rc autostart is the supported setup without systemd.

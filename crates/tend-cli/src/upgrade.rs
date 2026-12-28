@@ -208,9 +208,11 @@ verify IPC generation/socket",
             .context("brew upgrade tend")?;
         // brew has already swapped the files; what is left to protect is the
         // running daemon, which must not be restarted onto this build.
-        let new_tend = homebrew_bin(&exe).unwrap_or(exe);
+        let new_tend = homebrew_bin(&exe).unwrap_or_else(|| exe.clone());
         let installed = version_of(&new_tend);
-        let unchanged = installed.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        // The keg, not the version: a formula revision replaces the binaries of
+        // the same version.
+        let unchanged = new_tend.canonicalize().is_ok_and(|now| now == exe);
         if unchanged && daemon_is_current(socket).await {
             let _ = cliclack::outro(format!("up to date (v{})", env!("CARGO_PKG_VERSION")));
             return Ok(());
@@ -218,8 +220,12 @@ verify IPC generation/socket",
         check_config_with(
             &new_tend,
             config,
-            "brew has installed the new build, but tendd was NOT restarted and keeps \
-             running the previous one. Fix the config, then run `tend daemon restart`.",
+            if unchanged {
+                "tendd was NOT restarted. Fix the config, then run `tend daemon restart`."
+            } else {
+                "brew has installed the new build, but tendd was NOT restarted and keeps running \
+                 the previous one. Fix the config, then run `tend daemon restart`."
+            },
         )?;
         return finish_with_restart(
             args,
