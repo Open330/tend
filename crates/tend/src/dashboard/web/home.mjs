@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, expiringApprovals, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, unannouncedExpiries, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -429,6 +429,69 @@ function externalSection(external) {
     }
   }
   return box;
+}
+
+/// Approvals about to expire, atop Your turn: a notice only, the card itself
+/// decides. The box and its live region outlive each render, and a timer
+/// keeps the time left right while a composer holds the board still.
+const approvalExpiry = { box: null, live: null, ticker: null, speak: null, announced: new Set() };
+const EXPIRY_TICK_MS = 15_000;
+
+function approvalExpiryBox() {
+  const own = approvalExpiry;
+  if (!own.box) {
+    own.box = el("div", "approval-expiry");
+    own.box.setAttribute("role", "group");
+    own.box.setAttribute("aria-label", S.approvalExpiryTitle);
+    own.live = el("p", "approval-expiry-live");
+    own.live.setAttribute("role", "status");
+    own.live.setAttribute("aria-live", "polite");
+    $("board").append(own.live);
+    own.ticker = setInterval(updateApprovalExpiry, EXPIRY_TICK_MS);
+  }
+  updateApprovalExpiry();
+  return own.box;
+}
+
+function updateApprovalExpiry() {
+  const own = approvalExpiry;
+  // Only an operator's own board lists these; a paired device never has one.
+  const operator = !state.lost && !state.readOnly && Boolean(state.data.server) && canMarkReviewed();
+  const rows = operator ? expiringApprovals(state.data.server.external, Date.now()) : [];
+  if (!rows.length) return clearApprovalExpiry();
+  const said = (row) => (row.stage === "expired" ? S.approvalExpired : S.approvalExpiresIn(row.stage, row.hours, row.minutes));
+  const at = (row) => new Date(row.at).toLocaleString(LANG, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  own.box.hidden = false;
+  own.box.replaceChildren(el("div", "project", S.approvalExpiryTitle), ...rows.map((row) => {
+    const line = el("div", `approval-expiry-row ${row.stage}`);
+    const head = el("div", "approval-expiry-when");
+    const time = el("time", null, at(row));
+    time.dateTime = new Date(row.at).toISOString();
+    head.append(el("strong", null, said(row)), time);
+    line.append(head, el("div", null, `@${row.recipient}: ${row.summary}`));
+    if (row.stage === "expired") line.append(el("div", "approval-expiry-renew", S.approvalRenew(row.recipient)));
+    return line;
+  }));
+  // Announced only where it can be heard: Home, in a visible tab.
+  if (state.route !== "home" || document.hidden) return;
+  const fresh = unannouncedExpiries(rows, own.announced);
+  if (!fresh.length) return;
+  const [first] = fresh;
+  const words = [S.approvalExpiryAnnounce(first.recipient, said(first), at(first)),
+    first.stage === "expired" ? S.approvalRenew(first.recipient) : "",
+    fresh.length > 1 ? S.approvalExpiryMore(fresh.length - 1) : ""].filter(Boolean).join(" ");
+  // A live region is read when it changes, not when it is added.
+  clearTimeout(own.speak);
+  own.speak = setTimeout(() => { own.live.textContent = words; }, 100);
+}
+
+function clearApprovalExpiry() {
+  const own = approvalExpiry;
+  clearTimeout(own.speak);
+  if (!own.box) return;
+  own.box.hidden = true;
+  own.box.replaceChildren();
+  own.live.textContent = "";
 }
 
 function el(tag, className, text) {
@@ -1588,6 +1651,7 @@ function renderLane(lane, data) {
     body.append(line);
   }
   if (lane === "needsYou") {
+    body.append(approvalExpiryBox());
     if (state.board?.turnTargeting) {
       const scope = el("div", "turn-filters");
       const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
@@ -3976,9 +4040,10 @@ function lostAccess(error) {
 function dropPrivate() {
   state.generation += 1;
   state.accessEpoch += 1;
+  clearApprovalExpiry();
   state.evidence.clear();
   evidenceBoxes.clear();
-  unfiltered = { key: null, generation: null, decisions: [] };
+  unfiltered ={ key: null, generation: null, decisions: [] };
   state.turnBatch = null;
   state.lost = true;
   state.drafts.clear();

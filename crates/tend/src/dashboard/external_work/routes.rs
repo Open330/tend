@@ -5,6 +5,7 @@
 //! | --- | --- |
 //! | `POST /api/external/assignments` | propose an assignment (`tend external assign`) |
 //! | `GET /api/external/outbound` | recent outbound rows and inbound messages |
+//! | `GET /api/external/outbound/{id}/status` | where one outbound row stands ([`status`]) |
 use super::{Payload, Relay};
 use crate::dashboard::server::AppState;
 use axum::{
@@ -18,6 +19,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+mod status;
+
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
@@ -29,6 +32,10 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             post(assign).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/external/outbound", get(outbound))
+        .route(
+            "/api/external/outbound/{id}/status",
+            get(status::outbound_status),
+        )
 }
 
 #[derive(Deserialize)]
