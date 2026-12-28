@@ -10,7 +10,7 @@ use crate::collaboration::{
     self, ApprovalCredential, ApprovalDecision, CollaborationError, CollaborationRequest,
     CollaborationStore, Participant, RequestStatus, DISPATCH_AFTER_DEADLINE_EVIDENCE,
 };
-use crate::dashboard::external_work::store::{Row, State as RowState, Store};
+use crate::dashboard::external_work::store::{Row, State as RowState};
 use crate::dashboard::external_work::{
     assignment_request, relay_console, Payload, SendFailure, OUTBOUND_SESSION,
 };
@@ -109,33 +109,26 @@ pub(super) async fn outbound_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let unavailable = || {
-        error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the outbound store is unavailable",
-        )
-    };
-    let not_found = || {
-        error(
-            StatusCode::NOT_FOUND,
-            "no such outbound request; it never existed or is no longer on record",
-        )
-    };
-    let row = match state.outbound.get(&id) {
-        // An inbound message shares the table, and was never sent.
-        Ok(Some(row)) if matches!(row.payload, Payload::Message { .. }) => return not_found(),
+    let row = match state.outbound.send_checked(&id) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return match stored_unreadable(&state.outbound, &id) {
-                Ok(false) => not_found(),
-                Ok(true) => error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "this outbound request is on record but cannot be read",
-                ),
-                Err(_) => unavailable(),
-            }
+            return error(
+                StatusCode::NOT_FOUND,
+                "no such outbound request; it never existed or is no longer on record",
+            )
         }
-        Err(_) => return unavailable(),
+        Err(failure) if failure.kind() == std::io::ErrorKind::InvalidData => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this outbound request is on record but cannot be read",
+            )
+        }
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the outbound store is unavailable",
+            )
+        }
     };
     let expires_at = state
         .external
@@ -171,24 +164,6 @@ pub(super) async fn outbound_status(
         replied_at: delivery.replied_at,
     })
     .into_response()
-}
-
-/// Whether `id` is on record with a payload that does not decode, which
-/// [`Store::get`] answers like an id that is not there. Asked only on a miss.
-fn stored_unreadable(store: &Store, id: &str) -> std::io::Result<bool> {
-    for state in [
-        RowState::AwaitingApproval,
-        RowState::Sent,
-        RowState::Declined,
-        RowState::Expired,
-        RowState::Refused,
-    ] {
-        let (_, undecodable) = store.in_state_checked(state)?;
-        if undecodable.iter().any(|row| row.id == id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 async fn approval(mailbox: &CollaborationStore, row: &Row) -> ApprovalEvidence {
@@ -799,15 +774,43 @@ mod tests {
         env.state.outbound.insert(&message).unwrap();
         let (code, _) = read_as(&env.state, "xi_message", TOKEN).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
+        env.state.outbound.corrupt_payload_for_test("xi_message");
+        let (code, _) = read_as(&env.state, "xi_message", TOKEN).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
 
         env.state.outbound.corrupt_payload_for_test(&id);
         let (code, body) = read_as(&env.state, &id, TOKEN).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert!(text(&body["error"]).contains("on record"), "{body}");
+        // Every other reader still leaves such a row out.
+        assert!(env.state.outbound.get(&id).unwrap().is_none());
+        let (code, _) = read_as(&env.state, "xo_missing", TOKEN).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
 
+        // A failed read is never taken for a missing row.
         env.state.outbound.break_outbound_for_test();
-        let (code, _) = read_as(&env.state, &id, TOKEN).await;
-        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        for id in [id.as_str(), "xo_missing"] {
+            let (code, body) = read_as(&env.state, id, TOKEN).await;
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(text(&body["error"]).contains("unavailable"), "{body}");
+        }
+    }
+
+    /// A payload stored as a blob fails any read that touches its row, so a
+    /// lookup that succeeds beside one read only its own id.
+    #[tokio::test]
+    async fn a_lookup_reads_no_other_row() {
+        let env = env().await;
+        let (id, _) = env.assign().await;
+        let (damaged, _) = env.assign().await;
+        env.state.outbound.execute_for_test(&format!(
+            "UPDATE outbound SET payload = X'00' WHERE id = '{damaged}'"
+        ));
+        let (code, body) = read_as(&env.state, "xo_missing", TOKEN).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(env.status(&id).await["id"], id.as_str());
+        let (code, body) = read_as(&env.state, &damaged, TOKEN).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     }
 
     #[tokio::test]
