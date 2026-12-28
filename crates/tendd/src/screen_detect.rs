@@ -59,6 +59,10 @@ use crate::synthetic::{self, SyntheticState};
 /// bounds regex work.
 const CAPTURE_TAIL_LINES: usize = 40;
 
+/// How many lines a Claude question with choices may take: its header is
+/// above all of them, and only the question reader looks this far.
+const CLAUDE_QUESTION_LINES: usize = 200;
+
 // Selection marker only: hook-owned Claude rows use the strict composer
 // predicate, never synthetic manifest state or inferred attention.
 static CLAUDE_WAIT_RECOVERY: std::sync::LazyLock<AgentManifest> = std::sync::LazyLock::new(|| {
@@ -178,9 +182,14 @@ fn classify_capture(manifest: &AgentManifest, raw: &str) -> Option<Observation> 
             question: None,
         });
     }
-    let state = manifest.classify(&prepared)?;
-    let question = (state == ScreenState::Blocked && kind == Some(AgentKind::ClaudeCode))
-        .then(|| tend::screen::claude_question(&prepared))
+    let claude = kind == Some(AgentKind::ClaudeCode);
+    let tall = || tend::screen::prepare_capture(raw, CLAUDE_QUESTION_LINES);
+    let state = manifest.classify(&prepared).or_else(|| {
+        (claude && tend::screen::claude_asks_on_a_tall_screen(&tall()))
+            .then_some(ScreenState::Blocked)
+    })?;
+    let question = (state == ScreenState::Blocked && claude)
+        .then(|| tend::screen::claude_question(&tall()))
         .flatten();
     Some(Observation {
         state,
@@ -1209,6 +1218,25 @@ mod tests {
             assert_eq!(det.run_tick().await, 1);
             assert_eq!(row().await.state, held);
         }
+    }
+
+    /// Its header is above the lines the rules read.
+    #[tokio::test]
+    async fn a_tall_claude_dialog_waits_with_its_question() {
+        let more = "       more about this choice\n".repeat(60);
+        let screen = format!("────────\n  Ask · Topic\n\n  Which database?\n\n  ❯ 1. One\n{more}    2. Two\n{more}\n  enter to select · esc to cancel\n");
+        let captures = Arc::new(Mutex::new(HashMap::from([("%1".into(), screen)])));
+        let backend: SharedBackend =
+            Arc::new(FakeBackend::tmux(vec![pane("%1", "claude")], captures));
+        let store = Store::shared();
+        let mut det = detector(vec![backend], store.clone());
+        assert_eq!(det.run_tick().await, 1);
+        let row = store.by_pane("%1").await.remove(0);
+        assert_eq!(row.state, AgentState::WaitingInput);
+        assert_eq!(
+            row.last_notification.as_deref(),
+            Some("Claude asks: Which database?")
+        );
     }
 
     /// A Claude started by hand has no hooks: its row says what the dialog on

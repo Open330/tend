@@ -62,8 +62,50 @@ pub fn claude_question(text: &str) -> Option<String> {
     asked(text).map(|question| format!("{SCREEN_QUESTION}{question}"))
 }
 
+/// Whether a prepared Claude capture ends in a question with choices, however
+/// tall. The rules in `agents/claude.toml` read a bounded number of lines, so
+/// the header of a question with long choices is out of their reach. This
+/// needs all of it: the edge and header, the choices with the cursor on one,
+/// and the hint as the last thing on the screen.
+#[must_use]
+pub fn claude_asks_on_a_tall_screen(text: &str) -> bool {
+    static HINT: OnceLock<Regex> = OnceLock::new();
+    static CURSOR: OnceLock<Regex> = OnceLock::new();
+    let hint = HINT.get_or_init(|| {
+        Regex::new(r"(?m)(?:^|·)[ \t]*[Ee]sc\s+to\s+cancel\s*\z").expect("static regex is valid")
+    });
+    let cursor = CURSOR.get_or_init(|| {
+        Regex::new(r"^[ \t]*[❯›>][ \t]*(?:[0-9]{1,2}\.[ \t]|(?:Next|Submit)[ \t]*$)")
+            .expect("static regex is valid")
+    });
+    if !hint.is_match(text) {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    dialog(&lines).is_some_and(|dialog| {
+        dialog.asks
+            && lines[dialog.answers..]
+                .iter()
+                .any(|line| cursor.is_match(line))
+    })
+}
+
+/// A dialog as read from the screen.
+struct Dialog {
+    /// Its question under a header, not a permission, a plan or the last step.
+    asks: bool,
+    /// The line of its first answer.
+    answers: usize,
+    /// What it asks, when that may be passed on.
+    question: Option<String>,
+}
+
 fn asked(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
+    dialog(&lines)?.question
+}
+
+fn dialog(lines: &[&str]) -> Option<Dialog> {
     // A plan's own numbered steps come before the answers, so the last list
     // that starts at 1 and goes on to 2 in the same column wins.
     let (at, first, second) = (0..lines.len()).rev().find_map(|at| {
@@ -74,8 +116,13 @@ fn asked(text: &str) -> Option<String> {
         let (next, number, second) = lines[at + 1..].iter().find_map(|line| answer(line))?;
         (next == column && number == "2").then_some((at, first, second))
     })?;
+    let fixed = |question: &str| Dialog {
+        asks: false,
+        answers: at,
+        question: Some(question.to_owned()),
+    };
     if first == "Submit answers" && second == "Cancel" {
-        return Some(SUBMIT.into());
+        return Some(fixed(SUBMIT));
     }
 
     // The paragraph above the answers, and the line above that. A narrow
@@ -119,12 +166,12 @@ fn asked(text: &str) -> Option<String> {
     }
     if !asks {
         if question.ends_with("Would you like to proceed?") {
-            return Some(PLAN.into());
+            return Some(fixed(PLAN));
         }
         return PERMISSIONS
             .iter()
             .find(|(start, _)| question.starts_with(start))
-            .map(|(_, says)| (*says).to_owned());
+            .map(|(_, says)| fixed(says));
     }
     // An external row's id is hidden from paired devices by its shape, which
     // a wrapped line breaks and joining it back does not restore.
@@ -132,7 +179,11 @@ fn asked(text: &str) -> Option<String> {
         .iter()
         .any(|gap| crate::collaboration::stale_external_text(&asked.join(gap)))
     {
-        return None;
+        return Some(Dialog {
+            asks,
+            answers: at,
+            question: None,
+        });
     }
     let question: String = question
         .chars()
@@ -141,9 +192,13 @@ fn asked(text: &str) -> Option<String> {
                 && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .collect();
-    Some(match question.char_indices().nth(MAX_CHARS) {
-        Some((cut, _)) => format!("{}…", question[..cut].trim_end()),
-        None => question,
+    Some(Dialog {
+        asks,
+        answers: at,
+        question: Some(match question.char_indices().nth(MAX_CHARS) {
+            Some((cut, _)) => format!("{}…", question[..cut].trim_end()),
+            None => question,
+        }),
     })
 }
 
@@ -294,6 +349,43 @@ mod tests {
             .replace("❯ twoquestions now", "❯ now\n  1. Yesterday\n  1. Yes");
         assert!(screen.contains("Yesterday"));
         assert_eq!(asked(&screen).as_deref(), Some("Which database?"));
+    }
+
+    /// A real dialog whose choices have long descriptions, past the 40 lines
+    /// the rules read.
+    #[test]
+    fn a_question_taller_than_the_rules_read_is_still_a_question() {
+        for (name, choice) in [
+            ("2.1.358 n110 twoquestions\n", "       Already in use\n"),
+            ("2.1.358 n44 twoquestions\n", "       Already in use\n"),
+            ("2.1.335 o100 twoquestions\n", "     Already in use\n"),
+        ] {
+            let screen = captured(name);
+            assert!(screen.contains(choice), "{name}\n{screen}");
+            let tall = screen.replace(choice, &choice.repeat(60));
+            assert!(claude_asks_on_a_tall_screen(&tall), "{tall}");
+            assert_eq!(asked(&tall).as_deref(), Some("Which database?"), "{name}");
+            let below = tall
+                .replace("❯ 1.", "  1.")
+                .replace("  2. SQLite", "❯ 2. SQLite");
+            assert!(claude_asks_on_a_tall_screen(&below), "{below}");
+
+            // No cursor, more below the hint, or the top out of sight.
+            assert!(!claude_asks_on_a_tall_screen(&tall.replace("❯ 1.", "  1.")));
+            assert!(!claude_asks_on_a_tall_screen(&format!("{tall}\n❯ \n")));
+            assert!(!claude_asks_on_a_tall_screen(
+                &crate::screen::prepare_capture(&tall, 40)
+            ));
+        }
+        for other in ["runbash", "writefile", "planit"] {
+            let screen = captured(&format!("2.1.358 n110 {other}\n"));
+            assert!(!claude_asks_on_a_tall_screen(&screen), "{screen}");
+        }
+        // One naming an external row is a question whose words are kept back.
+        let tall = captured("2.1.358 n110 twoquestions\n")
+            .replace("Which database?", "Reply to xreq_18e7f3fc81ee47e8_36_x?");
+        assert!(claude_asks_on_a_tall_screen(&tall));
+        assert_eq!(asked(&tall), None);
     }
 
     #[test]

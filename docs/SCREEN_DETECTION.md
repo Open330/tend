@@ -126,7 +126,8 @@ in a **fixed order**, and every choice below is deliberate:
   and box-drawing characters are Unicode, not ANSI, so they survive.
 - **Bottom 40 lines.** `capture-pane` returns the visible screen; the active
   spinner/prompt/approval UI lives near the bottom, and the slice bounds regex
-  work.
+  work. Only a Claude question with choices is looked for further up, in the
+  bottom 200 lines, when no rule matched.
 
 ### State mapping (shared with the herdr bridge)
 
@@ -180,7 +181,8 @@ Claude rewords these dialogs between versions. The rules are tested on real
 screens of 2.1.335 and 2.1.358 at two widths
 (`crates/tend/src/screen/fixtures/claude-dialogs.txt`);
 `scripts/first-look/capture-dialogs.sh` prints them for another version. A
-dialog taller than the 40 lines read is not recognized.
+question with choices is read however tall it is, as long as the pane shows
+its header; one taller than the pane is not recognized.
 
 `scripts/first-run-real/existing-tmux.sh` checks this with real providers in
 a private tmux: names, PIDs, tmux options and keys must be unchanged.
