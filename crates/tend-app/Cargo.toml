@@ -31,9 +31,11 @@ httparse = "1"
 # The shell: event loop and window, WebView2, the notification-area icon,
 # toasts through the WinRT projection (safe calls), HKCU registry,
 # and the message box (safe, as the workspace forbids unsafe code).
-tao = "0.37.2"
-wry = "0.57"
-tray-icon = "0.21"
+# tao, wry and tray-icon need Rust 1.92, more than the workspace: only a
+# Windows build compiles them.
+tao = "0.38"
+wry = "0.58"
+tray-icon = "0.29"
 winreg = "0.55"
 rfd = { version = "0.15", default-features = false }
 windows = { version = "0.61", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications", "System_UserProfile", "Foundation_Collections"] }

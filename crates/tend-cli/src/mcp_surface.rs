@@ -766,9 +766,15 @@ fn route_wait(args: &Value) -> Result<Routed, String> {
                 out.remove("after_update");
                 return Ok(routed("tend_wait_reply", out));
             }
-            let explicit = host
-                .filter(|host| !host.is_empty())
-                .map(|host| (host.to_string(), args.get("pane_key").cloned()));
+            let explicit = host.filter(|host| !host.is_empty()).map(|host| {
+                // The host alone will do for a request this process sent there.
+                let pane_key = args.get("pane_key").cloned().or_else(|| {
+                    fleet_handle(id)
+                        .filter(|(sent_to, _)| sent_to == host)
+                        .map(|(_, pane_key)| pane_key)
+                });
+                (host.to_string(), pane_key)
+            });
             match explicit {
                 Some((host, Some(pane_key))) => {
                     out.insert("host".into(), json!(host));
@@ -888,6 +894,18 @@ mod tests {
         assert_eq!(routed.args["host"], "mini");
         assert_eq!(routed.args["pane_key"], json!({"pane": "%9"}));
         assert_eq!(routed.args["after_update"], 2);
+
+        // Naming its host changes nothing. Another host still needs a key.
+        let named = route_ok("tend_wait", json!({"id": "req_fleet", "host": "mini"}));
+        assert_eq!(named.name, "tend_fleet_wait_reply");
+        assert_eq!(named.args["host"], "mini");
+        assert_eq!(named.args["pane_key"], json!({"pane": "%9"}));
+        assert!(route("tend_wait", json!({"id": "req_fleet", "host": "laptop"})).is_err());
+        let given = json!({"id": "req_fleet", "host": "mini", "pane_key": {"pane": "%1"}});
+        assert_eq!(
+            route_ok("tend_wait", given).args["pane_key"],
+            json!({"pane": "%1"})
+        );
     }
 
     #[test]
