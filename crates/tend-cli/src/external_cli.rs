@@ -377,13 +377,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
                 Some(body),
             )
             .await?;
-            println!(
-                "{} {} → {}: {}",
-                receipt["outbound_id"].as_str().unwrap_or("?"),
-                receipt["state"].as_str().unwrap_or("?"),
-                receipt["recipient"].as_str().unwrap_or("?"),
-                receipt["message"].as_str().unwrap_or("")
-            );
+            println!("{}", receipt_line(&receipt));
             Ok(())
         }
         ExternalCmd::Outbound => outbound(cfg).await,
@@ -432,6 +426,47 @@ fn git_head(cwd: &std::path::Path) -> Option<String> {
     (output.status.success() && head.len() == 40).then_some(head)
 }
 
+/// The id in `row[key]`, unless it is missing or blank.
+fn id_in<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().filter(|id| !id.trim().is_empty())
+}
+
+/// Where a send stands, for an outbound row or an assign receipt. As on the
+/// dashboard (`sendStatus` in `operators-admin.mjs`), "sent" needs the mailbox
+/// request it became and "awaiting approval" the card to answer; without them
+/// the relay still has work to do. Other states are shown as they are.
+fn send_status(row: &Value) -> &str {
+    match row["state"].as_str() {
+        Some("sent") if id_in(row, "request_id").is_none() => "queued",
+        Some("awaiting_approval") if id_in(row, "approval_request_id").is_none() => "queued",
+        Some(state) => state,
+        None => "?",
+    }
+}
+
+/// The id to look a send up by: the mailbox request, or the approval card,
+/// labelled, while there is no such request or it is not confirmed sent.
+fn reference(row: &Value) -> Option<String> {
+    let request = id_in(row, "request_id")
+        .filter(|_| !matches!(send_status(row), "queued" | "awaiting_approval" | "sending"));
+    match request {
+        Some(id) => Some(format!("request {id}")),
+        None => id_in(row, "approval_request_id").map(|id| format!("approval {id}")),
+    }
+}
+
+/// What `assign` prints for its receipt.
+fn receipt_line(receipt: &Value) -> String {
+    format!(
+        "{} {} → {}: {}{}",
+        receipt["outbound_id"].as_str().unwrap_or("?"),
+        send_status(receipt),
+        receipt["recipient"].as_str().unwrap_or("?"),
+        receipt["message"].as_str().unwrap_or(""),
+        reference(receipt).map_or_else(String::new, |id| format!(" [{id}]"))
+    )
+}
+
 async fn outbound(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/outbound", None).await?;
     let rows = value["outbound"].as_array().cloned().unwrap_or_default();
@@ -440,7 +475,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  REQUEST",
+        "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  REFERENCE",
         "ID", "KIND", "STATE", "RECIPIENT", "UPDATED"
     );
     for row in rows {
@@ -448,13 +483,10 @@ async fn outbound(cfg: &Config) -> Result<()> {
             "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
-            row["state"].as_str().unwrap_or("?"),
+            send_status(&row),
             format!("@{}", row["participant_name"].as_str().unwrap_or("?")),
             when(row["updated_at"].as_i64().unwrap_or_default()),
-            row["request_id"]
-                .as_str()
-                .or_else(|| row["approval_request_id"].as_str())
-                .unwrap_or("-"),
+            reference(&row).unwrap_or_else(|| "-".to_owned()),
             unasked(&row),
             closed_because(&row)
         );
@@ -463,9 +495,10 @@ async fn outbound(cfg: &Config) -> Result<()> {
 }
 
 /// What an outbound row adds about asking: that nobody was asked, or what in
-/// the text made it ask. Empty for every other row.
+/// the text made it ask. Empty for every other row. `unasked` alone does not
+/// mean sent: the server also sets it on rows still on their way or refused.
 fn unasked(row: &Value) -> String {
-    if row["unasked"] == true {
+    if row["unasked"] == true && send_status(row) == "sent" {
         return "  sent without asking".to_owned();
     }
     let found: Vec<String> = row["ask_findings"]
@@ -500,18 +533,26 @@ fn closed_because(row: &Value) -> String {
 }
 
 /// A participant's standing text setting, for its row. Empty when it is off
-/// or its time is over (`now`).
+/// or its time is over (`now`). It never promises a send: an engagement's
+/// first one needs the owner, and so does new text once the limit is used.
 fn standing_text(participant: &Value, now: time::OffsetDateTime) -> String {
     let standing = &participant["standing_text"];
     let expires = standing["expires_at"].as_str().and_then(|at| {
         time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
     });
     match (expires, standing["daily_limit"].as_u64()) {
-        (Some(expires), Some(limit)) if standing["enabled"] == true && expires > now => format!(
-            "  text goes without asking until {} ({} of {limit} used in 24 hours)",
-            when(expires.unix_timestamp()),
-            standing["used_24h"].as_u64().unwrap_or(limit)
-        ),
+        (Some(expires), Some(limit)) if standing["enabled"] == true && expires > now => {
+            let until = when(expires.unix_timestamp());
+            let used = standing["used_24h"].as_u64().unwrap_or(limit);
+            let count = format!("{used} of {limit} used in 24 hours");
+            if used >= limit {
+                format!("  new text asks you for now ({count}; setting on until {until})")
+            } else {
+                format!(
+                    "  text can go without asking until {until}, after an engagement's first approved send ({count})"
+                )
+            }
+        }
         _ => String::new(),
     }
 }
@@ -838,14 +879,76 @@ mod tests {
     #[test]
     fn a_row_says_when_nobody_was_asked_and_why_one_was() {
         assert_eq!(
-            unasked(&json!({"unasked": true, "ask_findings": []})),
+            unasked(
+                &json!({"state": "sent", "request_id": "r", "unasked": true, "ask_findings": []})
+            ),
             "  sent without asking"
         );
+        for row in [
+            json!({"state": "sent", "unasked": true}),
+            json!({"state": "sent", "request_id": " ", "unasked": true}),
+            json!({"state": "sending", "request_id": "r", "unasked": true}),
+            json!({"state": "awaiting_approval", "unasked": true}),
+            json!({"state": "refused", "request_id": "r", "unasked": true}),
+            json!({"unasked": true}),
+        ] {
+            assert_eq!(unasked(&row), "", "{row}");
+        }
         assert_eq!(
             unasked(&json!({"ask_findings": ["email", "phone_or_id_number"]})),
             "  asked because of: email, phone or id number"
         );
         assert_eq!(unasked(&json!({"state": "sent"})), "");
+    }
+
+    #[test]
+    fn a_send_without_its_request_or_card_is_queued() {
+        for row in [
+            json!({"state": "sent"}),
+            json!({"state": "sent", "request_id": "", "approval_request_id": "a"}),
+            json!({"state": "awaiting_approval", "request_id": "r"}),
+            json!({"state": "awaiting_approval", "approval_request_id": null}),
+        ] {
+            assert_eq!(send_status(&row), "queued", "{row}");
+        }
+        assert_eq!(
+            send_status(&json!({"state": "sent", "request_id": "r"})),
+            "sent"
+        );
+        assert_eq!(
+            send_status(&json!({"state": "awaiting_approval", "approval_request_id": "a"})),
+            "awaiting_approval"
+        );
+        for state in ["sending", "declined", "expired", "refused", "inbound"] {
+            assert_eq!(send_status(&json!({ "state": state })), state);
+        }
+        assert_eq!(send_status(&json!({})), "?");
+    }
+
+    #[test]
+    fn a_receipt_names_the_card_until_it_is_sent() {
+        let line = |state: &str, request: Value, card: Value| {
+            receipt_line(&json!({
+                "outbound_id": "xo_1", "state": state, "recipient": "@muse", "message": "m",
+                "request_id": request, "approval_request_id": card,
+            }))
+        };
+        assert_eq!(
+            line("awaiting_approval", Value::Null, json!("a")),
+            "xo_1 awaiting_approval → @muse: m [approval a]"
+        );
+        assert_eq!(
+            line("sending", json!("r"), json!("a")),
+            "xo_1 sending → @muse: m [approval a]"
+        );
+        assert_eq!(
+            line("sent", json!("r"), json!("a")),
+            "xo_1 sent → @muse: m [request r]"
+        );
+        assert_eq!(
+            line("sent", Value::Null, Value::Null),
+            "xo_1 queued → @muse: m"
+        );
     }
 
     #[test]
@@ -879,8 +982,17 @@ mod tests {
             }})
         };
         let shown = standing_text(&row(true, "1970-02-01T00:00:00Z"), now);
-        assert!(shown.contains("without asking until"), "{shown}");
+        assert!(shown.contains("can go without asking until"), "{shown}");
+        assert!(shown.contains("first approved send"), "{shown}");
         assert!(shown.contains("(3 of 10 used in 24 hours)"), "{shown}");
+        // With the limit used, or its count missing, new text asks.
+        for used in [json!(10), json!(11), Value::Null] {
+            let mut full = row(true, "1970-02-01T00:00:00Z");
+            full["standing_text"]["used_24h"] = used;
+            let shown = standing_text(&full, now);
+            assert!(shown.contains("new text asks you"), "{shown}");
+            assert!(!shown.contains("without asking"), "{shown}");
+        }
         assert_eq!(standing_text(&row(true, "1970-01-02T00:00:00Z"), now), "");
         assert_eq!(standing_text(&row(false, "1970-02-01T00:00:00Z"), now), "");
         assert_eq!(standing_text(&json!({"standing_text": null}), now), "");

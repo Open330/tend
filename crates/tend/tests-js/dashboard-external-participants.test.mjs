@@ -193,3 +193,39 @@ test("a request is called sent, or waiting for you, only when it is", () => {
   }
   for (const state of ["declined", "expired", "refused"]) assert.equal(sendStatus({ state, request_id: "r" }), state);
 });
+
+test("a blank request or card id counts as missing", () => {
+  for (const blank of ["", " ", "\t\n", null]) {
+    assert.equal(sendStatus({ state: "sent", request_id: blank, approval_request_id: "a" }), "queued", JSON.stringify(blank));
+    assert.equal(sendStatus({ state: "awaiting_approval", request_id: "r", approval_request_id: blank }), "queued", JSON.stringify(blank));
+  }
+});
+
+test("a setting that is on says when its 24-hour limit is used up, and that first requests wait", () => {
+  const usedUp = { en: /limit is used up.*New ones wait for you/, ko: /한도를 다 썼습니다.*새 질문은 승인을 기다립니다/ };
+  const isOn = { en: /is on until SOON/, ko: /SOON까지 켜/ };
+  const first = { en: /first request of each engagement (still|always) waits/, ko: /참여마다 첫 요청은 (그래도|항상) 승인을 기다립니다/ };
+  const count = { en: (used) => `${used} of 10 used in the last 24 hours`, ko: (used) => `최근 24시간 한도 10개 중 ${used}개 사용` };
+  for (const lang of ["en", "ko"]) {
+    const words = stringsFor(lang);
+    // Over the limit: the owner lowered it after some went out.
+    for (const [used, full] of [[0, false], [9, false], [10, true], [12, true]]) {
+      const standingText = { enabled: true, expires_at: "2027-01-12T00:00:00Z", daily_limit: 10, used_24h: used };
+      const state = standingTextState({ state: "live", standingText }, { canEnable: true }, words, () => "SOON");
+      assert.equal(state.on, true, "used up is still on");
+      assert.equal(state.canEnd, true);
+      assert.match(state.text, isOn[lang]);
+      assert.match(state.text, first[lang]);
+      assert.ok(state.text.includes(count[lang](used)), state.text);
+      assert.equal(usedUp[lang].test(state.text), full, state.text);
+    }
+  }
+});
+
+test("the assignment help says first requests wait and the 24-hour limit applies", () => {
+  const en = stringsFor("en").externalAskHelp, ko = stringsFor("ko").externalAskHelp;
+  assert.match(en, /The first request of each engagement always waits\./);
+  assert.match(en, /24-hour limit is not used up/);
+  assert.match(ko, /참여마다 첫 요청은 항상 승인을 기다립니다\./);
+  assert.match(ko, /24시간 한도가 남아 있으며/);
+});

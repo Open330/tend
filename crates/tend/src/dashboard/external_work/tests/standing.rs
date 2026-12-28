@@ -1888,6 +1888,41 @@ async fn turning_off_what_cannot_be_read_works_or_fails_loudly() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
 }
 
+/// A charged row is listed as `unasked` only once the mailbox has it: not
+/// while it waits or is on its way, without a request id, or refused.
+#[tokio::test]
+async fn the_outbound_list_says_unasked_only_of_what_was_sent() {
+    async fn unasked(env: &Env, id: &str) -> Option<Value> {
+        assert!(env.state.outbound.charged_rows().unwrap().contains(id));
+        let (status, listed) = env.get("/api/external/outbound", TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let rows = listed["outbound"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        row.get("unasked").cloned()
+    }
+    for on_its_way in [false, true] {
+        let env = env().await;
+        let (engagement, _) = standing(&env, 5).await;
+        let row = held(&env, &engagement, on_its_way);
+        assert_eq!(unasked(&env, &row.id).await, None, "{on_its_way}");
+        sweep(&env).await;
+        let sent = env.state.outbound.get(&row.id).unwrap().unwrap();
+        assert_eq!(sent.state, State::Sent, "{sent:?}");
+        assert_eq!(unasked(&env, &row.id).await, Some(json!(true)));
+        for change in [
+            "state = 'refused'",
+            "state = 'sent', request_id = ''",
+            "request_id = NULL",
+        ] {
+            env.state.outbound.execute_for_test(&format!(
+                "UPDATE outbound SET {change} WHERE id = '{}'",
+                row.id
+            ));
+            assert_eq!(unasked(&env, &row.id).await, None, "{change}");
+        }
+    }
+}
+
 /// Whether a row went unasked cannot be told: the list fails rather than show
 /// it as one the owner approved.
 #[tokio::test]
