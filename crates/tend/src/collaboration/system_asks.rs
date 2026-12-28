@@ -776,9 +776,10 @@ fn refresh(view: &mut View<'_>, ask: &OpenAsk, mut waiting: Vec<String>) {
             }
         }
     } else if ask.kind == SystemAskKind::ReplyWake {
-        if let Some(parent) = own.as_deref().and_then(|id| view.get(id)) {
-            row.body =
-                super::sender_follow::gone_sender_body(parent) + &covers_note(ask.kind, &covers);
+        // Of the replies still waiting, the first is the one to read: the
+        // item's own may be settled while another it covers is not.
+        if let Some(lead) = lead.as_deref().and_then(|id| view.get(id)) {
+            row.body = super::sender_follow::gone_sender_item_body(lead, &covers);
         }
     }
     if view.get(&ask.id) != Some(&row) {
