@@ -557,7 +557,14 @@ async fn answer_snapshot(
     backends: &[SharedBackend],
     revision: Arc<AtomicU64>,
 ) -> Result<RelayFrame> {
-    let snapshot = collect_snapshot(client, backends, revision).await?;
+    let held = delta.as_ref().and_then(|(sent, basis)| {
+        let sent = sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(sent.get(basis.as_deref()?)?.panes.clone())
+    });
+    let held = held.unwrap_or_default();
+    let snapshot = collect_snapshot(client, backends, revision, &held).await?;
     let trusted_hubs = Some(trusted_hubs());
     let Some((sent, basis)) = delta else {
         return Ok(RelayFrame::Snapshot {
@@ -1577,10 +1584,13 @@ fn present(found: PaneLookup, key: &PaneKey) -> Result<()> {
     }
 }
 
+/// `held` is the pane list the controller has: the panes of a server that does
+/// not answer in time stay, instead of reading as closed.
 async fn collect_snapshot(
     client: &Client,
     backends: &[SharedBackend],
     revision: Arc<AtomicU64>,
+    held: &[tend::tmux::PaneInfo],
 ) -> Result<RemoteSnapshot> {
     // Pin before any scans. Transitions that happen during collection receive
     // a strictly newer revision and therefore remain applicable regardless of
@@ -1590,7 +1600,7 @@ async fn collect_snapshot(
         .iter()
         .map(|backend| {
             let backend = backend.clone();
-            tokio::task::spawn_blocking(move || backend.list_panes())
+            tokio::task::spawn_blocking(move || (backend.kind(), backend.observe_panes()))
         })
         .collect();
     let session_tasks: Vec<_> = backends
@@ -1622,7 +1632,8 @@ async fn collect_snapshot(
         .unwrap_or_default();
     let mut panes = Vec::new();
     for task in pane_tasks {
-        panes.extend(task.await.context("pane scan task panicked")?);
+        let (kind, observed) = task.await.context("pane scan task panicked")?;
+        panes.extend(observed.rows_keeping(kind, held));
     }
     let mut sessions = Vec::new();
     for task in session_tasks {

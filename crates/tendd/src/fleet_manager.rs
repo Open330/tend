@@ -98,7 +98,7 @@ pub(crate) async fn start(
     let local_revision = Arc::new(AtomicU64::new(0));
     let (node_id, identity_error) = local_node_id();
     let local_snapshot =
-        collect_local_snapshot(&local_agents, &backends, Arc::clone(&local_revision)).await;
+        collect_local_snapshot(&local_agents, &backends, Arc::clone(&local_revision), &[]).await;
     store
         .upsert_host(local_host(
             cfg,
@@ -547,8 +547,20 @@ impl LocalTask {
     }
 
     async fn refresh(&self) {
-        let snapshot =
-            collect_local_snapshot(&self.agents, &self.backends, Arc::clone(&self.revision)).await;
+        let held = self
+            .store
+            .host_snapshot(LOCAL_HOST_ALIAS)
+            .await
+            .and_then(|host| host.remote)
+            .map(|remote| remote.panes)
+            .unwrap_or_default();
+        let snapshot = collect_local_snapshot(
+            &self.agents,
+            &self.backends,
+            Arc::clone(&self.revision),
+            &held,
+        )
+        .await;
         let observed = snapshot.observed_at;
         let identity_error = self.identity_error.clone();
         let current = self.store.host_snapshot(LOCAL_HOST_ALIAS).await;
@@ -1508,10 +1520,13 @@ fn fleet_collaboration_origin(pane: &PaneKey, console: bool) -> CollaborationOri
     }
 }
 
+/// `held` is the pane list before this one: the panes of a server that does
+/// not answer in time stay, instead of reading as closed.
 async fn collect_local_snapshot(
     agents: &SharedStore,
     backends: &[SharedBackend],
     revision: Arc<AtomicU64>,
+    held: &[tend::tmux::PaneInfo],
 ) -> RemoteSnapshot {
     // Pin before scans so transitions received while a backend is enumerating
     // have a newer revision and are overlaid by `merge_remote_snapshot`.
@@ -1520,7 +1535,7 @@ async fn collect_local_snapshot(
         .iter()
         .map(|backend| {
             let backend = backend.clone();
-            tokio::task::spawn_blocking(move || backend.list_panes())
+            tokio::task::spawn_blocking(move || (backend.kind(), backend.observe_panes()))
         })
         .collect::<Vec<_>>();
     let session_tasks = backends
@@ -1534,7 +1549,7 @@ async fn collect_local_snapshot(
     let mut panes = Vec::new();
     for task in pane_tasks {
         match task.await {
-            Ok(observed) => panes.extend(observed),
+            Ok((kind, observed)) => panes.extend(observed.rows_keeping(kind, held)),
             Err(error) => tracing::warn!(%error, "local Fleet pane scan panicked"),
         }
     }

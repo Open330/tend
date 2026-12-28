@@ -26,7 +26,10 @@ fn listing(answered: bool) -> PaneObservation {
     if answered {
         PaneObservation::complete(vec![collaboration_pane("%1", "0")])
     } else {
-        PaneObservation::incomplete(Vec::new())
+        PaneObservation {
+            unanswered: vec!["/tmp/tmux-1/default".into()],
+            ..PaneObservation::incomplete(Vec::new())
+        }
     }
 }
 
@@ -164,6 +167,34 @@ fn a_prompt_that_waits_too_long_for_a_thread_is_not_typed() {
         ));
         assert!(slow.typed.lock().unwrap().is_empty());
     });
+}
+
+/// The list a target is looked up in keeps a pane its server did not list in
+/// time, and drops one that its server answered without.
+#[tokio::test]
+async fn the_fleet_list_keeps_the_panes_of_a_silent_server() {
+    let listed = async |answers, held: &[PaneInfo]| {
+        let backend = Arc::new(SlowBackend {
+            answers,
+            typed: Mutex::default(),
+        });
+        collect_local_snapshot(
+            &tend::Store::shared(),
+            &[backend as SharedBackend],
+            Arc::default(),
+            held,
+        )
+        .await
+        .panes
+        .into_iter()
+        .map(|pane| pane.pane_id)
+        .collect::<Vec<_>>()
+    };
+    let (open, closed) = (collaboration_pane("%1", "0"), collaboration_pane("%2", "0"));
+    let held = [open, closed];
+    assert_eq!(listed(Answers::Never, &held).await, ["%1", "%2"]);
+    assert_eq!(listed(Answers::AtOnce, &held).await, ["%1"]);
+    assert!(listed(Answers::Never, &[]).await.is_empty());
 }
 
 #[tokio::test]
