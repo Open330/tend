@@ -2756,6 +2756,7 @@ struct FleetDispatch {
     host: String,
     expected_node: Option<NodeId>,
     operation: FleetOperation,
+    answer_by: std::time::Instant,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
 
@@ -2809,11 +2810,13 @@ impl FleetRuntime {
         timeout: Duration,
     ) -> Result<FleetCommandResult, String> {
         let (reply, response) = oneshot::channel();
+        let answer_by = std::time::Instant::now() + timeout;
         self.commands
             .send(FleetDispatch {
                 host,
                 expected_node,
                 operation,
+                answer_by,
                 reply,
             })
             .await
@@ -2829,6 +2832,8 @@ pub struct FleetCommandEnvelope {
     pub host: String,
     pub expected_node: Option<NodeId>,
     pub operation: FleetOperation,
+    /// When the caller stops waiting for `reply`.
+    pub answer_by: std::time::Instant,
     pub reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
 
@@ -2840,6 +2845,7 @@ impl FleetCommandReceiver {
             host: dispatch.host,
             expected_node: dispatch.expected_node,
             operation: dispatch.operation,
+            answer_by: dispatch.answer_by,
             reply: dispatch.reply,
         })
     }

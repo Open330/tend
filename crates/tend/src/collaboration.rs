@@ -2845,6 +2845,10 @@ pub enum CollaborationError {
         "collaboration origin is not a hook-correlated tracked pane agent: {0}; trigger an agent event or restart the agent"
     )]
     UnknownOrigin(String),
+    /// The caller's pane could not be looked up, which is not the same as it
+    /// being no tracked agent.
+    #[error("{0}")]
+    OriginUnread(String),
     #[error("collaboration origin is ambiguous across tmux servers: {0}")]
     AmbiguousOrigin(String),
     #[error("no peer is available in this tmux window")]

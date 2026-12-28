@@ -49,6 +49,10 @@ impl PaneBackend for TmuxBackend {
         tmux::observe_panes()
     }
 
+    fn observe_panes_patiently(&self) -> PaneObservation {
+        tmux::observe_panes_patiently()
+    }
+
     fn resolve_pane(&self, pane_id: &str) -> Option<PaneInfo> {
         tmux::resolve_pane(pane_id)
     }
