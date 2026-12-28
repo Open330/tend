@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.96] - 2026-12-28
+
 ### Fixed
 - `tend upgrade` finds a new version on a Homebrew install. Homebrew looks for new versions only once a day by itself, so a release from the last hours was missed, and `tend upgrade` still said `Upgraded to` with the version you already had. It now runs `brew update` first, names the version that is really installed, and says so when it was already there.
 - `tend doctor` recognises the service of `brew services start tend`. It called it missing and told you to set up a second one with `tend init`.
@@ -15,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend_status` for a pane on another host reads its screen only if you let it: `include_capture=false` returns the agent's state without the screen, and `max_capture_lines` applies. Both were ignored. `history_limit=0` means no prompt history; with `full=true` it returned the whole history.
 - A prompt to a pane on another host that was typed but not confirmed in time is no longer reported as refused. It says that it may have been typed, so that you look before sending it again.
 - Closing questions whose asker is gone (`tend review cleanup --questions --apply`, or Close all) no longer puts a new item in your queue for each one, saying that the reply arrived but its sender session is gone. Such items from an earlier version are withdrawn after the update.
+- `tend external` and the dashboard's external participants settings call a send `sent` only once it is in the mailbox, and show the approval it waits for. One that was still on its way was shown as sent without asking. They also say that the first send of an engagement asks you, and that new text asks again once the daily limit is used.
 
 ## [0.10.95] - 2026-12-28
 
