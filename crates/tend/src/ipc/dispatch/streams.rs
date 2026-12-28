@@ -296,7 +296,7 @@ async fn permission_origin(ctx: &ServerCtx, conn: &Conn, agent: &crate::AgentId)
                 roots.extend(session.pid);
             }
         } else if let Some(pane) = agent.pane {
-            let panes = super::super::identity::RequestPaneScan::take(&backends).into_panes();
+            let panes = super::super::identity::RequestPaneScan::take(&backends).panes();
             roots.extend(
                 panes
                     .into_iter()

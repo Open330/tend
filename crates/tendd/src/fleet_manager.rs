@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tend::backend::lookup::{look, look_again, still_awaited, unread_message, PaneLookup};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
@@ -35,6 +36,8 @@ use uuid::Uuid;
 
 mod decision_batch;
 mod relay_child;
+#[cfg(test)]
+mod slow_host_tests;
 
 use relay_child::{RelayChild, StderrTail};
 
@@ -525,7 +528,7 @@ impl LocalTask {
         let Some(command) = spawn_server_inventory(command, &self.agents) else {
             return;
         };
-        let result = self.execute(command.operation).await;
+        let result = self.execute(command.operation, command.answer_by).await;
         let _ = command.reply.send(result);
     }
 
@@ -574,7 +577,11 @@ impl LocalTask {
     }
 
     #[allow(clippy::too_many_lines)] // one exhaustive local Fleet operation table
-    async fn execute(&self, operation: FleetOperation) -> Result<FleetCommandResult, String> {
+    async fn execute(
+        &self,
+        operation: FleetOperation,
+        answer_by: Instant,
+    ) -> Result<FleetCommandResult, String> {
         match operation {
             FleetOperation::Connect => Ok(FleetCommandResult::accepted(
                 "local host is always connected",
@@ -635,6 +642,7 @@ impl LocalTask {
                     submit,
                     origin,
                     force,
+                    answer_by,
                 )
                 .await
             }
@@ -1576,9 +1584,28 @@ fn local_backend_info(backends: &[SharedBackend]) -> Vec<tend::fleet::FleetBacke
         .collect()
 }
 
+/// Looks once. Something that acts must not go ahead later than its caller
+/// expects; see [`exact_local_backend_patiently`].
 async fn exact_local_backend(
     backends: &[SharedBackend],
     key: &PaneKey,
+) -> Result<SharedBackend, String> {
+    find_local_backend(backends, key, false).await
+}
+
+/// Looks again when the server did not answer, for an operation that only
+/// reads, or that checks its caller's deadline before it acts.
+async fn exact_local_backend_patiently(
+    backends: &[SharedBackend],
+    key: &PaneKey,
+) -> Result<SharedBackend, String> {
+    find_local_backend(backends, key, true).await
+}
+
+async fn find_local_backend(
+    backends: &[SharedBackend],
+    key: &PaneKey,
+    patiently: bool,
 ) -> Result<SharedBackend, String> {
     let backend = backends
         .iter()
@@ -1590,24 +1617,31 @@ async fn exact_local_backend(
                 key.window.session.endpoint.host
             )
         })?;
-    let scanner = backend.clone();
-    let panes = tokio::task::spawn_blocking(move || scanner.list_panes())
-        .await
-        .map_err(|error| format!("local pane scan panicked: {error}"))?;
-    if !panes
-        .iter()
-        .any(|pane| PaneKey::from_pane(backend.kind(), pane) == *key)
-    {
-        return Err("exact local pane target is stale or no longer exists".into());
+    let (scanner, wanted) = (backend.clone(), key.clone());
+    let found = tokio::task::spawn_blocking(move || {
+        let (pane_id, socket) = (&wanted.pane_id, &wanted.window.session.endpoint.socket);
+        let is_it =
+            |pane: &tend::tmux::PaneInfo| PaneKey::from_pane(scanner.kind(), pane) == wanted;
+        if patiently {
+            look_again(&scanner, pane_id, socket, is_it)
+        } else {
+            look(&scanner, pane_id, socket, is_it)
+        }
+    })
+    .await
+    .map_err(|error| format!("local pane scan panicked: {error}"))?;
+    match found {
+        PaneLookup::Present => Ok(backend),
+        PaneLookup::Gone => Err("exact local pane target is stale or no longer exists".into()),
+        PaneLookup::Unread => Err(unread_message(&format!("pane {}", key.pane_id))),
     }
-    Ok(backend)
 }
 
 async fn local_capture(
     backends: &[SharedBackend],
     pane: PaneKey,
 ) -> Result<FleetCommandResult, String> {
-    let backend = exact_local_backend(backends, &pane).await?;
+    let backend = exact_local_backend_patiently(backends, &pane).await?;
     if !backend.caps().capture_pane {
         return Err(format!(
             "{} backend does not support pane capture",
@@ -1637,16 +1671,22 @@ async fn local_capture_window(
         .ok_or_else(|| "tmux backend is unavailable".to_string())?;
     let verify_backend = backend.clone();
     let verify_window = window.clone();
-    let exists = tokio::task::spawn_blocking(move || {
-        verify_backend
-            .list_panes()
-            .iter()
-            .any(|pane| PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window)
+    let found = tokio::task::spawn_blocking(move || {
+        look_again(
+            &verify_backend,
+            "%",
+            &verify_window.session.endpoint.socket,
+            |pane| PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window,
+        )
     })
     .await
     .map_err(|error| format!("local window verification panicked: {error}"))?;
-    if !exists {
-        return Err("exact local window target is stale or no longer exists".into());
+    match found {
+        PaneLookup::Present => {}
+        PaneLookup::Gone => {
+            return Err("exact local window target is stale or no longer exists".into())
+        }
+        PaneLookup::Unread => return Err(unread_message("the window")),
     }
     let capture = tokio::task::spawn_blocking(move || {
         let socket = window.session.endpoint.socket.clone();
@@ -1708,8 +1748,12 @@ async fn local_send_prompt(
     submit: bool,
     origin: Option<tend::PromptOrigin>,
     force: Option<bool>,
+    answer_by: Instant,
 ) -> Result<FleetCommandResult, String> {
-    let backend = exact_local_backend(backends, &pane).await?;
+    /// Typing and submitting take a few tmux calls of up to a second each.
+    const TYPING: Duration = Duration::from_secs(5);
+    let type_by = answer_by.checked_sub(TYPING).unwrap_or(answer_by);
+    let backend = exact_local_backend_patiently(backends, &pane).await?;
     if !backend.caps().send_text {
         return Err(format!(
             "{} backend does not support text injection",
@@ -1734,7 +1778,8 @@ async fn local_send_prompt(
         )
         .await?;
     }
-    let delivered = tend::prompt_delivery::deliver_prompt_holding(
+    let delivered = tend::prompt_delivery::deliver_prompt_by(
+        Some(type_by),
         guard,
         collaboration,
         store,
@@ -1759,6 +1804,7 @@ async fn local_send_prompt(
             Err(tend::prompt_delivery::WORKER_DRAINING.to_string())
         }
         Err(tend::prompt_delivery::DeliveryRefused::NotSent) => {
+            still_awaited(type_by, &pane.pane_id)?;
             Err("backend refused text injection".to_string())
         }
         Err(tend::prompt_delivery::DeliveryRefused::Unknown) => {
@@ -1807,6 +1853,7 @@ fn local_boot_id() -> String {
 struct HostCommand {
     expected_node: Option<NodeId>,
     operation: FleetOperation,
+    answer_by: Instant,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
 
@@ -1815,6 +1862,7 @@ impl From<FleetCommandEnvelope> for HostCommand {
         Self {
             expected_node: value.expected_node,
             operation: value.operation,
+            answer_by: value.answer_by,
             reply: value.reply,
         }
     }
@@ -2531,6 +2579,7 @@ impl HostTask {
         let FleetOperation::WorkCommand { args, stdin } = command.operation else {
             return Some(command);
         };
+        let answer_by = command.answer_by;
         let reply = command.reply;
         if let Err(error) = self.authorize_work_command(&args, stdin.as_deref()) {
             let _ = reply.send(Err(error));
@@ -2540,6 +2589,7 @@ impl HostTask {
             return Some(HostCommand {
                 expected_node: command.expected_node,
                 operation: FleetOperation::WorkCommand { args, stdin },
+                answer_by,
                 reply,
             });
         }
@@ -3873,6 +3923,7 @@ mod relay_io_tests {
             let command = HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -3967,6 +4018,7 @@ mod relay_io_tests {
         let command = HostCommand {
             expected_node: None,
             operation: FleetOperation::Refresh,
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());
@@ -4250,6 +4302,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             response,
@@ -5476,6 +5529,7 @@ mod tests {
             let command = HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -5575,6 +5629,7 @@ mod tests {
                     peek: false,
                     device: false,
                 },
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -5610,6 +5665,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5619,6 +5675,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5629,6 +5686,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5643,6 +5701,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5682,6 +5741,7 @@ mod tests {
                     args: args.iter().map(ToString::to_string).collect(),
                     stdin: None,
                 },
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             receiver,
@@ -5719,6 +5779,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             None,
@@ -5764,6 +5825,7 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());
@@ -6407,6 +6469,7 @@ mod tests {
             let command = HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             assert!(commands.send(command).await.is_ok());
@@ -6428,6 +6491,7 @@ mod tests {
         let command = HostCommand {
             expected_node: None,
             operation: FleetOperation::Disconnect,
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());

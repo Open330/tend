@@ -1786,6 +1786,80 @@ async fn paged_list_omits_bodies_preserves_full_reads_and_unread_state() {
     assert_legacy_list_query_fallback(legacy, &origin, &query).await;
 }
 
+/// A tmux that never lists its panes in time.
+struct SilentBackend;
+
+impl PaneBackend for SilentBackend {
+    fn kind(&self) -> HostKind {
+        HostKind::Tmux
+    }
+    fn list_panes(&self) -> Vec<PaneInfo> {
+        Vec::new()
+    }
+    fn observe_panes(&self) -> crate::backend::PaneObservation {
+        crate::backend::PaneObservation::incomplete(Vec::new())
+    }
+    fn resolve_pane(&self, _: &str) -> Option<PaneInfo> {
+        None
+    }
+    fn capture_pane(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn pane_pid_map(&self) -> HashMap<u32, String> {
+        HashMap::new()
+    }
+    fn current_pane(&self) -> Option<String> {
+        None
+    }
+    fn focus_pane(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// While tmux does not answer, an agent is not told that its pane is no
+/// agent, and its automatic listing does not widen to the operator's room.
+#[tokio::test]
+async fn an_agent_behind_a_silent_tmux_is_told_its_pane_could_not_be_checked() {
+    use collaboration::CollaborationReadView as View;
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("silent.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "sender", AgentKind::Codex).await;
+    let backend: SharedBackend = Arc::new(SilentBackend);
+    let server = Server::new(socket.clone(), store)
+        .with_backends(vec![backend])
+        .with_collaboration(CollaborationStore::in_memory(
+            CollaborationOptions::default(),
+        ));
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let origin = CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: false,
+        agent_session_id: None,
+    };
+    let context = client.collaboration_context(&origin).await.unwrap_err();
+    let listed = client
+        .collaboration_query_auto(
+            &origin,
+            RequestMailbox::All,
+            &collaboration::CollaborationQuery::default(),
+            0,
+            View::Metadata,
+        )
+        .await
+        .unwrap_err();
+    for error in [context.to_string(), listed.to_string()] {
+        assert!(error.contains("could not check your pane %1"), "{error}");
+    }
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 #[tokio::test]
 async fn auto_scope_and_read_views_keep_authority_and_unread_semantics() {
     use collaboration::CollaborationReadView as View;
@@ -2076,7 +2150,10 @@ async fn observed_scan_is_handed_off_once() {
         request_panes: None,
     };
     actor.observe_pane(std::slice::from_ref(&backend)).await;
-    assert_eq!(actor.take_request_panes().map(|panes| panes.len()), Some(1));
+    assert_eq!(
+        actor.take_request_panes().map(|scan| scan.panes().len()),
+        Some(1)
+    );
     assert!(actor.take_request_panes().is_none());
     // A connection observes its caller once; later requests scan afresh.
     actor.observe_pane(&[backend]).await;

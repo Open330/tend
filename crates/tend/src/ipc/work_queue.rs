@@ -101,7 +101,10 @@ pub(super) async fn actor(
     let Some(pane) = caller.observed_pane.clone() else {
         // No pane found. With no panes at all in the scan while tracked
         // agents sit on panes, the scan failed rather than came back empty.
-        let scan_empty = caller.request_panes.as_ref().is_none_or(Vec::is_empty);
+        let scan_empty = caller
+            .request_panes
+            .as_ref()
+            .is_none_or(|scan| scan.panes().is_empty());
         if scan_empty && ctx.store.snapshot().await.iter().any(plan::live) {
             return QueueActor::Unknown;
         }

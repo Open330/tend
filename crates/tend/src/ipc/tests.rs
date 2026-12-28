@@ -35,6 +35,7 @@ fn promote_topology(panes: &[(&str, &str)]) -> CollaborationTopology {
             .collect(),
         panes: Vec::new(),
         agents: Vec::new(),
+        scan: RequestPaneScan::default(),
     }
 }
 use crate::event::{AgentEvent, AgentId, AgentKind, AgentState};

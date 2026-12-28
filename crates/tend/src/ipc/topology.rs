@@ -101,6 +101,9 @@ pub(super) struct CollaborationTopology {
     /// has not registered yet can still be addressed explicitly — a real row
     /// is not the only evidence that an agent CLI occupies a pane.
     pub(super) agents: Vec<crate::state::Agent>,
+    /// What `panes` came from: it says whether a pane missing from them is
+    /// gone or sits on a server that did not answer.
+    pub(super) scan: super::identity::RequestPaneScan,
 }
 
 impl CollaborationTopology {
@@ -141,7 +144,18 @@ impl CollaborationTopology {
         &self,
         origin: &CollaborationOrigin,
     ) -> Result<collaboration::Participant, collaboration::CollaborationError> {
-        collaboration::resolve_origin(origin, &self.participants, &self.panes)
+        use collaboration::CollaborationError::{OriginUnread, UnknownOrigin};
+        collaboration::resolve_origin(origin, &self.participants, &self.panes).map_err(|error| {
+            match error {
+                UnknownOrigin(_) if self.scan.may_hide(&origin.pane, origin.socket.as_deref()) => {
+                    OriginUnread(crate::backend::lookup::unread_message(&format!(
+                        "your pane {}",
+                        origin.pane
+                    )))
+                }
+                error => error,
+            }
+        })
     }
 
     /// Fill execution context that older/minimal collaboration clients do not

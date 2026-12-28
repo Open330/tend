@@ -288,6 +288,7 @@ mod tests {
             let command = HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             assert!(self.commands.send(command).await.is_ok());

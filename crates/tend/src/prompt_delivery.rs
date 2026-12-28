@@ -410,6 +410,20 @@ pub async fn deliver_prompt_holding(
     backend: SharedBackend,
     delivery: PromptDelivery<'_>,
 ) -> Result<Delivered, DeliveryRefused> {
+    deliver_prompt_by(None, guard, collaboration, store, agents, backend, delivery).await
+}
+
+/// [`deliver_prompt_holding`] for a caller that gives up and may send the
+/// prompt again: after `type_by` nothing is typed ([`DeliveryRefused::NotSent`]).
+pub async fn deliver_prompt_by(
+    type_by: Option<std::time::Instant>,
+    guard: PaneInputGuard,
+    collaboration: &CollaborationStore,
+    store: &Store,
+    agents: &[Agent],
+    backend: SharedBackend,
+    delivery: PromptDelivery<'_>,
+) -> Result<Delivered, DeliveryRefused> {
     let PromptDelivery {
         pane,
         socket,
@@ -431,6 +445,9 @@ pub async fn deliver_prompt_holding(
     // `send_text_on` is a blocking shell-out / socket call.
     let (sent, submitted) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        if type_by.is_some_and(|by| crate::backend::lookup::still_awaited(by, &pane).is_err()) {
+            return (crate::TextSend::Refused, false);
+        }
         let socket = socket.as_deref();
         let sent = backend.send_prompt_text_checked(socket, &pane, &text);
         let submitted = if sent == crate::TextSend::Sent && submit {
