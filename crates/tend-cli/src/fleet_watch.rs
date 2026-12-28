@@ -4893,13 +4893,13 @@ impl Drop for TerminalSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use tend::fleet::{FleetBackendInfo, HostAccessMode, NodeId, RemoteSnapshot};
     use tend::tmux::PaneInfo;
 
-    fn host() -> FleetHostSnapshot {
+    pub(crate) fn host() -> FleetHostSnapshot {
         FleetHostSnapshot {
             alias: "dev".into(),
             local: false,
