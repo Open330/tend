@@ -112,8 +112,8 @@ async fn later_reaches_a_card_past_the_default_page() {
     let state = asked(QUESTIONS).await;
     let (_, card) = within_and_beyond(&state).await;
     let revision = card["later_revision"].as_str().unwrap();
-    let stale = later(&state, &card, "another", false).await.unwrap_err();
-    assert!(stale.contains("changed"), "{stale}");
+    let refused = later(&state, &card, "another", false).await.unwrap_err();
+    assert!(refused.contains("changed"), "{refused}");
     let device = later(&state, &card, revision, true).await.unwrap_err();
     assert!(device.contains("no longer in the queue"), "{device}");
     later(&state, &card, revision, false).await.unwrap();
