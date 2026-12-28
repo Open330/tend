@@ -7,12 +7,27 @@ use std::sync::Mutex;
 use tend::backend::{BackendCaps, PaneBackend, PaneObservation};
 use tend::tmux::PaneInfo;
 
-/// Lists its pane from the `answers_from`th look on; before that, a look
-/// ends the way a tmux that did not answer in time does.
+/// When a tmux lists its pane; a look it does not answer ends as one that
+/// ran out of time does.
+#[derive(Clone, Copy, PartialEq)]
+enum Answers {
+    AtOnce,
+    /// Only to a look that waits longer.
+    Slowly,
+    Never,
+}
+
 struct SlowBackend {
-    answers_from: usize,
-    looks: std::sync::atomic::AtomicUsize,
+    answers: Answers,
     typed: Mutex<Vec<String>>,
+}
+
+fn listing(answered: bool) -> PaneObservation {
+    if answered {
+        PaneObservation::complete(vec![collaboration_pane("%1", "0")])
+    } else {
+        PaneObservation::incomplete(Vec::new())
+    }
 }
 
 impl PaneBackend for SlowBackend {
@@ -23,11 +38,10 @@ impl PaneBackend for SlowBackend {
         self.observe_panes().panes
     }
     fn observe_panes(&self) -> PaneObservation {
-        if self.looks.fetch_add(1, Ordering::SeqCst) + 1 < self.answers_from {
-            PaneObservation::incomplete(Vec::new())
-        } else {
-            PaneObservation::complete(vec![collaboration_pane("%1", "0")])
-        }
+        listing(self.answers == Answers::AtOnce)
+    }
+    fn observe_panes_patiently(&self) -> PaneObservation {
+        listing(self.answers != Answers::Never)
     }
     fn resolve_pane(&self, _: &str) -> Option<PaneInfo> {
         None
@@ -53,13 +67,9 @@ impl PaneBackend for SlowBackend {
     }
 }
 
-async fn send(
-    answers_from: usize,
-    pane: &str,
-) -> (Result<FleetCommandResult, String>, Vec<String>) {
+async fn send(answers: Answers, pane: &str) -> (Result<FleetCommandResult, String>, Vec<String>) {
     let slow = Arc::new(SlowBackend {
-        answers_from,
-        looks: 0.into(),
+        answers,
         typed: Mutex::default(),
     });
     let sent = local_send_prompt(
@@ -81,14 +91,14 @@ async fn send(
 
 #[tokio::test]
 async fn a_pane_missed_by_a_slow_listing_gets_its_prompt_once() {
-    let (sent, typed) = send(2, "%1").await;
+    let (sent, typed) = send(Answers::Slowly, "%1").await;
     sent.expect("found on the second look");
     assert_eq!(typed, ["hello", "\r"]);
 }
 
 #[tokio::test]
 async fn a_pane_that_could_not_be_checked_is_not_called_gone() {
-    let (refused, typed) = send(usize::MAX, "%1").await;
+    let (refused, typed) = send(Answers::Never, "%1").await;
     let error = refused.unwrap_err();
     assert!(error.contains("could not check pane %1"), "{error}");
     assert!(!error.contains("no longer exists"), "{error}");
@@ -97,7 +107,7 @@ async fn a_pane_that_could_not_be_checked_is_not_called_gone() {
 
 #[tokio::test]
 async fn a_pane_missing_from_an_answer_is_gone() {
-    let (refused, typed) = send(1, "%2").await;
+    let (refused, typed) = send(Answers::AtOnce, "%2").await;
     assert!(refused.unwrap_err().contains("no longer exists"));
     assert!(typed.is_empty(), "{typed:?}");
 }

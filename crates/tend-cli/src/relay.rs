@@ -8,10 +8,10 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tend::backend::lookup::{look_again, unread_message, PaneLookup};
+use tend::backend::lookup::{look_again, still_awaited, unread_message, PaneLookup};
 use tend::backend::TextSend;
 use tend::collaboration::CollaborationOrigin;
 use tend::fleet::{
@@ -677,6 +677,11 @@ async fn handle_request(
     Box::pin(answer_request(request, client, backends, revision)).await
 }
 
+/// The controller gives up on a command after ten seconds by default. Typing
+/// and submitting take a few tmux calls of up to a second each, so they have
+/// to start by now.
+const TYPE_WITHIN: Duration = Duration::from_secs(5);
+
 #[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
 async fn answer_request(
     request: RelayRequest,
@@ -802,6 +807,7 @@ async fn answer_request(
             origin,
             force,
         } => {
+            let asked = Instant::now();
             let backend = exact_backend(&backends, &pane).await?;
             if !backend.caps().send_text {
                 bail!("{} backend does not support text injection", backend.kind());
@@ -828,6 +834,7 @@ async fn answer_request(
                         tend::prompt_delivery::TARGET_NOT_IDLE
                     );
                 }
+                still_awaited(asked, TYPE_WITHIN, &pane_id).map_err(anyhow::Error::msg)?;
                 let outcome = client
                     .send_prompt_with_gate(
                         &pane_id,
@@ -862,6 +869,12 @@ async fn answer_request(
             } else {
                 None
             };
+            if let Err(late) = still_awaited(asked, TYPE_WITHIN, &pane_id) {
+                if let Some(token) = expected {
+                    let _ = client.forget_expected_prompt(token).await;
+                }
+                bail!(late);
+            }
             let outcome = tokio::task::spawn_blocking(move || {
                 match backend.send_prompt_text_checked(Some(&socket), &pane_id, &text) {
                     TextSend::Sent => {}
@@ -4026,14 +4039,31 @@ mod tests {
         );
     }
 
-    /// A tmux that lists its panes from the `answers_from`th look on, and
-    /// takes text without confirming it when `confirms` is off.
+    /// When a tmux lists its panes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answers {
+        AtOnce,
+        /// Only to a look that waits longer.
+        Slowly,
+        Never,
+    }
+
+    /// A tmux that takes text without confirming it when `confirms` is off.
     struct SlowBackend {
         pane: tend::tmux::PaneInfo,
-        answers_from: usize,
+        answers: Answers,
         confirms: bool,
-        looks: std::sync::atomic::AtomicUsize,
         typed: Mutex<Vec<String>>,
+    }
+
+    impl SlowBackend {
+        fn listing(&self, answered: bool) -> tend::backend::PaneObservation {
+            if answered {
+                tend::backend::PaneObservation::complete(vec![self.pane.clone()])
+            } else {
+                tend::backend::PaneObservation::incomplete(Vec::new())
+            }
+        }
     }
 
     impl tend::backend::PaneBackend for SlowBackend {
@@ -4044,13 +4074,10 @@ mod tests {
             self.observe_panes().panes
         }
         fn observe_panes(&self) -> tend::backend::PaneObservation {
-            use tend::backend::PaneObservation;
-            let look = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
-            if look < self.answers_from {
-                PaneObservation::incomplete(Vec::new())
-            } else {
-                PaneObservation::complete(vec![self.pane.clone()])
-            }
+            self.listing(self.answers == Answers::AtOnce)
+        }
+        fn observe_panes_patiently(&self) -> tend::backend::PaneObservation {
+            self.listing(self.answers != Answers::Never)
         }
         fn resolve_pane(&self, _: &str) -> Option<tend::tmux::PaneInfo> {
             None
@@ -4078,7 +4105,7 @@ mod tests {
 
     /// Relay one prompt to a [`SlowBackend`]: the outcome, and what was typed.
     async fn relay_to_slow(
-        answers_from: usize,
+        answers: Answers,
         confirms: bool,
         gone: bool,
     ) -> (Result<RelayFrame>, Vec<String>) {
@@ -4094,9 +4121,8 @@ mod tests {
         }
         let slow = Arc::new(SlowBackend {
             pane: info,
-            answers_from,
+            answers,
             confirms,
-            looks: 0.into(),
             typed: Mutex::default(),
         });
         let dir = tempfile::tempdir().unwrap();
@@ -4120,16 +4146,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_pane_listing_neither_loses_nor_repeats_a_relayed_prompt() {
-        let (sent, typed) = relay_to_slow(2, true, false).await;
+        let (sent, typed) = relay_to_slow(Answers::Slowly, true, false).await;
         sent.expect("found on the second look");
         assert_eq!(typed, ["hello", "\r"], "typed once");
 
-        let (refused, typed) = relay_to_slow(usize::MAX, true, false).await;
+        let (refused, typed) = relay_to_slow(Answers::Never, true, false).await;
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("could not check pane %7"), "{error}");
         assert!(typed.is_empty(), "{typed:?}");
 
-        let (refused, typed) = relay_to_slow(1, true, true).await;
+        let (refused, typed) = relay_to_slow(Answers::AtOnce, true, true).await;
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("no longer exists"), "{error}");
         assert!(typed.is_empty(), "{typed:?}");
@@ -4137,7 +4163,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unconfirmed_relayed_prompt_is_not_called_refused() {
-        let (unconfirmed, typed) = relay_to_slow(1, false, false).await;
+        let (unconfirmed, typed) = relay_to_slow(Answers::AtOnce, false, false).await;
         let error = unconfirmed.unwrap_err().to_string();
         assert!(error.contains("it may have been typed"), "{error}");
         assert_eq!(typed, ["hello"]);

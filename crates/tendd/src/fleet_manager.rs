@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tend::backend::lookup::{look_again, unread_message, PaneLookup};
+use tend::backend::lookup::{look_again, still_awaited, unread_message, PaneLookup};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
@@ -1723,6 +1723,9 @@ async fn local_send_prompt(
     origin: Option<tend::PromptOrigin>,
     force: Option<bool>,
 ) -> Result<FleetCommandResult, String> {
+    /// `Client::fleet_execute` gives up after 25 seconds.
+    const TYPE_WITHIN: Duration = Duration::from_secs(15);
+    let asked = Instant::now();
     let backend = exact_local_backend(backends, &pane).await?;
     if !backend.caps().send_text {
         return Err(format!(
@@ -1748,6 +1751,7 @@ async fn local_send_prompt(
         )
         .await?;
     }
+    still_awaited(asked, TYPE_WITHIN, &pane.pane_id)?;
     let delivered = tend::prompt_delivery::deliver_prompt_holding(
         guard,
         collaboration,

@@ -69,6 +69,19 @@ fn read(
     }
 }
 
+/// Refuse to type once `limit` has passed since the prompt was asked for.
+/// Whoever asked gives up on its own clock and may send the prompt again, so
+/// one typed late is typed twice. Call it last before typing.
+pub fn still_awaited(asked: Instant, limit: Duration, pane_id: &str) -> Result<(), String> {
+    if asked.elapsed() <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "checking pane {pane_id} took too long, which happens when the machine is overloaded. \
+         Nothing was sent, so it is safe to try again"
+    ))
+}
+
 /// The refusal for [`PaneLookup::Unread`]. `what` names the target.
 #[must_use]
 pub fn unread_message(what: &str) -> String {
@@ -86,7 +99,8 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
 
-    /// Answers each look with the next scripted observation.
+    /// Answers the first look with the first scripted observation, and the
+    /// patient one with the second.
     struct Scripted(Mutex<VecDeque<PaneObservation>>);
 
     impl Scripted {
@@ -95,6 +109,13 @@ mod tests {
         }
         fn left(&self) -> usize {
             self.0.lock().unwrap().len()
+        }
+        fn next(&self) -> PaneObservation {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one look too many")
         }
     }
 
@@ -106,11 +127,11 @@ mod tests {
             self.observe_panes().panes
         }
         fn observe_panes(&self) -> PaneObservation {
-            self.0
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("one look too many")
+            assert_eq!(self.left(), 2, "a second look has to be the patient one");
+            self.next()
+        }
+        fn observe_panes_patiently(&self) -> PaneObservation {
+            self.next()
         }
         fn resolve_pane(&self, _: &str) -> Option<PaneInfo> {
             None
@@ -181,11 +202,30 @@ mod tests {
     #[test]
     fn a_partial_backend_and_an_unnamed_server_keep_their_old_meaning() {
         assert!(!PaneObservation::partial(Vec::new()).may_hide("%9", Some("default")));
-        assert!(!silent("other", rows()).may_hide("%9", None));
+        assert!(silent("other", rows()).may_hide("%9", None));
+        assert!(!PaneObservation::complete(rows()).may_hide("%9", None));
         assert!(silent("default", Vec::new()).may_hide("%9", None));
         // Which server failed is not known: any of them may be the one.
         assert!(PaneObservation::incomplete(rows()).may_hide("%9", Some("default")));
-        // The two spellings of one tmux server.
-        assert!(silent("default", Vec::new()).may_hide("%9", Some("/tmp/tmux-501/default")));
+    }
+
+    #[test]
+    fn sockets_of_one_name_in_two_directories_are_two_servers() {
+        let elsewhere = silent("/custom/tmux-501/default", rows());
+        assert!(!elsewhere.may_hide("%9", Some("/tmp/tmux-501/default")));
+        assert!(elsewhere.may_hide("%9", Some("/custom/tmux-501/default")));
+        // A short name does not say which of them it is.
+        assert!(elsewhere.may_hide("%9", Some("default")));
+    }
+
+    #[test]
+    fn a_prompt_checked_for_too_long_is_not_typed() {
+        let limit = Duration::from_secs(5);
+        assert!(still_awaited(Instant::now(), limit, "%3").is_ok());
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else {
+            return;
+        };
+        let error = still_awaited(long_ago, limit, "%3").unwrap_err();
+        assert!(error.contains("Nothing was sent"), "{error}");
     }
 }

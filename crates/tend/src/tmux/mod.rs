@@ -1026,7 +1026,7 @@ impl PaneScan {
         self.observation.unanswered.extend(observation.unanswered);
     }
 
-    /// A socket that gave no usable answer.
+    /// A socket, by path, that gave no usable answer.
     fn add_unanswered(&mut self, socket: String, error: TmuxError) {
         self.observation.unanswered.push(socket);
         self.add_failure(error);
@@ -1074,7 +1074,7 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
     for sock in &sockets {
         let Some(sock_str) = sock.to_str() else {
             scan.add_unanswered(
-                socket_short_name(&sock.to_string_lossy()),
+                sock.to_string_lossy().into_owned(),
                 TmuxError::BadOutput("non-UTF-8 tmux socket path".into()),
             );
             continue;
@@ -1099,7 +1099,7 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
                         }
                         if !observed.is_complete() {
                             scan.add_unanswered(
-                                socket.clone(),
+                                sock_str.to_owned(),
                                 TmuxError::BadOutput(format!(
                                     "malformed list-panes output from socket {socket}",
                                 )),
@@ -1108,7 +1108,10 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
                         scan.add_observation(observed);
                     }
                     Err(error) => {
-                        scan.add_unanswered(socket, TmuxError::BadOutput(error.to_string()));
+                        scan.add_unanswered(
+                            sock_str.to_owned(),
+                            TmuxError::BadOutput(error.to_string()),
+                        );
                     }
                 }
             }
@@ -1120,10 +1123,10 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
                 if is_stale_socket_error(&stderr) {
                     scan.add_stopped_server(socket_short_name(sock_str));
                 } else {
-                    scan.add_unanswered(socket_short_name(sock_str), TmuxError::NonZero(stderr));
+                    scan.add_unanswered(sock_str.to_owned(), TmuxError::NonZero(stderr));
                 }
             }
-            Err(e) => scan.add_unanswered(socket_short_name(sock_str), e),
+            Err(e) => scan.add_unanswered(sock_str.to_owned(), e),
         }
     }
     scan
@@ -2137,7 +2140,7 @@ mod tests {
             Some("default"),
         ));
         scan.add_unanswered(
-            "amux".into(),
+            "/tmp/tmux-501/amux".into(),
             TmuxError::Timeout {
                 command: "tmux -S amux list-panes".into(),
                 timeout: Duration::from_secs(1),
