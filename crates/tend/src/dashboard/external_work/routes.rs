@@ -168,7 +168,10 @@ async fn outbound(State(state): State<AppState>) -> Response {
                     let mut value = json!(row);
                     value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
                     let sent = row.state == super::store::State::Sent
-                        && row.request_id.as_deref().is_some_and(|id| !id.is_empty());
+                        && row
+                            .request_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty());
                     if sent && charged.contains(&row.id) {
                         value["unasked"] = json!(true);
                     }

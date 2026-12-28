@@ -120,7 +120,7 @@ const EN = {
     off: "Text-only questions: each new one waits for you.",
     on: (until, used, limit) => (used >= limit
       ? `Sending text-only questions without asking is on until ${until}, but its limit is used up: ${used} of ${limit} used in the last 24 hours. New ones wait for you until there is room again. The first request of each engagement always waits.`
-      : `Sending text-only questions without asking is on until ${until} · ${used} of ${limit} used in the last 24 hours. The first request of each engagement still waits for you.`),
+      : `Sending text-only questions without asking is on until ${until} · ${used} of ${limit} used in the last 24 hours. The first request of each engagement always waits for you.`),
     unavailable: "Couldn't load whether text-only questions go out without asking you.",
     turnOn: "Send without asking…",
     change: "Change…",
@@ -144,7 +144,7 @@ const EN = {
   externalCloseConfirm: (name, task) => `Close ${name}'s engagement on ${task}? What it has not finished is cancelled.`,
   externalClosed: "Engagement closed.",
   externalAskTitle: (name, task) => `Ask ${name} · ${task}`,
-  externalAskHelp: "Each request with new content waits at the top of Your turn on Home until you approve exactly what goes out. The first request of each engagement always waits. After that, a text-only one can go out at once when it is identical to one you approved before in the same engagement, or while sending without asking is on for the participant, its 24-hour limit is not used up and the text check finds nothing. One with a file or a repository link always waits. The answer comes back there too.",
+  externalAskHelp: "The first request of each engagement always needs your approval. After that, a text-only request identical to one you approved in the same engagement can go out without asking. New text can do so only while sending without asking is on for the participant, its 24-hour limit is not used up and the text check finds nothing. A request with a file or a repository link always needs your approval. Requests that need approval wait at the top of Your turn on Home, where you see exactly what goes out. Answers appear there too.",
   externalAskObjective: "What should it do?",
   externalAskCriterion: "When is it done?",
   externalAskRepo: "Repository link (optional)",
@@ -942,7 +942,7 @@ const KO = {
     off: "텍스트만 있는 질문: 새 질문마다 승인을 기다립니다.",
     on: (until, used, limit) => (used >= limit
       ? `텍스트만 있는 질문을 묻지 않고 보내기: ${until}까지 켜져 있지만 한도를 다 썼습니다 (최근 24시간 한도 ${limit}개 중 ${used}개 사용). 한도에 여유가 생길 때까지 새 질문은 승인을 기다립니다. 참여마다 첫 요청은 항상 승인을 기다립니다.`
-      : `텍스트만 있는 질문을 묻지 않고 보내기: ${until}까지 켜짐 · 최근 24시간 한도 ${limit}개 중 ${used}개 사용. 참여마다 첫 요청은 그래도 승인을 기다립니다.`),
+      : `텍스트만 있는 질문을 묻지 않고 보내기: ${until}까지 켜짐 · 최근 24시간 한도 ${limit}개 중 ${used}개 사용. 참여마다 첫 요청은 항상 승인을 기다립니다.`),
     unavailable: "텍스트만 있는 질문이 묻지 않고 나가는지 불러오지 못했습니다.",
     turnOn: "묻지 않고 보내기…",
     change: "바꾸기…",
@@ -966,7 +966,7 @@ const KO = {
   externalCloseConfirm: (name, task) => `${task}에 연 ${name}의 참여를 닫을까요? 끝나지 않은 일은 취소됩니다.`,
   externalClosed: "참여를 닫았습니다.",
   externalAskTitle: (name, task) => `${name}에게 맡기기 · ${task}`,
-  externalAskHelp: "내용이 새로운 요청은 홈의 내 차례 맨 위에서 확인하고 승인해야 나갑니다. 참여마다 첫 요청은 항상 승인을 기다립니다. 그 뒤로 텍스트만 있는 질문은 같은 참여에서 전에 승인한 것과 내용이 똑같거나, 그 참가자에게 묻지 않고 보내기가 켜져 있고 24시간 한도가 남아 있으며 글 검사에 걸리는 것이 없으면 바로 나갈 수 있습니다. 파일이나 저장소 링크가 있으면 항상 승인을 기다립니다. 답변도 그곳에 표시됩니다.",
+  externalAskHelp: "새 연결의 첫 요청은 항상 승인이 필요합니다. 같은 참가자라도 참여를 새로 열면 마찬가지입니다. 그 뒤에는 같은 참여에서 승인한 요청과 내용이 똑같은 텍스트만 있는 질문은 묻지 않고 나갈 수 있습니다. 새로 쓴 글은 그 참가자에게 묻지 않고 보내기가 켜져 있고, 24시간 한도가 남아 있으며, 글 검사에 걸리는 것이 없을 때만 묻지 않고 나갈 수 있습니다. 파일이나 저장소 링크가 있는 요청은 항상 승인이 필요합니다. 승인이 필요한 요청은 홈의 내 차례 맨 위에서 보낼 내용을 그대로 확인하고 승인합니다. 답변도 그곳에 표시됩니다.",
   externalAskObjective: "무엇을 할까요?",
   externalAskCriterion: "어떻게 되면 끝인가요?",
   externalAskRepo: "저장소 링크 (선택)",

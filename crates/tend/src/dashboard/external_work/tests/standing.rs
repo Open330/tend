@@ -1889,7 +1889,8 @@ async fn turning_off_what_cannot_be_read_works_or_fails_loudly() {
 }
 
 /// A charged row is listed as `unasked` only once the mailbox has it: not
-/// while it waits or is on its way, without a request id, or refused.
+/// while it waits or is on its way, with a missing or blank request id, or
+/// refused.
 #[tokio::test]
 async fn the_outbound_list_says_unasked_only_of_what_was_sent() {
     async fn unasked(env: &Env, id: &str) -> Option<Value> {
@@ -1904,6 +1905,12 @@ async fn the_outbound_list_says_unasked_only_of_what_was_sent() {
         let env = env().await;
         let (engagement, _) = standing(&env, 5).await;
         let row = held(&env, &engagement, on_its_way);
+        // `mark_dispatching` dates the row to 1970, outside the list's window.
+        env.state.outbound.execute_for_test(&format!(
+            "UPDATE outbound SET updated_at = {} WHERE id = '{}'",
+            now(),
+            row.id
+        ));
         assert_eq!(unasked(&env, &row.id).await, None, "{on_its_way}");
         sweep(&env).await;
         let sent = env.state.outbound.get(&row.id).unwrap().unwrap();
@@ -1912,6 +1919,7 @@ async fn the_outbound_list_says_unasked_only_of_what_was_sent() {
         for change in [
             "state = 'refused'",
             "state = 'sent', request_id = ''",
+            "request_id = ' \t\n'",
             "request_id = NULL",
         ] {
             env.state.outbound.execute_for_test(&format!(
