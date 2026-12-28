@@ -368,7 +368,9 @@ impl CollaborationStore {
         if replied_at.is_some_and(|at| now - at >= super::system_asks::SYSTEM_ASK_STALE_AFTER) {
             return Ok(None);
         }
-        if !parent.reply_wake_owed()
+        // A question closed because its asker is gone has no answer to hand on.
+        if parent.closure.is_some()
+            || !parent.reply_wake_owed()
             || replied_at.is_none_or(|at| now - at < SENDER_GONE_GRACE)
             || parent
                 .sender_follow

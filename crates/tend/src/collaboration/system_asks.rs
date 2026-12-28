@@ -331,7 +331,9 @@ pub(super) fn still_waiting(
             parent.status == RequestStatus::Queued && parent.review_held()
         }
         SystemAskKind::ReplyWake => {
+            // An item about a closed question was opened by an older Tend.
             parent.reply_wake_owed()
+                && parent.closure.is_none()
                 && parent
                     .sender_follow
                     .as_ref()
