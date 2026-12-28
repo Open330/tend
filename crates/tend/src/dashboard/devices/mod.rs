@@ -343,9 +343,13 @@ fn folder_key(path: &str) -> &str {
 /// screens wait for an answer.
 const FOLDER_START_SECS: i64 = 10 * 60;
 
+static NEXT_FOLDER_HOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// New work started, or being started, in one host's folder.
 #[derive(Debug, Clone)]
 pub(in crate::dashboard) struct FolderStart {
+    /// Its hold, while the start is still being checked.
+    hold: Option<u64>,
     device: String,
     key: String,
     host: String,
@@ -357,17 +361,19 @@ pub(in crate::dashboard) struct FolderStart {
 
 /// A folder held for one start. Dropped, it lets go of the folder unless
 /// the start was reserved by then, whatever ended the request.
+///
+/// Each request has its own hold, also a retry with the same key: one of
+/// them ending never lets go of what another still holds.
 pub(in crate::dashboard) struct FolderHold<'a> {
     devices: &'a Devices,
-    device: String,
-    key: String,
+    id: u64,
 }
 
 impl Drop for FolderHold<'_> {
     fn drop(&mut self) {
         self.devices
             .folder_start_list()
-            .retain(|s| s.work.is_some() || s.device != self.device || s.key != self.key);
+            .retain(|s| s.hold != Some(self.id));
     }
 }
 
@@ -1147,27 +1153,23 @@ impl Devices {
         let mine = |s: &FolderStart| s.device == device && s.key == key;
         if let Some(start) = starts
             .iter()
-            .rev()
-            .find(|s| s.host == host && s.project == project && !mine(s))
+            .filter(|s| s.host == host && s.project == project && !mine(s))
+            .max_by_key(|s| s.work.is_some())
         {
             return Err(Box::new(start.clone()));
         }
-        if !starts.iter().any(mine) {
-            starts.push(FolderStart {
-                device: device.to_owned(),
-                key: key.to_owned(),
-                host: host.to_owned(),
-                project: project.to_owned(),
-                work: None,
-                at: now_unix(),
-            });
-        }
-        drop(starts);
-        Ok(FolderHold {
-            devices: self,
+        let id = NEXT_FOLDER_HOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        starts.push(FolderStart {
+            hold: Some(id),
             device: device.to_owned(),
             key: key.to_owned(),
-        })
+            host: host.to_owned(),
+            project: project.to_owned(),
+            work: None,
+            at: now_unix(),
+        });
+        drop(starts);
+        Ok(FolderHold { devices: self, id })
     }
 
     /// Record a reserved start in its folder, held before or not.
@@ -1175,6 +1177,7 @@ impl Devices {
         let mut starts = self.folder_start_list();
         starts.retain(|s| s.device != start.device || s.key != start.key);
         starts.push(FolderStart {
+            hold: None,
             device: start.device.clone(),
             key: start.key.clone(),
             host: host.to_owned(),

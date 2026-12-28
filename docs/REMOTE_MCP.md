@@ -152,7 +152,8 @@ folder's session. Now:
   not show in `list_hosts` yet. This keeps a lost answer retried under a new
   key, or two apps passing on the same request, from making two sessions.
   `new_session: true` starts a separate one. A restart of `tendd` forgets
-  these starts.
+  these starts. While another request's start is still being checked, the 409
+  has no `recent_start`: call again with the same key in a few seconds.
 
 These checks are the remote MCP endpoint's; the person picks from the phone
 app's own start form, which lists the first 12 folders and finds the others

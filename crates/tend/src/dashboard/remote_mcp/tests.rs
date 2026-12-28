@@ -2803,6 +2803,15 @@ async fn start_work_starts_once_while_the_new_session_does_not_show_yet() {
             .count();
         assert_eq!(started, 1, "{a} {b}");
         assert_eq!(launched.lock().unwrap().len(), 1);
+        let other = [&a, &b]
+            .into_iter()
+            .map(content)
+            .find(|answer| answer["state"] != "started")
+            .unwrap();
+        assert_eq!(other["status"], 409, "{other}");
+        let named = other.get("recent_start").is_some();
+        let hint = other["hint"].as_str().unwrap();
+        assert_eq!(hint.contains("do not start it again"), named, "{other}");
 
         // Later, under a new key.
         let again = tool(&app, &first, "start_work", start_args("/w/approved/")).await;
@@ -2837,6 +2846,7 @@ async fn start_work_offers_sessions_in_the_projects_worktrees() {
             agent_in("inner", "%4", "/w/tend/other-app", now),
             agent_in("own", "%5", "/w/tend", now),
             agent_in("beside", "%6", "/w/tend2/.claude/worktrees/x", now),
+            agent_in("nowhere", "%7", "", now),
         ]),
         true,
     )
@@ -2850,6 +2860,12 @@ async fn start_work_offers_sessions_in_the_projects_worktrees() {
     assert!(sessions[0].get("folder").is_none(), "{offered}");
     assert_eq!(sessions[1]["folder"], copy);
     assert!(launched.lock().unwrap().is_empty(), "nothing started");
+
+    // A session whose folder is not known is in no folder, not in `/`.
+    let mut root = start_args("/");
+    root["confirm_home"] = json!(true);
+    let root = tool(&app, &operate, "start_work", root).await;
+    assert!(content(&root).get("existing_sessions").is_none(), "{root}");
 }
 
 /// An offered session's title is the one its Fleet answer shows: a title

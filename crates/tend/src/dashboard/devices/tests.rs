@@ -4186,6 +4186,9 @@ async fn a_folder_is_held_until_its_start_ends_without_running() {
     assert!(devices.hold_folder("b", "k2", "mini", "/w/tend").is_err());
     assert!(devices.hold_folder("b", "k2", "mini", "/w/other").is_ok());
     assert!(devices.hold_folder("b", "k2", "mbp", "/w/tend").is_ok());
+    // A retry with the same key that ends first leaves the folder held.
+    drop(devices.hold_folder("a", "k1", "mini", "/w/tend").unwrap());
+    assert!(devices.hold_folder("b", "k2", "mini", "/w/tend").is_err());
     drop(hold);
     drop(devices.hold_folder("b", "k2", "mini", "/w/tend").unwrap());
 

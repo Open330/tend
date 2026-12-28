@@ -1304,6 +1304,10 @@ const WORKTREES: [&str; 2] = [".claude/worktrees/", ".worktrees/"];
 /// project: a parent folder such as `~/work` holds many.
 fn same_project(cwd: &str, project: &str) -> Option<bool> {
     let plain = |path: &str| path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    // A folder its host did not report, or kept private.
+    if cwd.is_empty() {
+        return None;
+    }
     let (cwd, project) = (plain(cwd), plain(project));
     if cwd == project {
         return Some(true);
@@ -1416,6 +1420,15 @@ async fn take_folder<'a>(
         .devices
         .hold_folder(device, key, host, project)
         .map_err(|recent| {
+            // Still being checked: it may yet be refused.
+            if recent.work.is_none() {
+                return json!({
+                    "error": "another request is starting work in this folder right now; this one started nothing",
+                    "host": host,
+                    "project": project,
+                    "hint": "call start_work again in a few seconds with the same idempotency_key: it names the work the other request started, or starts this one if that was refused",
+                });
+            }
             let continue_it = if missing.is_empty() {
                 ""
             } else {
