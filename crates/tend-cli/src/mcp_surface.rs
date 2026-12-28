@@ -315,7 +315,13 @@ fn route_status(mut args: Value) -> Result<Routed, String> {
                     "name a pane on that host, or use host=all for the Fleet summary".into(),
                 );
             }
-            return Ok(routed("tend_fleet_capture", copy(&args, &["host", "pane"])));
+            return Ok(routed(
+                "tend_fleet_capture",
+                copy(
+                    &args,
+                    &["host", "pane", "include_capture", "max_capture_lines"],
+                ),
+            ));
         }
         None => {}
     }
@@ -325,9 +331,13 @@ fn route_status(mut args: Value) -> Result<Routed, String> {
             copy(&args, &["query", "limit", "refresh", "exclude_sessions"]),
         ));
     }
-    if args.get("pane").is_none() && args.get("history_limit").is_some() {
+    // 0 is no history. To the retired tool it is all of it, with full=true.
+    let history = args
+        .get("history_limit")
+        .filter(|limit| **limit != json!(0));
+    if args.get("pane").is_none() && history.is_some() {
         let mut out = copy(&args, &["full"]);
-        if let Some(limit) = args.get("history_limit") {
+        if let Some(limit) = history {
             out.insert("limit".into(), limit.clone());
         }
         return Ok(routed("tend_recent_prompts", out));
@@ -928,6 +938,12 @@ mod tests {
         let prompts = route_ok("tend_status", json!({"history_limit": 5}));
         assert_eq!(prompts.name, "tend_recent_prompts");
         assert_eq!(prompts.args, json!({"limit": 5}));
+        for full in [false, true] {
+            let none = route_ok("tend_status", json!({"history_limit": 0, "full": full}));
+            assert_eq!(none.name, "tend_status", "0 is no history, not all of it");
+        }
+        let quiet = json!({"host": "mini", "pane": "%3", "include_capture": false});
+        assert_eq!(route_ok("tend_status", quiet.clone()).args, quiet);
         let pane = route_ok("tend_status", json!({"pane": "%1", "history_limit": 5}));
         assert_eq!(pane.name, "tend_status");
         assert_eq!(

@@ -82,6 +82,39 @@ fn current_attention(agent: &tend::Agent) -> Option<String> {
     .map(|s| crate::truncate_cell(s, 160))
 }
 
+fn fleet_agent_row(agent: &tend::Agent) -> Value {
+    json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
+        "agent_session_id":agent.session_id,"state":agent.state,
+        "rate_limit_scope":agent.rate_limit_scope,"rate_limit_source":agent.rate_limit_source,
+        "rate_limited_until":agent.rate_limited_until.and_then(timestamp),
+        "attention":current_attention(agent)})
+}
+
+/// One pane of a Fleet host and its agent, from the published list: no
+/// screen is read.
+pub fn fleet_pane_view(
+    snapshot: &tend::fleet::FleetSnapshot,
+    alias: &str,
+    key: &tend::PaneKey,
+) -> Value {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias);
+    let remote = host.and_then(|host| host.remote.as_ref());
+    let socket = &key.window.session.endpoint.socket;
+    let agents: Vec<_> = remote
+        .iter()
+        .flat_map(|remote| &remote.agents)
+        .filter(|agent| {
+            agent.pane.as_deref() == Some(key.pane_id.as_str())
+                && agent.tmux_socket.as_deref().is_none_or(|known| {
+                    tend::backend::pane_endpoints_match(Some(&key.pane_id), known, socket)
+                })
+        })
+        .map(fleet_agent_row)
+        .collect();
+    json!({"host":alias,"host_state":host.map(|host| host.state),"pane_key":key,
+        "observed_at":remote.and_then(|remote| timestamp(remote.observed_at)),"agents":agents})
+}
+
 pub fn fleet_view(snapshot: &tend::fleet::FleetSnapshot, full: bool) -> Value {
     if full {
         return json!(snapshot);
@@ -91,13 +124,7 @@ pub fn fleet_view(snapshot: &tend::fleet::FleetSnapshot, full: bool) -> Value {
             .filter(|agent| agent.state != tend::AgentState::Stopped).collect();
         active.sort_by(|a,b| (&a.pane, &a.session_id).cmp(&(&b.pane, &b.session_id)));
         let count = active.len();
-        let agents: Vec<_> = active.into_iter().take(MAX_FLEET_AGENTS).map(|agent| {
-            json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
-                "agent_session_id":agent.session_id,"state":agent.state,
-                "rate_limit_scope":agent.rate_limit_scope,"rate_limit_source":agent.rate_limit_source,
-                "rate_limited_until":agent.rate_limited_until.and_then(timestamp),
-                "attention":current_attention(agent)})
-        }).collect();
+        let agents: Vec<_> = active.into_iter().take(MAX_FLEET_AGENTS).map(fleet_agent_row).collect();
         json!({"alias":host.alias,"local":host.local,"node_id":host.node_id,
             "labels":host.labels,"capabilities":host.capabilities,"mode":host.mode,"state":host.state,
             "tend_version":host.tend_version,"daemon_generation":host.daemon_generation,"latency_ms":host.latency_ms,
@@ -150,6 +177,29 @@ pub async fn require_reply_wake_withdraw(client: &Client, ids: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fleet_pane_read_without_its_screen_names_its_own_agent_only() {
+        let mut host = crate::fleet_watch::tests::host();
+        let remote = host.remote.as_mut().unwrap();
+        let key = tend::PaneKey::from_pane(tend::HostKind::Tmux, &remote.panes[0]);
+        let agent = |id: &str, socket: &str| {
+            let mut agent =
+                crate::tests::agent(id, Some("%1"), tend::AgentState::Working, "a prompt");
+            agent.tmux_socket = Some(socket.into());
+            agent
+        };
+        remote.agents = vec![agent("mine", "default"), agent("other", "work")];
+        let snapshot = tend::fleet::FleetSnapshot {
+            generated_at: time::OffsetDateTime::now_utc(),
+            hosts: vec![host],
+        };
+        let view = fleet_pane_view(&snapshot, "dev", &key);
+        assert_eq!(view["agents"].as_array().unwrap().len(), 1, "{view}");
+        assert_eq!(view["agents"][0]["agent_session_id"], "mine");
+        assert_eq!(view["host_state"], "online");
+        assert!(view.get("capture").is_none());
+    }
 
     #[tokio::test]
     async fn history_bounds_and_capability_are_enforced_over_ipc() {
