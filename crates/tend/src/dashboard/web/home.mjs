@@ -26,12 +26,20 @@ const tx = (value) => textOf(S, value);
 /// Each read gives up after this long, so one slow host cannot hold the
 /// board (the next poll starts only when this one ended).
 const READ_TIMEOUT_MS = 8000;
+/// Queue items per host in the board read: tendd's default, and the most it
+/// serves (`MAX_QUEUE_LIMIT`).
+const HOME_LIMIT = 100;
+const HOME_LIMIT_MAX = 500;
 
 const state = {
   data: { decisions: null, history: null, fleet: null, access: null, server: null },
   errors: { decisions: null, fleet: null, history: null },
   connection: "connecting",
   generation: 0,
+  /// Items per host the board read asks for (`limit`, raised only by the
+  /// person) and the last one it settled at (`shown`): they differ exactly
+  /// while a change is being read. `failed`: the last raise was not read.
+  more: { limit: HOME_LIMIT, shown: HOME_LIMIT, failed: false },
   lost: false,
   /// May read but not operate (`public_read`, auth off, a signed-in
   /// viewer): Explore and Messages read-only, Home's operator notice.
@@ -213,6 +221,13 @@ function openKept(access, queueAuthorized = false) {
   // refuses its token. Scope its receipts to that accepted credential.
   const identity = identityOf(access || (queueAuthorized && token ? {} : null), token, window.location.origin);
   if (!identity || identity === state.kept.identity) return;
+  // Someone else now: how much the last person asked to read is not theirs.
+  // This runs inside a poll, so the refresh is the read right after it.
+  if (state.kept.identity && state.more.limit !== HOME_LIMIT) {
+    state.more.limit = HOME_LIMIT;
+    state.more.failed = false;
+    refresh();
+  }
   state.kept = { identity };
   state.notices = [];
   for (const entry of loadPending(storage(), identity)) {
@@ -1480,6 +1495,50 @@ function noteText(note) {
   return String(note.text || "");
 }
 
+/// Read up to `limit` items per host from now on. One change at a time: a
+/// press while one is being read does nothing.
+function readUpTo(limit) {
+  const { more } = state;
+  if (more.limit !== more.shown || limit === more.limit) return;
+  more.limit = limit;
+  more.failed = false;
+  render();
+  refresh();
+}
+
+/// Under Your turn's notes when a host's queue was cut: read more of it, up
+/// to what tendd serves, and back. It never says the list is whole; the
+/// notes and the count's "+" say what is missing. Only the daemon's board
+/// takes a limit, so the fallback queue offers no larger read.
+function readMoreRow(notes) {
+  const { limit, shown, failed } = state.more;
+  const served = Boolean(state.data.server);
+  const cut = served && notes.some((note) => note.key === "more");
+  const reading = limit !== shown;
+  if (!cut && !reading && shown === HOME_LIMIT) return null;
+  const row = el("div", "row load-more");
+  const words = reading ? S.loading
+    : cut && failed ? S.moreFailed(shown)
+    : cut && shown >= HOME_LIMIT_MAX ? S.moreCapped(shown)
+    : served && shown > HOME_LIMIT ? S.moreShown(shown) : null;
+  if (words) {
+    const line = el("span", "lane-note quiet", words);
+    line.setAttribute("role", "status");
+    row.append(line);
+  }
+  const offer = (label, to) => {
+    const control = button(label, () => readUpTo(to), "btn ghost small");
+    control.disabled = reading;
+    row.append(control);
+  };
+  if (cut && shown < HOME_LIMIT_MAX) {
+    const next = Math.min(shown * 2, HOME_LIMIT_MAX);
+    offer(S.showMore(next), next);
+  }
+  if (shown > HOME_LIMIT) offer(S.showFewer(HOME_LIMIT), HOME_LIMIT);
+  return row;
+}
+
 function turnFilterControls() {
   const controls = el("div", "seg turn-filters");
   controls.setAttribute("role", "group");
@@ -1674,7 +1733,9 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
-  if (filtered && !data.groups.length && ![data.approvals, data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
+  const readMore = lane === "needsYou" ? readMoreRow(data.notes) : null;
+  if (readMore) body.append(readMore);
+  if (filtered&& !data.groups.length && ![data.approvals, data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
     body.append(el("div", "lane-empty", S.noMatchingDecisions));
   }
   // External participants come first: what waits for the owner before it
@@ -4045,6 +4106,7 @@ function dropPrivate() {
   evidenceBoxes.clear();
   unfiltered ={ key: null, generation: null, decisions: [] };
   state.turnBatch = null;
+  state.more = { limit: HOME_LIMIT, shown: HOME_LIMIT, failed: false };
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
@@ -4143,13 +4205,26 @@ async function poll() {
   // where a proxy does not forward it (the Windows app) or a credential
   // may only decide (a paired device), the queue and the Fleet snapshot,
   // laid out here.
-  const [home, history, access] = await Promise.allSettled([
-    read("/api/home"),
+  // The limit as this poll began: a press meanwhile is the next poll's.
+  let { limit } = state.more;
+  const boardRead = () => read(limit === HOME_LIMIT ? "/api/home" : `/api/home?limit=${limit}`);
+  let [home, history, access] = await Promise.allSettled([
+    boardRead(),
     // tend's own closures too, with why (`decision_history_closures_v1`).
     read("/api/decisions/history?closures=true"),
     read("/api/access"),
   ]);
   if (!current()) return;
+  // A larger read that failed (a slow host, say) gives way to the one that
+  // worked, and is not asked for again until the person does.
+  if (home.status === "rejected" && !home.reason.auth && limit > state.more.shown) {
+    limit = state.more.shown;
+    [home] = await Promise.allSettled([boardRead()]);
+    if (!current()) return;
+    state.more.limit = limit;
+    state.more.failed = true;
+  }
+  state.more.shown = limit;
   let decisions;
   let fleet;
   if (home.status === "fulfilled") {
