@@ -2778,6 +2778,96 @@ async fn start_work_offers_the_session_already_running_in_that_folder() {
     assert_eq!(launched.lock().unwrap().len(), 2);
 }
 
+/// Work just started in a folder, whose agents do not show yet: the same
+/// request under a new key, or from another app, starts nothing more. A
+/// refused start holds nothing.
+#[tokio::test]
+async fn start_work_starts_once_while_the_new_session_does_not_show_yet() {
+    for followups in [true, false] {
+        let (app, launched) = work_start_app_with(json!([]), followups).await;
+        let first = connect(&app, "", "operate").await;
+        let second = connect(&app, "", "operate").await;
+        let mut wrong = start_args("/w/approved");
+        wrong["pipeline"] = json!("nope");
+        let refused = tool(&app, &first, "start_work", wrong).await;
+        assert_eq!(content(&refused)["status"], 400, "{refused}");
+
+        // At once, from two apps: one starts.
+        let (a, b) = tokio::join!(
+            tool(&app, &first, "start_work", start_args("/w/approved")),
+            tool(&app, &second, "start_work", start_args("/w/approved")),
+        );
+        let started = [&a, &b]
+            .iter()
+            .filter(|answer| content(answer)["state"] == "started")
+            .count();
+        assert_eq!(started, 1, "{a} {b}");
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        let other = [&a, &b]
+            .into_iter()
+            .map(content)
+            .find(|answer| answer["state"] != "started")
+            .unwrap();
+        assert_eq!(other["status"], 409, "{other}");
+        let named = other.get("recent_start").is_some();
+        let hint = other["hint"].as_str().unwrap();
+        assert_eq!(hint.contains("do not start it again"), named, "{other}");
+
+        // Later, under a new key.
+        let again = tool(&app, &first, "start_work", start_args("/w/approved/")).await;
+        let again = content(&again);
+        assert_eq!(again["status"], 409, "{again}");
+        assert_eq!(
+            again["recent_start"]["work"],
+            json!(launched.lock().unwrap()[0].work)
+        );
+        let hint = again["hint"].as_str().unwrap();
+        assert_eq!(hint.contains("send_followup"), followups, "{hint}");
+        assert_eq!(launched.lock().unwrap().len(), 1, "nothing more started");
+
+        // The person wants a separate one.
+        let mut separate = start_args("/w/approved");
+        separate["new_session"] = json!(true);
+        let started = tool(&app, &second, "start_work", separate).await;
+        assert_eq!(content(&started)["state"], "started", "{started}");
+        assert_eq!(launched.lock().unwrap().len(), 2);
+    }
+}
+
+/// A session in one of the project's worktrees is offered, after those in
+/// the folder itself. One in another folder inside it is another project's.
+#[tokio::test]
+async fn start_work_offers_sessions_in_the_projects_worktrees() {
+    let now = "2026-12-21T11:00:00Z";
+    let copy = "/w/tend/.claude/worktrees/login";
+    let (app, launched) = work_start_app_with(
+        json!([
+            agent_in("copy", "%3", copy, now),
+            agent_in("inner", "%4", "/w/tend/other-app", now),
+            agent_in("own", "%5", "/w/tend", now),
+            agent_in("beside", "%6", "/w/tend2/.claude/worktrees/x", now),
+            agent_in("nowhere", "%7", "", now),
+        ]),
+        true,
+    )
+    .await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    let offered = content(&offered);
+    let sessions = offered["existing_sessions"].as_array().unwrap();
+    let ids: Vec<_> = sessions.iter().map(|s| s["session_id"].clone()).collect();
+    assert_eq!(ids, ["own", "copy"], "{offered}");
+    assert!(sessions[0].get("folder").is_none(), "{offered}");
+    assert_eq!(sessions[1]["folder"], copy);
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+
+    // A session whose folder is not known is in no folder, not in `/`.
+    let mut root = start_args("/");
+    root["confirm_home"] = json!(true);
+    let root = tool(&app, &operate, "start_work", root).await;
+    assert!(content(&root).get("existing_sessions").is_none(), "{root}");
+}
+
 /// An offered session's title is the one its Fleet answer shows: a title
 /// holding an external participant's wake is left out whole, also when the
 /// wake starts past where a title is cut.

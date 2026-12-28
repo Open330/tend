@@ -4176,3 +4176,46 @@ async fn the_device_fleet_hands_out_missed_answers_after_a_cursor() {
     let (_, plain) = call(&app, "GET", "/api/device/fleet", Some(&token), None).await;
     assert!(plain.get("chat_cursor").is_none());
 }
+
+/// A folder is held by one start at a time, let go when the start ran
+/// nothing, and free again once its agents had time to show.
+#[tokio::test]
+async fn a_folder_is_held_until_its_start_ends_without_running() {
+    let devices = Devices::open(None).await.unwrap();
+    let hold = devices.hold_folder("a", "k1", "mini", "/w/tend/").unwrap();
+    assert!(devices.hold_folder("b", "k2", "mini", "/w/tend").is_err());
+    assert!(devices.hold_folder("b", "k2", "mini", "/w/other").is_ok());
+    assert!(devices.hold_folder("b", "k2", "mbp", "/w/tend").is_ok());
+    // A retry with the same key that ends first leaves the folder held.
+    drop(devices.hold_folder("a", "k1", "mini", "/w/tend").unwrap());
+    assert!(devices.hold_folder("b", "k2", "mini", "/w/tend").is_err());
+    drop(hold);
+    drop(devices.hold_folder("b", "k2", "mini", "/w/tend").unwrap());
+
+    let start = |key: &str| match devices
+        .reserve_start(OPERATOR_START_ID, key, b"print", "w1")
+        .unwrap()
+    {
+        Reservation::New(start) => start,
+        _ => panic!("a new start"),
+    };
+    let hold = devices
+        .hold_folder(OPERATOR_START_ID, "k3", "mini", "/w/tend")
+        .unwrap();
+    devices.note_folder_start(&start("k3"), "mini", "/w/tend");
+    drop(hold);
+    let found = devices
+        .hold_folder("b", "k4", "mini", "/w/tend")
+        .err()
+        .unwrap();
+    assert_eq!(found.work.as_deref(), Some("w1"));
+    devices.forget_folder_start(OPERATOR_START_ID, "k3");
+    drop(devices.hold_folder("b", "k4", "mini", "/w/tend").unwrap());
+
+    devices.finish_start(OPERATOR_START_ID, "k3", "started", None);
+    devices.note_folder_start(&start("k5"), "mini", "/w/tend");
+    devices.age_folder_starts(570);
+    assert!(devices.hold_folder("b", "k6", "mini", "/w/tend").is_err());
+    devices.age_folder_starts(30);
+    assert!(devices.hold_folder("b", "k6", "mini", "/w/tend").is_ok());
+}
