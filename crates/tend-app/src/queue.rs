@@ -8,6 +8,8 @@
 //! (decided here, on the phone, on another host) takes its toast with it.
 
 use serde_json::Value;
+
+use crate::words::Lang;
 use std::collections::BTreeSet;
 
 /// At most this many separate toasts per read; more become one summary.
@@ -33,11 +35,11 @@ pub struct Item {
 
 impl Item {
     #[must_use]
-    pub fn heading(&self) -> &'static str {
+    pub fn heading(&self, lang: Lang) -> &'static str {
         match self.kind {
-            Kind::Question => "An agent asks you",
-            Kind::Review => "A result to review",
-            Kind::Waiting => "An agent is waiting",
+            Kind::Question => lang.question(),
+            Kind::Review => lang.review(),
+            Kind::Waiting => lang.waiting(),
         }
     }
 }

@@ -17,6 +17,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::System::UserProfile::GlobalizationPreferences;
 use wry::http::{header, Response as HttpResponse};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
@@ -28,6 +29,7 @@ use crate::poller::{Poller, Report};
 use crate::proxy;
 use crate::queue::Toast;
 use crate::settings;
+use crate::words::Lang;
 use crate::Command;
 
 /// Light ink for the dimmed rooms and the working room.
@@ -102,6 +104,13 @@ fn single_instance(dir: &Path, open: Option<&Option<String>>) -> Option<File> {
         let _ = std::fs::write(dir.join(OPEN_REQUEST), item.clone().unwrap_or_default());
     }
     None
+}
+
+/// The first language in the person's Windows language list.
+fn language() -> Lang {
+    GlobalizationPreferences::Languages()
+        .and_then(|languages| languages.GetAt(0))
+        .map_or(Lang::En, |tag| Lang::of(&tag.to_string_lossy()))
 }
 
 fn home_url(item: Option<&str>) -> String {
@@ -233,7 +242,7 @@ fn open_home(
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
             .set_title(identity::DISPLAY_NAME)
-            .set_description(format!("Home did not open: {why}"))
+            .set_description(language().home_did_not_open(&why))
             .show();
         SHOWN.store(false, Ordering::SeqCst);
     });
@@ -365,13 +374,18 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
         }));
     }
 
+    let lang = language();
     let menu = Menu::new();
-    let open_item = MenuItem::new("Open Home", true, None);
-    let notify_item = CheckMenuItem::new("Notifications", true, true, None);
-    let autostart_item =
-        CheckMenuItem::new("Start with Windows", true, autostart::enabled(exe), None);
-    let start_item = MenuItem::new("Start tendd", false, None);
-    let quit_item = MenuItem::new("Quit Tend", true, None);
+    let open_item = MenuItem::new(lang.open_home(), true, None);
+    let notify_item = CheckMenuItem::new(lang.notifications(), true, true, None);
+    let autostart_item = CheckMenuItem::new(
+        lang.start_with_windows(),
+        true,
+        autostart::enabled(exe),
+        None,
+    );
+    let start_item = MenuItem::new(lang.start_tendd(), false, None);
+    let quit_item = MenuItem::new(lang.quit(), true, None);
     let _ = menu.append_items(&[
         &open_item,
         &PredefinedMenuItem::separator(),
@@ -437,7 +451,7 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
             Event::UserEvent(UserEvent::Poll(report)) => {
                 if let Some(tray) = &tray {
                     let _ = tray.set_icon(tray_icon(report.rooms()));
-                    let _ = tray.set_tooltip(Some(report.tooltip()));
+                    let _ = tray.set_tooltip(Some(report.tooltip(lang)));
                 }
                 if report.problem != last_problem {
                     log(&format!(
@@ -463,7 +477,7 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
                 }
                 if notify_item.is_checked() {
                     for toast in report.changes.toasts {
-                        show_toast(&mut toasts, &proxy_events, toast);
+                        show_toast(&mut toasts, &proxy_events, toast, lang);
                     }
                 }
             }
@@ -480,11 +494,16 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
     });
 }
 
-fn show_toast(toasts: &mut toast::Toasts, events: &EventLoopProxy<UserEvent>, toast: Toast) {
+fn show_toast(
+    toasts: &mut toast::Toasts,
+    events: &EventLoopProxy<UserEvent>,
+    toast: Toast,
+    lang: Lang,
+) {
     let (tag, title, body, attribution, item, key) = match toast {
         Toast::One(item) => (
             identity::toast_tag(&item.key),
-            item.heading().to_owned(),
+            item.heading(lang).to_owned(),
             item.title.clone(),
             item.host.clone(),
             Some(item.id.clone()),
@@ -492,8 +511,8 @@ fn show_toast(toasts: &mut toast::Toasts, events: &EventLoopProxy<UserEvent>, to
         ),
         Toast::Summary(count) => (
             "summary".to_owned(),
-            format!("{count} things need you"),
-            "Open Home to answer and decide.".to_owned(),
+            lang.need_you(count),
+            lang.open_to_answer().to_owned(),
             identity::DISPLAY_NAME.to_owned(),
             None,
             format!("summary:{count}"),

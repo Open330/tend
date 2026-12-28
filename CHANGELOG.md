@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Tend for Windows uses wry 0.57. It no longer builds with the old `rand` 0.7 that a security notice names.
 
+### Fixed
+- Tend for Windows speaks Korean on a Korean Windows: the tray menu and tooltip, the notifications and the message that Home did not open were always English. Home's status bar shows `tendd` again in Korean, where it was blank.
+
 ## [0.10.96] - 2026-12-28
 
 ### Fixed

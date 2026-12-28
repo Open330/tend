@@ -1222,6 +1222,7 @@ const KO = {
   waiting: "대기 중",
   done: "완료",
   stageYourTurn: "내 차례",
+  connected: "tendd",
   connecting: "tendd에 연결 중…",
   disconnected: "연결 끊김",
   retry: "다시 시도",
