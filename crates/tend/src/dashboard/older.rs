@@ -183,8 +183,11 @@ pub(crate) async fn run(
         return Ok(Outcome::new(Vec::new()));
     }
     if let Request::PreviewStale { cards } = request {
-        let board = turn_board(state, operator).await;
-        let selection = stale_selection(&board, cards)?;
+        if cards.is_empty() || cards.len() > 200 {
+            return Err("Select from 1 to 200 Stale cards to preview.".into());
+        }
+        let (board, selection) =
+            resolve(state, operator, |board| stale_selection(board, &cards)).await?;
         return run_with_board(
             state,
             operator,
@@ -215,17 +218,43 @@ async fn turn_board(state: &AppState, operator: &Operator<'_>) -> Value {
     }
 }
 
+/// What `pick` finds on [`turn_board`], with the board it was found on. When
+/// the operator's page lacks a card the request names, the whole request is
+/// picked again from one larger read, made only if that page was cut
+/// ([`home::expanded_board`]). A paired device's stays on its own page.
+async fn resolve<T>(
+    state: &AppState,
+    operator: &Operator<'_>,
+    pick: impl Fn(&Value) -> Result<T, String>,
+) -> Result<(Value, T), String> {
+    let page = turn_board(state, operator).await;
+    let refused = match pick(&page) {
+        Ok(picked) => return Ok((page, picked)),
+        Err(refused) => refused,
+    };
+    if operator.device() {
+        return Err(refused);
+    }
+    let Some(raw) = home::expanded_board(state, &page).await else {
+        return Err(refused);
+    };
+    // Marks were evaluated on the default page: this only finds the cards.
+    let board = state
+        .home_sources
+        .device_view(raw, operator.profile, operator.decide_only, None)
+        .await;
+    let picked = pick(&board)?;
+    Ok((board, picked))
+}
+
 fn stale_selection(
     board: &Value,
-    targets: Vec<crate::home_board::triage::Target>,
+    targets: &[crate::home_board::triage::Target],
 ) -> Result<Vec<Selection>, String> {
     let eligible: std::collections::HashMap<_, _> = crate::home_board::cards(board, "needs_you")
         .filter(|card| card["stale_close"] == true)
         .filter_map(|card| Some((card["authority"].as_str()?, card)))
         .collect();
-    if targets.is_empty() || targets.len() > 200 {
-        return Err("Select from 1 to 200 Stale cards to preview.".into());
-    }
     let mut seen = HashSet::new();
     targets
         .iter()
@@ -297,14 +326,12 @@ async fn run_with_board(
     let (confirmation, groups) = match request {
         Request::Suggest { .. } | Request::PreviewStale { .. } => unreachable!("handled by run"),
         Request::Preview { selection } => {
-            let fetched;
-            let board = if let Some(board) = board {
-                board
-            } else {
-                fetched = turn_board(state, operator).await;
-                &fetched
+            let pick = |board: &Value| preview_groups(board, selection.as_deref(), &local);
+            let picked = match board {
+                Some(board) => pick(board)?,
+                None => resolve(state, operator, pick).await?.1,
             };
-            let groups = preview_groups(board, selection, &local)?
+            let groups = picked
                 .into_iter()
                 .filter(|(host, _)| aliases.is_none_or(|selected| selected.contains(host)))
                 .map(|(alias, items)| {
@@ -421,19 +448,19 @@ fn sign_preview(operator: &Operator<'_>, outcome: &mut Outcome) {
 
 fn preview_groups(
     board: &Value,
-    selection: Option<Vec<Selection>>,
+    selection: Option<&[Selection]>,
     local: &str,
 ) -> Result<BTreeMap<String, Vec<Fence>>, String> {
     let selected = selection.map(|items| {
         items
-            .into_iter()
+            .iter()
             .map(|item| {
                 let host = if item.host == "this host" {
-                    local.into()
+                    local.to_owned()
                 } else {
-                    item.host
+                    item.host.clone()
                 };
-                (host, item.id)
+                (host, item.id.clone())
             })
             .collect::<HashSet<_>>()
     });
@@ -630,6 +657,9 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
 }
 
 #[cfg(test)]
+mod expanded_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -644,10 +674,11 @@ mod tests {
             revision: "shown".into(),
             project_revision: None,
         };
-        let selected = stale_selection(&board, vec![target.clone()]).unwrap();
+        let targets = [target];
+        let selected = stale_selection(&board, &targets).unwrap();
         assert_eq!(selected[0].id, "rv_1");
         board["lanes"]["needs_you"]["groups"][0]["items"][0]["later_revision"] = json!("changed");
-        assert!(stale_selection(&board, vec![target]).is_err());
+        assert!(stale_selection(&board, &targets).is_err());
     }
 
     #[test]
@@ -664,9 +695,10 @@ mod tests {
             host: "offline".into(),
             id: "rq_unavailable".into(),
         };
-        let preview = preview_groups(&board, Some(vec![present.clone()]), "here").unwrap();
+        let selection = [present, missing];
+        let preview = preview_groups(&board, Some(&selection[..1]), "here").unwrap();
         assert_eq!(preview["here"].len(), 1);
-        assert!(preview_groups(&board, Some(vec![present, missing]), "here").is_err());
+        assert!(preview_groups(&board, Some(&selection), "here").is_err());
     }
 
     #[test]

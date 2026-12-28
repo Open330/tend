@@ -1088,3 +1088,41 @@ export function externalGroup(external, carded = new Set()) {
   const results = list("results");
   return { count: pending.length + questions.length + results.length, pending, questions, results };
 }
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+/// How close an approval is to its end (`expires_at`, Unix seconds): "day"
+/// (24 hours or less), "soon" (3 hours), "urgent" (30 minutes) or "expired".
+/// Null when it is further off or has no known end.
+export function approvalExpiryStage(expiresAt, now) {
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+  const left = expiresAt * 1000 - now;
+  if (left <= 0) return "expired";
+  if (left <= 30 * MINUTE_MS) return "urgent";
+  if (left <= 3 * HOUR_MS) return "soon";
+  return left <= 24 * HOUR_MS ? "day" : null;
+}
+
+/// The pending approvals to warn about, the soonest end first and each once.
+/// Read from the raw `external`, so one already shown as a card is included.
+export function expiringApprovals(external, now) {
+  const rows = externalGroup(external).pending
+    .map((item) => ({ item, key: item.approval_request_id || item.id, stage: approvalExpiryStage(item.expires_at, now) }))
+    .filter((row) => row.key && row.stage)
+    .sort((a, b) => a.item.expires_at - b.item.expires_at);
+  const seen = new Set();
+  return rows.filter((row) => !seen.has(row.key) && seen.add(row.key)).map(({ item, key, stage }) => {
+    // Rounded up: a live approval never reads "0 min".
+    const minutes = Math.max(0, Math.ceil((item.expires_at * 1000 - now) / MINUTE_MS));
+    return { key, stage, recipient: item.recipient || "", summary: item.summary || "", at: item.expires_at * 1000, hours: Math.floor(minutes / 60), minutes: minutes % 60 };
+  });
+}
+
+/// The rows not yet announced at their stage, remembered in `announced`.
+export function unannouncedExpiries(rows, announced) {
+  return rows.filter(({ key, stage }) => {
+    const mark = JSON.stringify([key, stage]);
+    return !announced.has(mark) && announced.add(mark);
+  });
+}

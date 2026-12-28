@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, expiringApprovals, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, unannouncedExpiries, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -26,12 +26,20 @@ const tx = (value) => textOf(S, value);
 /// Each read gives up after this long, so one slow host cannot hold the
 /// board (the next poll starts only when this one ended).
 const READ_TIMEOUT_MS = 8000;
+/// Queue items per host in the board read: tendd's default, and the most it
+/// serves (`MAX_QUEUE_LIMIT`).
+const HOME_LIMIT = 100;
+const HOME_LIMIT_MAX = 500;
 
 const state = {
   data: { decisions: null, history: null, fleet: null, access: null, server: null },
   errors: { decisions: null, fleet: null, history: null },
   connection: "connecting",
   generation: 0,
+  /// Items per host the board read asks for (`limit`, raised only by the
+  /// person) and the last one it settled at (`shown`): they differ exactly
+  /// while a change is being read. `failed`: the last raise was not read.
+  more: { limit: HOME_LIMIT, shown: HOME_LIMIT, failed: false },
   lost: false,
   /// May read but not operate (`public_read`, auth off, a signed-in
   /// viewer): Explore and Messages read-only, Home's operator notice.
@@ -199,10 +207,8 @@ function dropSubmission(card, submission) {
   if (state.submissions.get(card)?.key === submission) state.submissions.delete(card);
 }
 
-/// The page opened (or the identity changed) with decisions still kept:
-/// load this identity's — anyone else's are dropped — and ask what became
-/// of each. Asking never sends a decision again.
-function openKept(access, queueAuthorized = false) {
+/// Whom the reads just answered, or `null` when they do not say.
+function identityNow(access, queueAuthorized) {
   let token = null;
   try {
     token = storage()?.getItem(TOKEN_KEY) || null;
@@ -211,7 +217,13 @@ function openKept(access, queueAuthorized = false) {
   }
   // A paired device can read its decision queue even when /api/access
   // refuses its token. Scope its receipts to that accepted credential.
-  const identity = identityOf(access || (queueAuthorized && token ? {} : null), token, window.location.origin);
+  return identityOf(access || (queueAuthorized && token ? {} : null), token, window.location.origin);
+}
+
+/// The page opened (or the identity changed) with decisions still kept:
+/// load this identity's — anyone else's are dropped — and ask what became
+/// of each. Asking never sends a decision again.
+function openKept(identity) {
   if (!identity || identity === state.kept.identity) return;
   state.kept = { identity };
   state.notices = [];
@@ -291,14 +303,17 @@ async function sendKept(notice) {
   }
   state.busy.add(card);
   render();
+  const epoch = state.accessEpoch;
   const current = () => state.notices.includes(notice);
   try {
     const response = await submit(entry.path, entry.sent, !entry.startRecovery);
+    if (epoch !== state.accessEpoch) return;
     keep(card, null, entry.submission);
     dropSubmission(card, entry.submission);
     if (current()) Object.assign(notice, { text: entry.startRecovery ? S.startRecorded(response.receipt.host || entry.host) : S.recorded, ok: true, resend: false });
     setTimeout(refresh, 400);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
     if (receipt && current() && !(entry.startRecovery && error.status >= 500)) {
@@ -387,12 +402,15 @@ const RETRY_DELAYS_MS = [400, 1500];
 
 /// Send a decision; on no answer, a 5xx, or a 2xx that does not say this
 /// submission is recorded (a keyed decision needs that receipt), send the
-/// same submission again a few times. A settled refusal ends it. Throws
-/// the last failure; status 0 means not confirmed.
+/// same submission again a few times, never under a credential other than
+/// the one it was pressed with. A settled refusal ends it. Throws the last
+/// failure; status 0 means not confirmed.
 async function submit(path, body, retry = true) {
+  const epoch = state.accessEpoch;
   let failure;
   for (let attempt = 0; attempt <= (retry ? RETRY_DELAYS_MS.length : 0); attempt += 1) {
     if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
+    if (epoch !== state.accessEpoch) break;
     try {
       const payload = await write(path, body);
       if (!body.submission) return payload;
@@ -429,6 +447,69 @@ function externalSection(external) {
     }
   }
   return box;
+}
+
+/// Approvals about to expire, atop Your turn: a notice only, the card itself
+/// decides. The box and its live region outlive each render, and a timer
+/// keeps the time left right while a composer holds the board still.
+const approvalExpiry = { box: null, live: null, ticker: null, speak: null, announced: new Set() };
+const EXPIRY_TICK_MS = 15_000;
+
+function approvalExpiryBox() {
+  const own = approvalExpiry;
+  if (!own.box) {
+    own.box = el("div", "approval-expiry");
+    own.box.setAttribute("role", "group");
+    own.box.setAttribute("aria-label", S.approvalExpiryTitle);
+    own.live = el("p", "approval-expiry-live");
+    own.live.setAttribute("role", "status");
+    own.live.setAttribute("aria-live", "polite");
+    $("board").append(own.live);
+    own.ticker = setInterval(updateApprovalExpiry, EXPIRY_TICK_MS);
+  }
+  updateApprovalExpiry();
+  return own.box;
+}
+
+function updateApprovalExpiry() {
+  const own = approvalExpiry;
+  // Only an operator's own board lists these; a paired device never has one.
+  const operator = !state.lost && !state.readOnly && Boolean(state.data.server) && canMarkReviewed();
+  const rows = operator ? expiringApprovals(state.data.server.external, Date.now()) : [];
+  if (!rows.length) return clearApprovalExpiry();
+  const said = (row) => (row.stage === "expired" ? S.approvalExpired : S.approvalExpiresIn(row.stage, row.hours, row.minutes));
+  const at = (row) => new Date(row.at).toLocaleString(LANG, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  own.box.hidden = false;
+  own.box.replaceChildren(el("div", "project", S.approvalExpiryTitle), ...rows.map((row) => {
+    const line = el("div", `approval-expiry-row ${row.stage}`);
+    const head = el("div", "approval-expiry-when");
+    const time = el("time", null, at(row));
+    time.dateTime = new Date(row.at).toISOString();
+    head.append(el("strong", null, said(row)), time);
+    line.append(head, el("div", null, `@${row.recipient}: ${row.summary}`));
+    if (row.stage === "expired") line.append(el("div", "approval-expiry-renew", S.approvalRenew(row.recipient)));
+    return line;
+  }));
+  // Announced only where it can be heard: Home, in a visible tab.
+  if (state.route !== "home" || document.hidden) return;
+  const fresh = unannouncedExpiries(rows, own.announced);
+  if (!fresh.length) return;
+  const [first] = fresh;
+  const words = [S.approvalExpiryAnnounce(first.recipient, said(first), at(first)),
+    first.stage === "expired" ? S.approvalRenew(first.recipient) : "",
+    fresh.length > 1 ? S.approvalExpiryMore(fresh.length - 1) : ""].filter(Boolean).join(" ");
+  // A live region is read when it changes, not when it is added.
+  clearTimeout(own.speak);
+  own.speak = setTimeout(() => { own.live.textContent = words; }, 100);
+}
+
+function clearApprovalExpiry() {
+  const own = approvalExpiry;
+  clearTimeout(own.speak);
+  if (!own.box) return;
+  own.box.hidden = true;
+  own.box.replaceChildren();
+  own.live.textContent = "";
 }
 
 function el(tag, className, text) {
@@ -579,8 +660,11 @@ async function decide(unit, path, body, done) {
     entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery, hostNode: unit.hostNode });
     keep(key, entry);
   }
+  // What comes back after access changed is not the next person's to see.
+  const epoch = state.accessEpoch;
   try {
     const response = await submit(path, sent, !startRecovery);
+    if (epoch !== state.accessEpoch) return;
     // Every composer's draft for this card: the decision is made.
     for (const draft of [...state.drafts.keys()]) if (draft === key || draft.startsWith(`${key}#`)) state.drafts.delete(draft);
     if (state.composer?.key === key) state.composer = null;
@@ -590,6 +674,7 @@ async function decide(unit, path, body, done) {
     else state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
     setTimeout(refresh, 400);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
     if (startRecovery && (error.status === 0 || error.status >= 500)) {
@@ -631,6 +716,7 @@ async function finishStep(unit, kind, token = null) {
   }
   state.finish.set(unit.id, entry);
   render();
+  const epoch = state.accessEpoch;
   try {
     const body = token ? { token } : { dry_run: true };
     if (unit.remote) body.host = unit.host;
@@ -642,6 +728,7 @@ async function finishStep(unit, kind, token = null) {
       entry.preview = answer;
     }
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
     if (token && receipt?.state !== "pending") entry.preview = null;
@@ -659,15 +746,18 @@ async function commitStep(unit, token) {
   entry.busy = true;
   entry.error = null;
   render();
+  const epoch = state.accessEpoch;
   try {
     const body = { token };
     if (unit.remote) body.host = unit.host;
     const answer = await write(taskPath(unit.task, "commit"), body);
+    if (epoch !== state.accessEpoch) return;
     await finishStep(unit, "pr");
     const after = state.finish.get(unit.id);
     if (after) after.committed = answer;
     render();
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     if (error.payload?.receipt?.state !== "pending") entry.preview = null;
     entry.error = error.status === 0 ? S.finishUnconfirmed(unit.host) : error.message;
@@ -1417,6 +1507,50 @@ function noteText(note) {
   return String(note.text || "");
 }
 
+/// Read up to `limit` items per host from now on. One change at a time: a
+/// press while one is being read does nothing.
+function readUpTo(limit) {
+  const { more } = state;
+  if (more.limit !== more.shown || limit === more.limit) return;
+  more.limit = limit;
+  more.failed = false;
+  render();
+  refresh();
+}
+
+/// Under Your turn's notes when a host's queue was cut: read more of it, up
+/// to what tendd serves, and back. It never says the list is whole; the
+/// notes and the count's "+" say what is missing. Only the daemon's board
+/// takes a limit, so the fallback queue offers no larger read.
+function readMoreRow(notes) {
+  const { limit, shown, failed } = state.more;
+  const served = Boolean(state.data.server);
+  const cut = served && notes.some((note) => note.key === "more");
+  const reading = limit !== shown;
+  if (!cut && !reading && shown === HOME_LIMIT) return null;
+  const row = el("div", "row load-more");
+  const words = reading ? S.loading
+    : cut && failed ? S.moreFailed(shown)
+    : cut && shown >= HOME_LIMIT_MAX ? S.moreCapped(shown)
+    : served && shown > HOME_LIMIT ? S.moreShown(shown) : null;
+  if (words) {
+    const line = el("span", "lane-note quiet", words);
+    line.setAttribute("role", "status");
+    row.append(line);
+  }
+  const offer = (label, to) => {
+    const control = button(label, () => readUpTo(to), "btn ghost small");
+    control.disabled = reading;
+    row.append(control);
+  };
+  if (cut && shown < HOME_LIMIT_MAX) {
+    const next = Math.min(shown * 2, HOME_LIMIT_MAX);
+    offer(S.showMore(next), next);
+  }
+  if (shown > HOME_LIMIT) offer(S.showFewer(HOME_LIMIT), HOME_LIMIT);
+  return row;
+}
+
 function turnFilterControls() {
   const controls = el("div", "seg turn-filters");
   controls.setAttribute("role", "group");
@@ -1588,6 +1722,7 @@ function renderLane(lane, data) {
     body.append(line);
   }
   if (lane === "needsYou") {
+    body.append(approvalExpiryBox());
     if (state.board?.turnTargeting) {
       const scope = el("div", "turn-filters");
       const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
@@ -1610,7 +1745,9 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
-  if (filtered && !data.groups.length && ![data.approvals, data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
+  const readMore = lane === "needsYou" ? readMoreRow(data.notes) : null;
+  if (readMore) body.append(readMore);
+  if (filtered&& !data.groups.length && ![data.approvals, data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
     body.append(el("div", "lane-empty", S.noMatchingDecisions));
   }
   // External participants come first: what waits for the owner before it
@@ -1754,12 +1891,15 @@ async function markSeen(unit) {
   state.busy.add(key);
   state.results.delete(key);
   render();
+  const epoch = state.accessEpoch;
   try {
     await write("/api/decisions/seen", seenPayload(unit));
+    if (epoch !== state.accessEpoch) return;
     state.seen.add(key);
     if (state.selected === selectionKey(unit)) state.selected = null;
     setTimeout(refresh, 400);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     state.results.set(key, { ok: false, text: error.message });
   } finally {
@@ -1877,9 +2017,13 @@ async function runDismissSeen(request) {
   if (state.dismissSeen?.busy) return;
   state.dismissSeen = { busy: true };
   render();
+  const epoch = state.accessEpoch;
   try {
-    state.dismissSeen = { outcome: await write("/api/home/dismiss-seen", request) };
+    const outcome = await write("/api/home/dismiss-seen", request);
+    if (epoch !== state.accessEpoch) return;
+    state.dismissSeen = { outcome };
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     state.dismissSeen = { error: error.message };
   }
@@ -2026,8 +2170,10 @@ async function closeAll({ host, remote, payload }) {
   state.busy.add(CANT_ANSWER_KEY);
   state.results.delete(CANT_ANSWER_KEY);
   render();
+  const epoch = state.accessEpoch;
   try {
     const outcome = await write("/api/decisions/close-unanswerable", payload);
+    if (epoch !== state.accessEpoch) return;
     const closed = Array.isArray(outcome?.closed) ? outcome.closed.length : 0;
     const skipped = Array.isArray(outcome?.skipped) ? outcome.skipped : [];
     const text = skipped.length
@@ -2036,6 +2182,7 @@ async function closeAll({ host, remote, payload }) {
     state.results.set(CANT_ANSWER_KEY, { ok: !skipped.length, text: remote ? `${host}: ${text}` : text });
     setTimeout(refresh, 400);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth) return lostAccess(error);
     state.results.set(CANT_ANSWER_KEY, { ok: false, text: remote ? `${host}: ${error.message}` : error.message });
   } finally {
@@ -2699,10 +2846,12 @@ async function sendToPane(target, text, key, unitId) {
   state.busy.add(key);
   state.results.delete(key);
   render();
+  const epoch = state.accessEpoch;
   try {
     const body = { text, submit: true };
     if (target.socket) body.socket = target.socket;
     await write(`/api/panes/${encodeURIComponent(target.pane)}/prompt`, body);
+    if (epoch !== state.accessEpoch) return;
     recordInstruction(latest, target, text);
     // Clear only what was sent: the draft is frozen while sending, but a
     // retarget or a newer text must survive a late answer.
@@ -2711,6 +2860,7 @@ async function sendToPane(target, text, key, unitId) {
     state.results.set(key, { ok: true, text: S.sent });
     setTimeout(refresh, 600);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth && error.status === 401) return lostAccess(error);
     state.results.set(key, { ok: false, text: error.message });
   } finally {
@@ -2842,8 +2992,10 @@ async function steerWork(identity, text, key) {
   state.busy.add(key);
   state.results.delete(key);
   render();
+  const epoch = state.accessEpoch;
   try {
     const answer = await write("/api/work-control/prompt", { identity, text: text.trim(), submit: true });
+    if (epoch !== state.accessEpoch) return;
     // Clear only what was sent: a newer text typed since stays.
     if (state.drafts.get(key) === text) state.drafts.delete(key);
     const sent = Number(answer?.succeeded) || 0;
@@ -2851,6 +3003,7 @@ async function steerWork(identity, text, key) {
     state.results.set(key, sent < tried ? { ok: false, text: S.steerPartial(sent, tried) } : { ok: true, text: S.steerSent(sent) });
     setTimeout(refresh, 600);
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth && error.status === 401) return lostAccess(error);
     state.results.set(key, { ok: false, text: error.message });
   } finally {
@@ -3971,15 +4124,36 @@ function lostAccess(error) {
   renderStatus(null);
 }
 
+/// Another person's credential answers now: everything of the last one goes,
+/// a composer being typed in included, and the board is read again, since
+/// the reads just made may be theirs. Decisions kept for the new identity
+/// (by another tab) stay; `openKept` drops anyone else's.
+function changeIdentity() {
+  dropPrivate({ forgetKept: false });
+  $("status").textContent = "";
+  renderStatus(null);
+  // This runs inside a poll, so the refresh is the read right after it.
+  refresh();
+}
+
 /// Everything private off the page and out of state; no older read may
 /// bring it back (`state.lost` until a poll says otherwise).
-function dropPrivate() {
+function dropPrivate({ forgetKept = true } = {}) {
   state.generation += 1;
   state.accessEpoch += 1;
+  clearApprovalExpiry();
+  approvalExpiry.announced.clear();
+  state.submissions.clear();
+  state.finish.clear();
+  state.seen.clear();
+  state.dismissSeen = null;
+  state.confirmCloseAll = false;
+  Object.assign(state.review, { later: [], selectedId: null, inboxId: null, cardId: null, sendingBack: false, expanded: null, checked: new Set(), confirmAll: false });
   state.evidence.clear();
   evidenceBoxes.clear();
-  unfiltered = { key: null, generation: null, decisions: [] };
+  unfiltered ={ key: null, generation: null, decisions: [] };
   state.turnBatch = null;
+  state.more = { limit: HOME_LIMIT, shown: HOME_LIMIT, failed: false };
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
@@ -3988,7 +4162,7 @@ function dropPrivate() {
   state.olderSuggestion = null;
   state.allTurns = false;
   // Signed out, expired or downgraded: what this browser kept goes too.
-  clearPending(storage());
+  if (forgetKept) clearPending(storage());
   state.kept = { identity: null };
   state.notices = [];
   $("review-dialog").close?.();
@@ -4078,13 +4252,27 @@ async function poll() {
   // where a proxy does not forward it (the Windows app) or a credential
   // may only decide (a paired device), the queue and the Fleet snapshot,
   // laid out here.
-  const [home, history, access] = await Promise.allSettled([
-    read("/api/home"),
+  // The limit as this poll began: a press meanwhile is the next poll's.
+  let { limit } = state.more;
+  const boardRead = () => read(limit === HOME_LIMIT ? "/api/home" : `/api/home?limit=${limit}`);
+  let [home, history, access] = await Promise.allSettled([
+    boardRead(),
     // tend's own closures too, with why (`decision_history_closures_v1`).
     read("/api/decisions/history?closures=true"),
     read("/api/access"),
   ]);
   if (!current()) return;
+  // A larger read that failed (a slow host, say) gives way to the one that
+  // worked, or to the default when it had worked itself before, and is not
+  // asked for again until the person does.
+  if (home.status === "rejected" && !home.reason.auth && limit > HOME_LIMIT) {
+    limit = limit > state.more.shown ? state.more.shown : HOME_LIMIT;
+    [home] = await Promise.allSettled([boardRead()]);
+    if (!current()) return;
+    state.more.limit = limit;
+    state.more.failed = true;
+  }
+  state.more.shown = limit;
   let decisions;
   let fleet;
   if (home.status === "fulfilled") {
@@ -4109,6 +4297,10 @@ async function poll() {
     if (access.status === "rejected" && access.reason.status === 401) return toWelcome(decisions.reason);
     return lostAccess(decisions.reason);
   }
+  const accessNow = access.status === "fulfilled" ? access.value : null;
+  const queueAuthorized = access.status === "rejected" && access.reason.auth && decisions.status === "fulfilled" && Boolean(decisions.value);
+  const identity = identityNow(accessNow, queueAuthorized);
+  if (identity && state.kept.identity && identity !== state.kept.identity) return changeIdentity();
   state.lost = false;
   if (state.readOnly) {
     // Now an operator: Explore mounts again, with output and composer.
@@ -4140,12 +4332,10 @@ async function poll() {
   take("fleet", fleet);
   state.fleetSettled = state.route === "explore" || home.status === "rejected";
   take("history", history);
-  const accessNow = access.status === "fulfilled" ? access.value : null;
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
   checkAssistantTip(accessNow);
-  if (accessNow && operatorAccess(accessNow)) openKept(accessNow);
-  else if (access.status === "rejected" && access.reason.auth && decisions.status === "fulfilled" && decisions.value) openKept(null, true);
+  if (operatorAccess(accessNow) || queueAuthorized) openKept(identity);
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
   // Before anything waits on a composer: a diff this page may no longer
   // read leaves now.

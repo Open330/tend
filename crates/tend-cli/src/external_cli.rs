@@ -131,8 +131,20 @@ enum ExternalCmd {
         #[arg(long)]
         brief: Option<String>,
     },
-    /// Outbound sends and inbound messages of the last 30 days.
+    /// Outbound sends and inbound messages of the last 30 days, on the local
+    /// dashboard only.
     Outbound,
+    /// Where one outbound send stands on the local dashboard: its state, its
+    /// approval and its mailbox delivery. Sends nothing and approves nothing.
+    /// Delivery is to the participant's mailbox, not proof a person read it.
+    Status {
+        /// The outbound id, `xo_…` (from `tend external outbound`).
+        #[arg(value_name = "OUTBOUND_ID", value_parser = parse_outbound_id)]
+        outbound_id: String,
+        /// Print the dashboard's JSON response unchanged.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -381,6 +393,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             Ok(())
         }
         ExternalCmd::Outbound => outbound(cfg).await,
+        ExternalCmd::Status { outbound_id, json } => status(cfg, &outbound_id, json).await,
     }
 }
 
@@ -471,7 +484,10 @@ async fn outbound(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/outbound", None).await?;
     let rows = value["outbound"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
-        println!("nothing sent or received in the last 30 days");
+        println!(
+            "{}",
+            empty_here("nothing sent or received in the last 30 days")
+        );
         return Ok(());
     }
     println!(
@@ -521,15 +537,204 @@ fn unasked(row: &Value) -> String {
 fn closed_because(row: &Value) -> String {
     let closed = matches!(row["state"].as_str(), Some("refused" | "expired"));
     match row["note"].as_str() {
-        Some(note) if closed => format!(
-            "  reason: {}",
-            crate::collaboration_output::sanitize_terminal(note)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
+        Some(note) if closed => format!("  reason: {}", one_line(note)),
         _ => String::new(),
     }
+}
+
+/// Text from elsewhere, made safe for the terminal and kept on one line.
+fn one_line(text: &str) -> String {
+    crate::collaboration_output::sanitize_terminal(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An empty list, with what it covers: only the selected dashboard was asked,
+/// so it says nothing about other hosts.
+fn empty_here(what: &str) -> String {
+    format!("{what} on the selected local dashboard (other hosts were not checked)")
+}
+
+/// An outbound id that is safe as one URL path component.
+fn parse_outbound_id(id: &str) -> Result<String, String> {
+    let valid = id.len() <= 128
+        && id.strip_prefix("xo_").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        });
+    if valid {
+        Ok(id.to_owned())
+    } else {
+        Err(
+            "expected an outbound id, xo_ then letters, digits, _ or - (see `tend external outbound`)"
+                .to_owned(),
+        )
+    }
+}
+
+async fn status(cfg: &Config, id: &str, json: bool) -> Result<()> {
+    let value = fetch_status(cfg, id).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        println!("{}", status_text(&value, now));
+    }
+    Ok(())
+}
+
+/// The local dashboard's status of one outbound send. A successful answer
+/// that is not about `id` (a dashboard without this route) is an error.
+async fn fetch_status(cfg: &Config, id: &str) -> Result<Value> {
+    let id = parse_outbound_id(id).map_err(anyhow::Error::msg)?;
+    let path = format!("/api/external/outbound/{id}/status");
+    let value = call(cfg, reqwest::Method::GET, &path, None)
+        .await
+        .with_context(|| {
+            format!("reading {id} from the local dashboard, which knows only its own sends")
+        })?;
+    anyhow::ensure!(
+        value["id"].as_str() == Some(id.as_str()),
+        "the local dashboard did not return a status for {id}; it may be older than this command"
+    );
+    Ok(value)
+}
+
+/// What `status` prints at `now` (unix seconds). State, approval and delivery
+/// are separate facts, and a value this build does not know is unknown.
+fn status_text(status: &Value, now: i64) -> String {
+    let at = |key: &str| status[key].as_i64();
+    let since = |label: &str, key: &str| {
+        at(key).map_or_else(String::new, |unix| format!("; {label} {}", when(unix)))
+    };
+    let unknown = |value: &Value| match value.as_str() {
+        None | Some("unknown") => "unknown".to_owned(),
+        Some(other) => format!("unknown (the dashboard said {:?})", one_line(other)),
+    };
+
+    let approval = &status["approval"];
+    let approval = match approval.as_str() {
+        Some("approved") => format!("approved{}", since("approved at", "approved_at")),
+        Some("declined") => "declined".to_owned(),
+        Some("pending") => "pending (no decision yet)".to_owned(),
+        Some("closed") => "closed (no approval recorded)".to_owned(),
+        Some("not_required") => "not_required (nobody was asked)".to_owned(),
+        _ => unknown(approval),
+    };
+    let delivery = &status["delivery"];
+    let delivered = since("in the mailbox since", "delivered_at");
+    let delivery = match delivery.as_str() {
+        Some("not_sent") => "not_sent (no mailbox delivery recorded)".to_owned(),
+        Some("queued") => "queued (mailbox delivery not confirmed)".to_owned(),
+        Some("delivered") => {
+            format!("delivered to the mailbox (not proof a person read it){delivered}")
+        }
+        Some("claimed") => {
+            format!("claimed from the mailbox (not proof a person read it){delivered}")
+        }
+        Some("replied") => format!(
+            "replied (a reply is recorded){delivered}{}",
+            since("replied at", "replied_at")
+        ),
+        Some("closed") => {
+            format!("closed (does not say whether it was read or done){delivered}")
+        }
+        _ => unknown(delivery),
+    };
+    let age = |unix: i64| {
+        let then = time::OffsetDateTime::from_unix_timestamp(unix).ok()?;
+        let now = time::OffsetDateTime::from_unix_timestamp(now).ok()?;
+        Some(crate::attend::humanize_since(then, now))
+    };
+    let updated = at("updated_at").map_or_else(
+        || "unknown".to_owned(),
+        |unix| {
+            let age = age(unix).map_or_else(String::new, |age| format!(" ({age} ago)"));
+            format!("{}{age}", when(unix))
+        },
+    );
+    // Once revoked, its expiry no longer matters, even one still ahead.
+    let engagement = match (at("revoked_at"), at("expires_at")) {
+        (Some(revoked), _) => format!("revoked {}", when(revoked)),
+        (None, Some(expires)) if expires <= now => format!("expired {}", when(expires)),
+        (None, Some(expires)) => format!("expires {}", when(expires)),
+        (None, None) => "expiry unknown".to_owned(),
+    };
+    let text = |key: &str| id_in(status, key).map(one_line);
+    let or_none = |key: &str| text(key).unwrap_or_else(|| "-".to_owned());
+
+    let mut lines = vec![
+        format!("id:            {}", or_none("id")),
+        "scope:         selected local dashboard only".to_owned(),
+        format!(
+            "state:         {}",
+            text("state").unwrap_or_else(|| "unknown".to_owned())
+        ),
+        format!("approval:      {approval}"),
+        format!("delivery:      {delivery}"),
+    ];
+    if let Some(reason) = text("reason") {
+        lines.push(format!("reason:        {reason}"));
+    }
+    lines.extend([
+        format!(
+            "created:       {}",
+            at("created_at").map_or_else(|| "unknown".to_owned(), when)
+        ),
+        format!("updated:       {updated}"),
+        format!("engagement:    {engagement}"),
+        format!("approval card: {}", or_none("approval_request_id")),
+        format!("request:       {}", or_none("request_id")),
+    ]);
+    if let Some(next) = next_step(status, now) {
+        lines.push(format!("next:          {next}"));
+    }
+    lines.join("\n")
+}
+
+/// How to recover a send that ended without going through, or whose
+/// engagement was revoked or ran out before a reply. An older build could
+/// refuse a row after its send, so only `not_sent` leads to a new send; for
+/// any other delivery the participant has to be asked first.
+fn next_step(status: &Value, now: i64) -> Option<String> {
+    let revoked = status["revoked_at"].as_i64().is_some();
+    let expired = status["expires_at"].as_i64().is_some_and(|at| at <= now);
+    let delivery = status["delivery"].as_str();
+    let ended = match status["state"].as_str() {
+        Some("expired") => "the send expired",
+        Some("refused") => "the send was refused; resolve the reason",
+        // Revoking closes the mailbox request too, so `closed` still counts.
+        Some("awaiting_approval" | "sending" | "sent")
+            if revoked && delivery != Some("replied") =>
+        {
+            "the engagement was revoked before a recorded reply"
+        }
+        Some("awaiting_approval" | "sending" | "sent")
+            if expired && !matches!(delivery, Some("replied" | "closed")) =>
+        {
+            "the engagement expired before a recorded reply"
+        }
+        _ => return None,
+    };
+    let mut steps = vec![ended.to_owned()];
+    if delivery != Some("not_sent") {
+        steps.push("it may have gone out, so ask the participant before repeating it".into());
+        return Some(steps.join("; "));
+    }
+    if revoked {
+        steps.push("approval does not reopen a revoked engagement".into());
+    }
+    if revoked || expired {
+        steps.push("open a new engagement with `tend external engage`".into());
+    }
+    steps.push(
+        "if it is still needed, send a new assignment with `tend external assign` (it may need your approval)"
+            .into(),
+    );
+    Some(steps.join("; "))
 }
 
 /// A participant's standing text setting, for its row. Empty when it is off
@@ -570,7 +775,7 @@ async fn list(cfg: &Config) -> Result<()> {
         .cloned()
         .unwrap_or_default();
     if participants.is_empty() {
-        println!("no external participants");
+        println!("{}", empty_here("no external participants"));
         return Ok(());
     }
     println!(
@@ -799,7 +1004,7 @@ async fn engagements(cfg: &Config) -> Result<()> {
     let value = call(cfg, reqwest::Method::GET, "/api/external/engagements", None).await?;
     let engagements = value["engagements"].as_array().cloned().unwrap_or_default();
     if engagements.is_empty() {
-        println!("no engagements");
+        println!("{}", empty_here("no engagements"));
         return Ok(());
     }
     println!(
@@ -971,6 +1176,245 @@ mod tests {
             closed_because(&json!({"state": "declined", "note": "declined by the owner"})),
             ""
         );
+    }
+
+    #[test]
+    fn an_outbound_id_is_one_safe_path_component() {
+        for id in ["xo_1", "xo_0123456789abcdef0123456789abcdef", "xo_a-b_c"] {
+            assert_eq!(parse_outbound_id(id).as_deref(), Ok(id));
+        }
+        let long = format!("xo_{}", "a".repeat(126));
+        for id in [
+            "", "xo_", "1", "XO_1", " xo_1", "xo_1 ", "xo_../x", "xo_a/b", "xo_a%2fb", "xo_a?b",
+            "xo_a#b", "xo_a\\b", "xo_a\n", "xo_é", &long,
+        ] {
+            assert!(parse_outbound_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn status_parses_its_id_and_json_flag() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["external", "status", "xo_1", "--json"]).unwrap();
+        assert!(matches!(
+            cli.args.action,
+            ExternalCmd::Status { outbound_id, json: true } if outbound_id == "xo_1"
+        ));
+        assert!(Cli::try_parse_from(["external", "status", "xo_../participants"]).is_err());
+        assert!(Cli::try_parse_from(["external", "status"]).is_err());
+    }
+
+    #[test]
+    fn an_empty_list_speaks_only_for_the_local_dashboard() {
+        assert_eq!(
+            empty_here("no engagements"),
+            "no engagements on the selected local dashboard (other hosts were not checked)"
+        );
+    }
+
+    #[test]
+    fn status_keeps_state_approval_and_delivery_apart() {
+        let text = status_text(
+            &json!({
+                "id": "xo_1", "state": "sent", "approval_request_id": "card", "request_id": "req",
+                "created_at": 0, "updated_at": 100, "expires_at": 1000,
+                "approval": "approved", "delivery": "delivered",
+                "approved_at": 50, "delivered_at": 60,
+            }),
+            400,
+        );
+        assert_eq!(
+            text,
+            "id:            xo_1\n\
+             scope:         selected local dashboard only\n\
+             state:         sent\n\
+             approval:      approved; approved at 1970-01-01T00:00:50Z\n\
+             delivery:      delivered to the mailbox (not proof a person read it); in the mailbox since 1970-01-01T00:01:00Z\n\
+             created:       1970-01-01T00:00:00Z\n\
+             updated:       1970-01-01T00:01:40Z (5m ago)\n\
+             engagement:    expires 1970-01-01T00:16:40Z\n\
+             approval card: card\n\
+             request:       req"
+        );
+    }
+
+    #[test]
+    fn status_never_claims_what_it_was_not_told() {
+        let text = status_text(&json!({"id": "xo_1"}), 400);
+        for line in [
+            "state:         unknown",
+            "approval:      unknown",
+            "delivery:      unknown",
+            "created:       unknown",
+            "updated:       unknown",
+            "engagement:    expiry unknown",
+            "approval card: -",
+            "request:       -",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert!(!text.contains("next:"), "{text}");
+
+        // A sent state proves neither approval nor delivery, a value of a
+        // newer dashboard is unknown, and stray times add no claim to it.
+        let text = status_text(
+            &json!({
+                "id": "xo_1", "state": "sent", "approval": "auto\n\u{1b}[2J",
+                "delivery": "unknown", "approved_at": 50, "delivered_at": 60, "replied_at": 70,
+            }),
+            400,
+        );
+        assert!(text.contains("state:         sent\n"), "{text}");
+        assert!(
+            text.contains("approval:      unknown (the dashboard said "),
+            "{text}"
+        );
+        assert!(text.contains("delivery:      unknown\n"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(!text.contains("1970"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_or_lapsed_send_says_how_to_recover() {
+        let row = |state: &str, delivery: &str, expires: Value| json!({"id": "xo_1", "state": state, "delivery": delivery, "expires_at": expires});
+        let refused = next_step(&row("refused", "not_sent", json!(1000)), 400).unwrap();
+        assert!(refused.contains("resolve the reason"), "{refused}");
+        assert!(refused.contains("tend external assign"), "{refused}");
+        assert!(!refused.contains("may have gone out"), "{refused}");
+        assert!(!refused.contains("tend external engage"), "{refused}");
+        // Without a definite `not_sent`, a repeat could be a duplicate.
+        for delivery in ["unknown", "delivered", "something_new"] {
+            let refused = next_step(&row("refused", delivery, Value::Null), 400).unwrap();
+            assert!(refused.contains("may have gone out"), "{refused}");
+            assert!(!refused.contains("tend external assign"), "{refused}");
+        }
+        // The engagement ends at its expiry, not after it.
+        let expired = next_step(&row("expired", "not_sent", json!(400)), 400).unwrap();
+        assert!(expired.contains("tend external engage`"), "{expired}");
+        assert!(next_step(&row("sent", "delivered", json!(400)), 400).is_some());
+        for quiet in [
+            row("sent", "delivered", json!(401)),
+            row("sent", "delivered", Value::Null),
+            row("sent", "replied", json!(1)),
+            row("declined", "not_sent", json!(1)),
+            row("something_new", "unknown", json!(1)),
+        ] {
+            assert_eq!(next_step(&quiet, 400), None, "{quiet}");
+        }
+
+        let mut shown = row("refused", "not_sent", json!(1000));
+        shown["reason"] = json!("the engagement\nended");
+        let shown = status_text(&shown, 400);
+        assert!(
+            shown.contains("reason:        the engagement ended\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("\nnext:          "), "{shown}");
+    }
+
+    #[test]
+    fn a_revoked_engagement_is_not_read_as_live_until_its_expiry() {
+        let row = |state: &str, delivery: &str, revoked: Value| json!({"id": "xo_1", "state": state, "delivery": delivery, "expires_at": 1000, "revoked_at": revoked});
+
+        let text = status_text(&row("sent", "delivered", json!(100)), 400);
+        assert!(
+            text.contains("engagement:    revoked 1970-01-01T00:01:40Z\n"),
+            "{text}"
+        );
+        assert!(!text.contains("expires "), "{text}");
+        // Its expiry passing later does not turn it into an expired one.
+        let text = status_text(&row("sent", "delivered", json!(100)), 2000);
+        assert!(text.contains("engagement:    revoked "), "{text}");
+        assert!(!text.contains("expired"), "{text}");
+
+        // Nothing went out: approving is no way on, a new engagement is.
+        for state in ["awaiting_approval", "refused", "expired"] {
+            let next = next_step(&row(state, "not_sent", json!(100)), 400).unwrap();
+            assert!(next.contains("approval does not reopen"), "{next}");
+            assert!(next.contains("tend external engage`"), "{next}");
+            assert!(next.contains("tend external assign`"), "{next}");
+            assert!(!next.contains("may have gone out"), "{next}");
+        }
+        // It may have gone out: ask, and offer no command that repeats it.
+        for delivery in ["queued", "delivered", "claimed", "closed", "unknown"] {
+            let next = next_step(&row("sent", delivery, json!(100)), 400).unwrap();
+            assert!(next.contains("revoked before a recorded reply"), "{next}");
+            assert!(next.contains("ask the participant"), "{next}");
+            assert!(!next.contains("tend external"), "{next}");
+        }
+        for quiet in [
+            row("sent", "replied", json!(100)),
+            row("declined", "not_sent", json!(100)),
+            row("sent", "delivered", Value::Null),
+        ] {
+            assert_eq!(next_step(&quiet, 400), None, "{quiet}");
+        }
+    }
+
+    /// A one-request loopback dashboard: its config, and the request it got.
+    fn dashboard_answering(
+        status: &'static str,
+        body: String,
+    ) -> (Config, std::thread::JoinHandle<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = Config::default();
+        cfg.dashboard.bind = Some(listener.local_addr().unwrap().to_string());
+        cfg.dashboard.token = Some("s3cret".into());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "the request ended early");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (cfg, server)
+    }
+
+    #[tokio::test]
+    async fn status_reads_one_send_and_keeps_the_response_whole() {
+        let body = json!({"id": "xo_1", "state": "sent", "delivery": "claimed", "later": [1]});
+        let (cfg, server) = dashboard_answering("200 OK", body.to_string());
+        assert_eq!(fetch_status(&cfg, "xo_1").await.unwrap(), body);
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /api/external/outbound/xo_1/status HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_refuses_an_answer_about_something_else() {
+        for body in ["{}", "<html>", r#"{"id":"xo_2","state":"sent"}"#] {
+            let (cfg, server) = dashboard_answering("200 OK", body.to_owned());
+            let error = fetch_status(&cfg, "xo_1").await.unwrap_err();
+            server.join().unwrap();
+            assert!(
+                error.to_string().contains("did not return a status"),
+                "{error:#}"
+            );
+        }
+        let (cfg, server) =
+            dashboard_answering("404 Not Found", r#"{"error":"no such send"}"#.to_owned());
+        let error = format!("{:#}", fetch_status(&cfg, "xo_1").await.unwrap_err());
+        server.join().unwrap();
+        assert!(error.contains("only its own sends"), "{error}");
+        assert!(error.contains("no such send"), "{error}");
     }
 
     #[test]

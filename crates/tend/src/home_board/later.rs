@@ -1398,6 +1398,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         "dismiss_seen": board["dismiss_seen"], "dismissed_agents": board["dismissed_agents"],
         "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": card_summaries, "partial_hosts": partial_hosts,
         "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
+        "decision_coverage": host_coverage(board),
     });
     if !work_project_ids.is_empty() {
         summary["work_project_ids"] = json!(work_project_ids);
@@ -1486,6 +1487,81 @@ pub(crate) fn queue_counts(
         .count();
     json!({"decide_now": decide_now, "deferred": deferred, "recently_woke": recently_woke, "waiting_on_you": waiting, "safe_older": eligible, "partial_hosts": partial,
            "by_kind": kinds, "by_action": actions, "by_age": ages, "by_host": hosts})
+}
+
+/// `decision_coverage` of [`turn_summary`]: one row per decision section, then
+/// one per board host without a section. Only the alias and these fixed
+/// values go out, never a read's error text.
+fn host_coverage(board: &Value) -> Vec<Value> {
+    let rows = |field: &str| {
+        board[field]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let (hosts, sections) = (rows("hosts"), rows("decision_hosts"));
+    let named = |rows: &[Value], alias: &str| {
+        rows.iter()
+            .position(|row| str_of(row, "alias") == Some(alias))
+    };
+    let listed = sections.iter().filter_map(|section| {
+        let alias = str_of(section, "alias")?;
+        let host = named(hosts, alias).map_or(&Value::Null, |at| &hosts[at]);
+        Some(coverage_row(alias, host, section))
+    });
+    let missing = hosts.iter().filter_map(|host| {
+        let alias = str_of(host, "alias")?;
+        named(sections, alias)
+            .is_none()
+            .then(|| coverage_row(alias, host, &Value::Null))
+    });
+    listed.chain(missing).collect()
+}
+
+/// `complete` needs positive evidence: a reachable host whose queue was read
+/// uncut for every kind, external cards included. `unavailable` means nothing
+/// was read or the host is now unreachable, `partial` a known gap, and
+/// `unknown` that the board does not say. The `unavailable` flag is also set
+/// on a `partial` host when any of its sources failed.
+fn coverage_row(alias: &str, host: &Value, section: &Value) -> Value {
+    const KINDS: [&str; 3] = ["questions", "waiting agents", "review items"];
+    let reachable = if host["local"] == true {
+        Some(true)
+    } else {
+        match str_of(host, "state") {
+            None | Some("unknown") => None,
+            Some(state) => Some(matches!(state, "online" | "degraded")),
+        }
+    };
+    let has_reason = |field: &str| {
+        section[field]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty())
+    };
+    let failed = has_reason("unavailable") || has_reason("external_unavailable");
+    let truncated = section["truncated"] == true || section["external_truncated"] == true;
+    let covers = section["covers"].as_array();
+    let every_kind = covers.is_some_and(|covers| {
+        KINDS
+            .iter()
+            .all(|kind| covers.iter().any(|cover| cover == kind))
+    });
+    let status = if reachable == Some(false) || covers.is_some_and(Vec::is_empty) {
+        "unavailable"
+    } else if covers.is_none() {
+        "unknown"
+    } else if failed || truncated || !every_kind || section["needs_update"] == true {
+        "partial"
+    } else if reachable.is_none() || section["truncated"] != false {
+        // A queue that was read always says whether it was cut.
+        "unknown"
+    } else {
+        "complete"
+    };
+    json!({
+        "alias": alias, "status": status, "truncated": truncated,
+        "unavailable": failed || status == "unavailable",
+    })
 }
 
 fn incomplete_decision_host(host: &Value) -> bool {
@@ -3395,6 +3471,92 @@ mod tests {
             summary["work_project_ids"],
             json!({"running": "checkout:a", "recent": "checkout:a"})
         );
+    }
+
+    #[test]
+    fn decision_coverage_is_complete_only_with_positive_evidence() {
+        let whole = json!({"alias": "h", "truncated": false, "unavailable": [],
+            "covers": ["questions", "waiting agents", "review items"]});
+        let online = json!({"alias": "h", "local": false, "state": "online"});
+        // What differs from an online host read whole, then the status and
+        // the truncated and unavailable flags.
+        let cases = json!([
+            [{}, {}, "complete", false, false],
+            [{"state": "degraded"}, {}, "complete", false, false],
+            [{"local": true, "state": null}, {}, "complete", false, false],
+            [{"state": "offline"}, {}, "unavailable", false, true],
+            [{"state": "connecting"}, {}, "unavailable", false, true],
+            [{"state": "unknown"}, {}, "unknown", false, false],
+            [{"alias": null}, {}, "unknown", false, false],
+            [{}, {"truncated": true}, "partial", true, false],
+            [{}, {"truncated": null}, "unknown", false, false],
+            [{}, {"unavailable": ["secret"]}, "partial", false, true],
+            [{}, {"external_truncated": true}, "partial", true, false],
+            [{}, {"external_unavailable": ["secret"]}, "partial", false, true],
+            [{}, {"covers": ["questions", "waiting agents"]}, "partial", false, false],
+            [{}, {"covers": ["questions", "questions", "questions"]}, "partial", false, false],
+            [{}, {"covers": []}, "unavailable", false, true],
+            [{}, {"covers": null}, "unknown", false, false],
+            [{}, {"needs_update": true}, "partial", false, false],
+        ]);
+        let with = |base: &Value, changes: &Value| {
+            let mut row = base.clone();
+            for (field, value) in changes.as_object().unwrap() {
+                row[field.as_str()] = value.clone();
+            }
+            row
+        };
+        for case in cases.as_array().unwrap() {
+            let board = json!({"hosts": [with(&online, &case[0])],
+                "decision_hosts": [with(&whole, &case[1])]});
+            // The whole row: no error text or other field goes out.
+            assert_eq!(
+                turn_summary(&board, true)["decision_coverage"],
+                json!([{"alias": "h", "status": case[2], "truncated": case[3],
+                    "unavailable": case[4]}]),
+                "{case}"
+            );
+        }
+        // A host with no section is listed, never silently complete.
+        let board = json!({"hosts": [online, {"alias": "off", "state": "offline"}],
+            "decision_hosts": []});
+        assert_eq!(
+            turn_summary(&board, false)["decision_coverage"],
+            json!([
+                {"alias": "h", "status": "unknown", "truncated": false, "unavailable": false},
+                {"alias": "off", "status": "unavailable", "truncated": false, "unavailable": true},
+            ])
+        );
+        let empty = turn_summary(&json!({}), false);
+        assert_eq!(empty["decision_coverage"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn decision_coverage_follows_a_built_board_and_keeps_partial_hosts() {
+        let mut input = fleet_input(OffsetDateTime::now_utc());
+        for section in &mut input.decisions {
+            section["queue"]["truncated"] = json!(false);
+        }
+        input.decisions[1]["queue"]["truncated"] = json!(true);
+        input.hosts[2].state = "offline".into();
+        input.decisions[2]["covers"] = json!([]);
+        input.decisions[2]["unavailable"] = json!(["host is offline"]);
+        input.decisions.truncate(3);
+        let board = Store::default()
+            .apply(build(&input), "owner", false, None)
+            .await;
+        let summary = turn_summary(&board, false);
+        assert_eq!(
+            summary["decision_coverage"],
+            json!([
+                {"alias": "host-0", "status": "complete", "truncated": false, "unavailable": false},
+                {"alias": "host-1", "status": "partial", "truncated": true, "unavailable": false},
+                {"alias": "host-2", "status": "unavailable", "truncated": false, "unavailable": true},
+                {"alias": "host-3", "status": "unknown", "truncated": false, "unavailable": false},
+            ])
+        );
+        assert_eq!(summary["partial_hosts"], json!(["host-1", "host-2"]));
+        assert_eq!(summary["local_partial"], false);
     }
 
     #[tokio::test]

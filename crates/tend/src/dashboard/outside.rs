@@ -38,8 +38,10 @@ pub(super) async fn handler(
 }
 
 /// `device`: a paired device's change, resolved on the board that device is
-/// shown (without external cards), like [`batch`]. `signer`: whom this
-/// dashboard's own route authenticated, to sign for a card on another host.
+/// shown (without external cards), like [`batch`]. The operator's resolves on
+/// the default page, else on the expanded one ([`home::expanded_board`]).
+/// `signer`: whom this dashboard's own route authenticated, to sign for a
+/// card on another host.
 pub(crate) async fn set(
     state: &AppState,
     profile: &str,
@@ -56,20 +58,40 @@ pub(crate) async fn set(
             .device_view(raw, profile, decide_only, None)
             .await
     } else {
-        home::scoped_board(state, 100, profile, decide_only, None).await
+        let page = home::scoped_board(state, home::DEFAULT_LIMIT, profile, decide_only, None).await;
+        let expanded = if question(&page, &request).is_some() {
+            None
+        } else {
+            home::expanded_board(state, &page).await
+        };
+        match expanded {
+            // Marks were evaluated on the default page: this only finds the card.
+            Some(raw) => {
+                state
+                    .home_sources
+                    .device_view(raw, profile, decide_only, None)
+                    .await
+            }
+            None => page,
+        }
     };
-    let card = ["needs_you", "waiting_on_you"]
+    let card = question(&board, &request)
+        .ok_or("question changed or cannot be updated here; refresh Your turn")?;
+    set_card(state, &board, card, request, signer).await?;
+    state.home_sources.forget_boards().await;
+    Ok(())
+}
+
+/// The question `request` names, at the generation it was shown.
+fn question<'a>(board: &'a Value, request: &Change) -> Option<&'a Value> {
+    ["needs_you", "waiting_on_you"]
         .into_iter()
-        .flat_map(|lane| crate::home_board::cards(&board, lane))
+        .flat_map(|lane| crate::home_board::cards(board, lane))
         .find(|card| {
             card["authority"].as_str() == Some(&request.authority)
                 && card["entry"]["can_wait_outside"] == true
                 && card["entry"]["generation"].as_u64() == Some(request.generation)
         })
-        .ok_or("question changed or cannot be updated here; refresh Your turn")?;
-    set_card(state, &board, card, request, signer).await?;
-    state.home_sources.forget_boards().await;
-    Ok(())
 }
 
 async fn set_card(
@@ -205,8 +227,33 @@ pub(super) async fn batch_handler(
     }
 }
 
+/// How many of the batch's cards are in Your turn on `board` as the operator
+/// saw them: at their revision and, for a snooze, their project's.
+fn as_shown(board: &Value, request: &Batch) -> usize {
+    let shown: std::collections::HashMap<_, _> = crate::home_board::cards(board, "needs_you")
+        .filter_map(|card| Some((card["authority"].as_str()?, card)))
+        .collect();
+    let snooze = matches!(request.action, Action::SnoozeProject);
+    request
+        .cards
+        .iter()
+        .filter(|target| {
+            shown.get(target.authority.as_str()).is_some_and(|card| {
+                card["later_revision"] == target.revision.as_str()
+                    && (!snooze
+                        || card["triage"]["project_revision"].as_str()
+                            == target.project_revision.as_deref())
+            })
+        })
+        .count()
+}
+
 /// `device`: a paired device's batch, checked against the board it was shown
-/// (without external cards, so its project revisions are that board's).
+/// (without external cards, so its project revisions are that board's). The
+/// operator's is checked against the default page, or the expanded one
+/// ([`home::expanded_board`]) when that holds more of the cards as shown: a
+/// project revision covers the page it was read from, so all of a batch is
+/// checked on one page, which is also a snooze's baseline.
 pub(crate) async fn batch(
     state: &AppState,
     actor: &str,
@@ -236,7 +283,27 @@ pub(crate) async fn batch(
             .home_sources
             .operator_board(raw.clone(), actor, decide_only, None)
             .await;
-        (raw, board)
+        let held = as_shown(&board, &request);
+        let expanded = if held == request.cards.len() {
+            None
+        } else {
+            home::expanded_board(state, &board).await
+        };
+        match expanded {
+            Some(wide) => {
+                // Marks were evaluated on the default page: this only finds the cards.
+                let shown = state
+                    .home_sources
+                    .device_view(wide.clone(), actor, decide_only, None)
+                    .await;
+                if as_shown(&shown, &request) > held {
+                    (wide, shown)
+                } else {
+                    (raw, board)
+                }
+            }
+            None => (raw, board),
+        }
     };
     let Action::Waiting(plan) = request.action else {
         // A snooze's baseline is the operator's board, whoever sets it:

@@ -2,14 +2,18 @@
 //! fold the Older and Unknown rows the person has seen, with receipts and
 //! Undo. See [`crate::home_board::dismiss`].
 use super::{home, server::AppState};
-use crate::home_board::dismiss::{Outcome, Request};
+use crate::home_board::{
+    cards,
+    dismiss::{Kind, Outcome, Request, Target},
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub(super) async fn handler(
     State(state): State<AppState>,
@@ -49,11 +53,7 @@ pub(crate) async fn run(
             .device_view(raw, actor, decide_only, None)
             .await
     } else {
-        let raw = home::board(state, home::DEFAULT_LIMIT).await;
-        state
-            .home_sources
-            .operator_board(raw, actor, decide_only, None)
-            .await
+        operator_board(state, actor, decide_only, &request).await
     };
     // Unknown rows are this host's agents; a decide-only device reads none
     // (and so never prunes an agent's mark).
@@ -87,10 +87,84 @@ pub(crate) async fn run(
     Ok(outcome)
 }
 
+/// The board an operator's request resolves on: the default page, else the
+/// expanded one ([`home::expanded_board`]) when the request may reach cards
+/// that page leaves out. A preview offers the default page only.
+async fn operator_board(
+    state: &AppState,
+    actor: &str,
+    decide_only: bool,
+    request: &Request,
+) -> Value {
+    let raw = home::board(state, home::DEFAULT_LIMIT).await;
+    let page = state
+        .home_sources
+        .operator_board(raw, actor, decide_only, None)
+        .await;
+    let held = match request {
+        Request::Preview => return page,
+        Request::Dismiss { targets } => {
+            let wanted = targets.iter().filter(|t| t.kind == Kind::Card).count();
+            let held = as_shown(&page, targets);
+            if held == wanted {
+                return page;
+            }
+            held
+        }
+        // Which cards a batch hid is only in the marks, so any cut page may
+        // lack one.
+        Request::Undo { .. } => cards(&page, "dismissed").count(),
+    };
+    let Some(raw) = home::expanded_board(state, &page).await else {
+        return page;
+    };
+    // Marks were evaluated on the default page: this only finds the cards.
+    // A wider evaluation could wake a snooze whose baseline is that page.
+    let wide = state
+        .home_sources
+        .device_view(raw, actor, decide_only, None)
+        .await;
+    // A host that failed only the larger read must not lose the cards the
+    // default page holds.
+    let found = match request {
+        Request::Dismiss { targets } => as_shown(&wide, targets),
+        _ => cards(&wide, "dismissed").count(),
+    };
+    if found >= held {
+        wide
+    } else {
+        page
+    }
+}
+
+/// How many of the card targets `board` holds at the revision named, in any
+/// lane (one already dismissed is in its own).
+fn as_shown(board: &Value, targets: &[Target]) -> usize {
+    let shown: HashSet<(&str, &str)> = board["lanes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|lanes| lanes.keys())
+        .flat_map(|lane| cards(board, lane))
+        .filter_map(|card| {
+            Some((
+                card["authority"].as_str()?,
+                card["later_revision"].as_str()?,
+            ))
+        })
+        .collect();
+    targets
+        .iter()
+        .filter(|t| t.kind == Kind::Card && shown.contains(&(t.id.as_str(), t.revision.as_str())))
+        .count()
+}
+
+#[cfg(test)]
+mod expanded_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home_board::dismiss::{Kind, Status};
+    use crate::home_board::dismiss::Status;
     use time::{Duration, OffsetDateTime};
 
     fn unknown(at: OffsetDateTime) -> crate::state::Agent {

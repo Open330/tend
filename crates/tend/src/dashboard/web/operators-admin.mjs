@@ -196,6 +196,58 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
     });
 }
 
+/// The newest assignments of every engagement, open or not, from
+/// `GET /api/external/outbound`: what was asked (cut short), of whom, and
+/// where it stands. `null` when the rows could not be read.
+export function traceRows(rows, words, limit = 10) {
+  if (!rows) return null;
+  return rows
+    .filter((row) => row.id && row.payload?.type === "assignment")
+    .sort((a, b) => b.created_at - a.created_at)
+    .slice(0, limit)
+    .map((row) => {
+      const what = [...String(row.payload.objective ?? "")];
+      const short = what.length > 80 ? `${what.slice(0, 80).join("")}…` : what.join("");
+      const state = words.externalAssignment(short, words.externalSendStates[sendStatus(row)]);
+      return { id: row.id, createdAt: row.created_at, text: row.participant_name ? `${row.participant_name} · ${state}` : state };
+    });
+}
+
+/// The answer of `GET /api/external/outbound/{id}/status` as lines of plain
+/// text: approval, delivery and reply apart, each with its time when known,
+/// then what to do about a request that ended. Only known states and times
+/// are shown; anything else is "unknown", and an answer that is not about
+/// `id` (or a failed read, `null`) says nothing about the request.
+export function traceLines(status, id, words, when) {
+  const said = words.externalTrace;
+  if (!status || status.id !== id) return [said.failed];
+  const known = (value, labels) => (typeof value === "string" && Object.hasOwn(labels, value) ? value : "unknown");
+  const time = (at) => (Number.isFinite(at) && at > 0 ? when(at) : null);
+  const join = (...parts) => parts.filter(Boolean).join(" · ");
+  const approval = known(status.approval, said.approvals);
+  const delivery = known(status.delivery, said.deliveries);
+  const reached = ["delivered", "claimed", "replied", "closed"].includes(delivery) ? time(status.delivered_at) : null;
+  const plain = reached && ["delivered", "replied"].includes(delivery);
+  const reply = delivery === "replied" ? "yes" : delivery === "unknown" ? "unknown" : "none";
+  // Once revoked, an engagement's expiry no longer matters.
+  const revoked = time(status.revoked_at);
+  const expires = revoked || delivery === "replied" ? null : time(status.expires_at);
+  // "Nothing was sent" only when the delivery agrees.
+  const unsent = delivery === "not_sent";
+  const advice = revoked
+    ? (delivery === "replied" || status.state === "declined" ? null : unsent ? said.revokedUnsent : said.revokedUncertain)
+    : unsent && ["expired", "refused"].includes(status.state) ? said[status.state]
+      : delivery === "closed" ? said.closed : null;
+  return [
+    said.approval(join(said.approvals[approval], approval === "approved" && time(status.approved_at))),
+    said.delivery(join(!plain && said.deliveries[delivery], reached && said.deliveredAt(reached))),
+    said.reply(join(said.replies[reply], reply === "yes" && time(status.replied_at))),
+    revoked && said.revoked(revoked),
+    expires && said.expires(expires),
+    advice,
+  ].filter(Boolean);
+}
+
 /// Why the text check sent a question to the owner, from `ask_findings`: the
 /// kinds it found, never the text. `null` when it did not.
 export function askReason(findings, words) {
@@ -773,6 +825,38 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     openForm.hidden = !live.length;
   }
 
+  // One element for the dialog's life, so it stays open when the lists are
+  // read again. A request's delivery is read only when its button is pressed.
+  const traces = document.createElement("details");
+  function renderTraces(outbound) {
+    const said = words.externalTrace;
+    const rows = traceRows(outbound, words);
+    if (!rows) return [note(said.unavailable)];
+    if (!rows.length) return [];
+    const summary = document.createElement("summary");
+    summary.textContent = said.title(rows.length);
+    traces.replaceChildren(summary, ...rows.map((sent) => {
+      const box = document.createElement("div");
+      const line = row(`${sent.text} · ${when(sent.createdAt)}`, sent.id, null);
+      const detail = document.createElement("div");
+      detail.ariaLive = "polite";
+      const show = document.createElement("button");
+      show.type = "button";
+      show.textContent = said.show;
+      show.ariaLabel = `${said.show}: ${sent.text}`;
+      show.addEventListener("click", async () => {
+        show.disabled = true;
+        const status = await request(`/api/external/outbound/${encodeURIComponent(sent.id)}/status`, { method: "GET" }).catch(() => null);
+        detail.replaceChildren(...traceLines(status, sent.id, words, when).map(note));
+        show.disabled = false;
+      });
+      line.append(show);
+      box.append(line, detail);
+      return box;
+    }));
+    return [traces];
+  }
+
   function renderExternal(participantData, engagementData, devices, outbound, works) {
     const participants = participantData?.participants;
     externalList.replaceChildren();
@@ -832,6 +916,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       });
       externalList.append(list);
     }
+    externalList.append(...renderTraces(outbound));
     // Said once, not on every row.
     if (participantData.can_enable_standing_text !== true && rows.some((row) => row.state === "live")) externalList.append(note(words.externalStanding.signIn));
     if (asking && !rows.some((row) => row.state === "live" && row.engagements?.some((e) => e.id === asking.id))) closeAsk();

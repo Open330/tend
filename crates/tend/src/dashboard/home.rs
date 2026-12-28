@@ -175,19 +175,37 @@ pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &
 
 /// The board for a read: the one built in the last
 /// [`home_board::BOARD_REUSE`] when there is one, so readers polling
-/// together build it once.
+/// together build it once. Only the default page is kept: a read of any
+/// other size is built apart and never holds up the default page's readers.
 pub(crate) async fn shared_board(state: &AppState, limit: usize) -> Value {
+    if limit != DEFAULT_LIMIT {
+        return board(state, limit).await;
+    }
     let mut last = state.home_sources.last_board.lock().await;
     if let Some((at, board)) = last.as_ref() {
-        if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
+        if at.elapsed() < home_board::BOARD_REUSE {
             return board.clone();
         }
     }
     let board = board(state, limit).await;
-    if limit == DEFAULT_LIMIT {
-        *last = Some((std::time::Instant::now(), board.clone()));
-    }
+    *last = Some((std::time::Instant::now(), board.clone()));
     board
+}
+
+/// The largest board an operator can have read, for a write whose target
+/// `shown` (the default page) does not hold as the operator saw it. `None`
+/// when no host's queue was cut there: a larger read would hold no more.
+/// Never for a paired device, whose writes resolve on its own page.
+pub(super) async fn expanded_board(state: &AppState, shown: &Value) -> Option<Value> {
+    let cut = shown["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|host| host["truncated"] == true || host["external_truncated"] == true);
+    if !cut {
+        return None;
+    }
+    Some(Box::pin(board(state, crate::decision_queue::MAX_QUEUE_LIMIT)).await)
 }
 
 /// `GET /api/home`: the board.
@@ -509,6 +527,8 @@ pub(in crate::dashboard) async fn device_board_source(
 /// `device`: a paired device's request, resolved on the board that device
 /// is shown ([`device_raw_board`], without external cards), so a card it
 /// saw is found even when hidden cards push it past the operator's page.
+/// The operator's resolves on the default page, else on the expanded one
+/// ([`expanded_board`]).
 pub(crate) async fn set_later(
     state: &AppState,
     actor: &str,
@@ -519,12 +539,36 @@ pub(crate) async fn set_later(
     let board = if device {
         device_raw_board(state, DEFAULT_LIMIT, false).await.0
     } else {
-        board(state, DEFAULT_LIMIT).await
+        let page = board(state, DEFAULT_LIMIT).await;
+        // Projected without writing, for the ids and revisions it shows.
+        let shown = state
+            .home_sources
+            .device_view(page.clone(), actor, decide_only, None)
+            .await;
+        if shows_revision(&shown, &request) {
+            page
+        } else {
+            expanded_board(state, &page).await.unwrap_or(page)
+        }
     };
     state
         .home_sources
         .record_later(&board, actor, request, decide_only)
         .await
+}
+
+/// Whether a projected board holds the card at the revision `request` names,
+/// in any lane (a card already put off is in Later).
+fn shows_revision(shown: &Value, request: &home_board::LaterRequest) -> bool {
+    shown["lanes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|lanes| lanes.keys())
+        .flat_map(|lane| home_board::cards(shown, lane))
+        .any(|card| {
+            (card["id"] == request.id.as_str() || card["authority"] == request.id.as_str())
+                && card["later_revision"] == request.revision.as_str()
+        })
 }
 
 pub(super) async fn later_handler(
@@ -1003,6 +1047,9 @@ fn truncate(text: &str, max: usize) -> String {
     }
     text[..crate::collaboration::redact::shape_safe_end(text, end)].to_owned()
 }
+
+#[cfg(test)]
+mod expanded_tests;
 
 #[cfg(test)]
 mod cut_tests {

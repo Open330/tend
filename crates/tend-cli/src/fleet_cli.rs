@@ -152,6 +152,22 @@ enum FleetCommand {
         /// Explain the decision queue using counts only.
         #[arg(long)]
         why: bool,
+        /// Show how much of each host's decision queue was read, not its cards.
+        ///
+        /// complete: read whole. partial: some or all of it was not read,
+        /// because it was truncated, a read failed or a kind is missing;
+        /// cards from external participants count too. unavailable: the host
+        /// is not connected or nothing was read. unknown: nothing says, as
+        /// with an older tendd that does not report each host.
+        /// Only complete can mean that nothing is waiting there. The host's
+        /// state and last seen time come from the Fleet snapshot; connected
+        /// does not mean that its queue was read.
+        #[arg(long, conflicts_with_all = ["why", "expand_turn", "show_labels", "label_columns"])]
+        coverage: bool,
+        /// Always list this host, as missing when the Fleet snapshot lacks it
+        /// (repeatable). Never connects to it.
+        #[arg(long, value_name = "ALIAS", requires = "coverage")]
+        expect_host: Vec<String>,
         #[command(flatten)]
         table: HostTableArgs,
     },
@@ -422,8 +438,38 @@ pub(crate) async fn run_fleet(
             table,
             why,
             expand_turn,
+            coverage,
+            expect_host,
         } => {
             let selector = parse_selector(table.selector.as_deref())?;
+            if coverage {
+                // Read whole and selected here: an expected host the selector
+                // leaves out is not a missing one.
+                let snapshot = client
+                    .fleet_snapshot(None)
+                    .await
+                    .context("reading fleet state from tendd")?;
+                let selector = selector
+                    .as_deref()
+                    .map(str::parse::<LabelSelector>)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?;
+                let board = client.home_turn().await.ok();
+                let rows = coverage_rows(
+                    &snapshot,
+                    board.as_ref(),
+                    selector.as_ref(),
+                    &expect_host,
+                    cfg,
+                );
+                if matches!(table.output(), HostOutputArg::Json) {
+                    let json = coverage_json(&snapshot, board.as_ref(), &rows);
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                } else {
+                    println!("{}", render_coverage(&snapshot, board.as_ref(), &rows));
+                }
+                return Ok(());
+            }
             if why {
                 let aliases = match selector.as_deref() {
                     Some(selector) => Some(
@@ -1594,6 +1640,265 @@ fn attention_from_board(
         .collect()
 }
 
+/// How much of one host's decision queue the Home summary read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueCoverage {
+    Complete,
+    Partial,
+    Unavailable,
+    Unknown,
+}
+
+impl QueueCoverage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One host of `fleet status --coverage`; `host` is `None` when an expected
+/// one is not in the Fleet snapshot.
+struct CoverageRow<'a> {
+    alias: &'a str,
+    host: Option<&'a FleetHostSnapshot>,
+    coverage: QueueCoverage,
+    reason: Option<&'static str>,
+}
+
+/// The whole board's `counts.coverage`, `unknown` when it was not read.
+fn board_coverage(board: Option<&serde_json::Value>) -> QueueCoverage {
+    match board.and_then(|board| board["counts"]["coverage"].as_str()) {
+        Some("complete") => QueueCoverage::Complete,
+        Some("partial") => QueueCoverage::Partial,
+        _ => QueueCoverage::Unknown,
+    }
+}
+
+/// What the Home summary's `decision_coverage` says of the host `alias`. Only
+/// one well-formed row that does not contradict itself can say `complete`.
+fn stated_coverage(alias: &str, rows: &serde_json::Value) -> (QueueCoverage, Option<&'static str>) {
+    use QueueCoverage::{Complete, Partial, Unavailable, Unknown};
+    let mut own = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["alias"] == alias);
+    let (Some(row), None) = (own.next(), own.next()) else {
+        return (
+            Unknown,
+            Some("tendd's decision coverage has no single entry for this host"),
+        );
+    };
+    match (
+        row["status"].as_str(),
+        row["truncated"].as_bool(),
+        row["unavailable"].as_bool(),
+    ) {
+        (Some("complete"), Some(false), Some(false)) => (Complete, None),
+        // The flags cover both reads and do not tell which one fell short.
+        (Some("partial"), Some(truncated), Some(failed)) => (
+            Partial,
+            Some(match (truncated, failed) {
+                (true, true) => {
+                    "truncated, and a read failed (its queue or cards from external participants)"
+                }
+                (true, false) => "truncated (its queue or cards from external participants)",
+                (false, true) => "a read failed (its queue or cards from external participants)",
+                (false, false) => {
+                    "not every kind of decision was read; tend there may need an update"
+                }
+            }),
+        ),
+        (Some("unavailable"), Some(_), Some(true)) => (
+            Unavailable,
+            Some("tendd could not reach it or read any of its queue"),
+        ),
+        (Some("unknown"), Some(_), Some(_)) => (
+            Unknown,
+            Some("tendd cannot tell whether its queue was read whole"),
+        ),
+        _ => (
+            Unknown,
+            Some("tendd's decision coverage entry for this host is not valid"),
+        ),
+    }
+}
+
+/// `host`'s coverage from the Home summary, and why when there is something
+/// to add. A host the snapshot has as not connected is never more than
+/// `unavailable`. `decision_coverage` decides when the summary has it. An
+/// older tendd only names the hosts not read whole, so there `complete` needs
+/// the whole board to be, not just a host left out of `partial_hosts`.
+fn queue_coverage(
+    host: &FleetHostSnapshot,
+    board: Option<&serde_json::Value>,
+) -> (QueueCoverage, Option<&'static str>) {
+    use QueueCoverage::{Complete, Partial, Unavailable, Unknown};
+    let Some(board) = board else {
+        return (
+            Unknown,
+            Some("the decision summary could not be read from tendd"),
+        );
+    };
+    if !matches!(
+        host.state,
+        FleetHostState::Online | FleetHostState::Degraded
+    ) {
+        return (
+            Unavailable,
+            Some("not connected, so what waits there now cannot be read"),
+        );
+    }
+    if let Some(rows) = board.get("decision_coverage") {
+        return stated_coverage(&host.alias, rows);
+    }
+    let Some(partial_hosts) = board["partial_hosts"].as_array() else {
+        return (
+            Unknown,
+            Some("tendd's decision summary does not name the hosts it could not read"),
+        );
+    };
+    if partial_hosts.iter().any(|alias| *alias == host.alias)
+        || (host.local && board["local_partial"] == true)
+    {
+        return (Partial, Some("some or all of its queue was not read"));
+    }
+    match board_coverage(Some(board)) {
+        Complete => (Complete, None),
+        // Unread cards from external participants, or a host with no queue
+        // at all, make the board partial without naming the host.
+        Partial => (
+            Unknown,
+            Some("something was not read, and this tendd does not name every host it affects"),
+        ),
+        _ => (
+            Unknown,
+            Some("tendd's decision summary does not say what it covers"),
+        ),
+    }
+}
+
+/// The selected hosts and every expected one, those missing last.
+fn coverage_rows<'a>(
+    snapshot: &'a tend::FleetSnapshot,
+    board: Option<&serde_json::Value>,
+    selector: Option<&LabelSelector>,
+    expected: &'a [String],
+    cfg: &Config,
+) -> Vec<CoverageRow<'a>> {
+    let mut rows: Vec<_> = snapshot
+        .hosts
+        .iter()
+        .filter(|host| {
+            selector.is_none_or(|selector| selector.matches(&host.labels))
+                || expected.contains(&host.alias)
+        })
+        .map(|host| {
+            let (coverage, reason) = queue_coverage(host, board);
+            CoverageRow {
+                alias: &host.alias,
+                host: Some(host),
+                coverage,
+                reason,
+            }
+        })
+        .collect();
+    for alias in expected {
+        if rows.iter().any(|row| row.alias == alias) {
+            continue;
+        }
+        rows.push(CoverageRow {
+            alias,
+            host: None,
+            coverage: QueueCoverage::Unknown,
+            reason: Some(if cfg.fleet.hosts.contains_key(alias) {
+                "configured, but not in tendd's Fleet snapshot"
+            } else {
+                "not configured here and not in tendd's Fleet snapshot"
+            }),
+        });
+    }
+    rows
+}
+
+fn coverage_json(
+    snapshot: &tend::FleetSnapshot,
+    board: Option<&serde_json::Value>,
+    rows: &[CoverageRow<'_>],
+) -> serde_json::Value {
+    let timestamp = |at: time::OffsetDateTime| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    };
+    let hosts: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "alias": row.alias,
+                "missing": row.host.is_none(),
+                "snapshot": row.host.map(|host| serde_json::json!({
+                    "local": host.local,
+                    "state": host.state,
+                    "last_seen_at": host.last_seen_at.and_then(timestamp),
+                })),
+                "decisions": {"coverage": row.coverage.as_str(), "reason": row.reason},
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "generated_at": timestamp(snapshot.generated_at),
+        "your_turn_coverage": board_coverage(board).as_str(),
+        "hosts": hosts,
+    })
+}
+
+fn render_coverage(
+    snapshot: &tend::FleetSnapshot,
+    board: Option<&serde_json::Value>,
+    rows: &[CoverageRow<'_>],
+) -> String {
+    use std::fmt::Write as _;
+    let mut table = Table::new();
+    table.load_preset(UTF8_BORDERS_ONLY);
+    table.set_header(["HOST", "STATE", "DECISIONS READ", "SNAPSHOT LAST SEEN"]);
+    for row in rows {
+        let state = row.host.map_or_else(
+            || "missing".into(),
+            |host| host_column_value(host, &HostColumnKind::State, snapshot.generated_at),
+        );
+        let seen = row.host.and_then(|host| host.last_seen_at).map_or_else(
+            || "-".into(),
+            |seen| crate::relative_time(snapshot.generated_at, seen),
+        );
+        table.add_row([
+            crate::truncate_cell(&sanitize_terminal_text(row.alias), 24),
+            state,
+            row.coverage.as_str().into(),
+            seen,
+        ]);
+    }
+    let mut out = format!(
+        "Decision coverage: {}\n{table}",
+        board_coverage(board).as_str()
+    );
+    for row in rows {
+        if let Some(reason) = row.reason {
+            let _ = write!(out, "\n{}: {reason}", sanitize_terminal_text(row.alias));
+        }
+    }
+    if rows
+        .iter()
+        .any(|row| row.coverage != QueueCoverage::Complete)
+    {
+        out.push_str("\nDecisions may be waiting on any host that is not complete.");
+    }
+    out
+}
+
 fn render_hosts_with(
     hosts: &[FleetHostSnapshot],
     output: HostOutputArg,
@@ -2339,5 +2644,241 @@ mod tests {
         let updated = Config::load(&path).unwrap();
         assert!(!updated.fleet.enabled);
         assert_eq!(updated.fleet.local.labels["environment"], "development");
+    }
+
+    fn coverage_host(alias: &str, state: FleetHostState) -> FleetHostSnapshot {
+        FleetHostSnapshot {
+            alias: alias.into(),
+            local: alias == LOCAL_HOST_ALIAS,
+            labels: BTreeMap::from([("name".into(), alias.into())]),
+            state,
+            ..local_host_for_table()
+        }
+    }
+
+    fn coverage_snapshot(hosts: Vec<FleetHostSnapshot>) -> tend::FleetSnapshot {
+        tend::FleetSnapshot {
+            generated_at: time::OffsetDateTime::now_utc(),
+            hosts,
+        }
+    }
+
+    fn turn(coverage: &str, partial_hosts: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "counts": {"your_turn": 0, "coverage": coverage},
+            "partial_hosts": partial_hosts, "local_partial": false,
+            "cards": {"c": {"host": "dev", "counted": true, "title": "secret body"}},
+        })
+    }
+
+    #[test]
+    fn coverage_tells_unread_queues_from_empty_ones() {
+        use QueueCoverage::{Complete, Partial, Unavailable, Unknown};
+        let online = coverage_host("dev", FleetHostState::Online);
+        let offline = coverage_host("dev", FleetHostState::Offline);
+        let of = |host: &FleetHostSnapshot, board: &serde_json::Value| {
+            queue_coverage(host, Some(board)).0
+        };
+        assert_eq!(
+            queue_coverage(&online, Some(&turn("complete", &[]))),
+            (Complete, None)
+        );
+        assert_eq!(of(&online, &turn("partial", &["dev"])), Partial);
+        assert_eq!(of(&offline, &turn("partial", &["dev"])), Unavailable);
+        // Not being listed is no evidence while anything was left unread.
+        let local = coverage_host(LOCAL_HOST_ALIAS, FleetHostState::Online);
+        for board in [turn("partial", &["mba"]), turn("partial", &[])] {
+            assert_eq!(of(&online, &board), Unknown);
+            assert_eq!(of(&local, &board), Unknown);
+        }
+        // The snapshot's word that it is not connected wins.
+        assert_eq!(of(&offline, &turn("complete", &[])), Unavailable);
+        // No summary, or one without the fields.
+        assert_eq!(queue_coverage(&online, None).0, Unknown);
+        assert_eq!(of(&online, &serde_json::json!({})), Unknown);
+        assert_eq!(
+            of(&online, &serde_json::json!({"partial_hosts": []})),
+            Unknown
+        );
+        let mut board = turn("partial", &[]);
+        board["local_partial"] = true.into();
+        assert_eq!(of(&local, &board), Partial);
+    }
+
+    #[test]
+    fn stated_host_coverage_wins_over_partial_hosts() {
+        use QueueCoverage::{Complete, Partial, Unavailable, Unknown};
+        let online = coverage_host("dev", FleetHostState::Online);
+        let row = |status: &str, truncated: bool, unavailable: bool| {
+            serde_json::json!({"alias": "dev", "status": status,
+                "truncated": truncated, "unavailable": unavailable})
+        };
+        // The older fields say the opposite of a complete row.
+        let mut whole = turn("partial", &["dev"]);
+        whole["decision_coverage"] = serde_json::json!([row("complete", false, false)]);
+        assert_eq!(queue_coverage(&online, Some(&whole)), (Complete, None));
+        for state in [
+            FleetHostState::Disabled,
+            FleetHostState::Connecting,
+            FleetHostState::Offline,
+            FleetHostState::AuthFailed,
+            FleetHostState::VersionSkew,
+        ] {
+            let host = coverage_host("dev", state);
+            assert_eq!(queue_coverage(&host, Some(&whole)).0, Unavailable);
+        }
+
+        // Here they say complete, and are never fallen back on.
+        let stated = |rows: serde_json::Value| {
+            let mut board = turn("complete", &[]);
+            board["decision_coverage"] = rows;
+            let (coverage, reason) = queue_coverage(&online, Some(&board));
+            (coverage, reason.unwrap_or_default())
+        };
+        for (truncated, failed) in [(true, false), (false, true), (true, true), (false, false)] {
+            let rows = serde_json::json!([row("partial", truncated, failed)]);
+            let (coverage, reason) = stated(rows);
+            assert_eq!(coverage, Partial);
+            assert_eq!(reason.contains("truncated"), truncated, "{reason}");
+            assert_eq!(reason.contains("read failed"), failed, "{reason}");
+            assert_eq!(
+                reason.contains("external participants"),
+                truncated || failed,
+                "{reason}"
+            );
+        }
+        let unavailable = serde_json::json!([row("unavailable", false, true)]);
+        assert_eq!(stated(unavailable).0, Unavailable);
+
+        let good = row("complete", false, false);
+        for rows in [
+            serde_json::json!(null),
+            serde_json::json!({"dev": good}),
+            serde_json::json!([]),
+            serde_json::json!([{"alias": "mba", "status": "complete",
+                "truncated": false, "unavailable": false}]),
+            serde_json::json!([good, good]),
+            serde_json::json!([{"alias": "dev", "status": "complete"}]),
+            serde_json::json!([row("complete", true, false)]),
+            serde_json::json!([row("complete", false, true)]),
+            serde_json::json!([row("later status", false, false)]),
+            serde_json::json!([row("unknown", false, false)]),
+        ] {
+            let (coverage, reason) = stated(rows.clone());
+            assert_eq!(coverage, Unknown, "{rows}");
+            assert!(!reason.is_empty(), "{rows}");
+        }
+    }
+
+    #[test]
+    fn coverage_lists_expected_hosts_and_never_a_count_or_card() {
+        let snapshot = coverage_snapshot(vec![
+            coverage_host("dev", FleetHostState::Online),
+            coverage_host("june-mba", FleetHostState::Offline),
+        ]);
+        let mut board = turn("partial", &["june-mba"]);
+        board["decision_coverage"] = serde_json::json!([
+            {"alias": "dev", "status": "complete", "truncated": false, "unavailable": false},
+            {"alias": "june-mba", "status": "unavailable", "truncated": false, "unavailable": true},
+        ]);
+        let mut cfg = Config::default();
+        cfg.fleet
+            .hosts
+            .insert("asleep".into(), FleetHostConfig::default());
+        let selector: LabelSelector = "name=dev".parse().unwrap();
+        let expected = ["june-mba", "asleep", "asleep", "typo"].map(String::from);
+        let rows = coverage_rows(&snapshot, Some(&board), Some(&selector), &expected, &cfg);
+        let aliases: Vec<_> = rows.iter().map(|row| row.alias).collect();
+        assert_eq!(aliases, ["dev", "june-mba", "asleep", "typo"]);
+
+        let json = coverage_json(&snapshot, Some(&board), &rows);
+        assert_eq!(json["your_turn_coverage"], "partial");
+        let hosts = &json["hosts"];
+        assert_eq!(hosts[0]["snapshot"]["state"], "online");
+        assert_eq!(hosts[0]["decisions"]["coverage"], "complete");
+        // Seen lately in the snapshot, and still not read.
+        assert!(hosts[1]["snapshot"]["last_seen_at"].is_string());
+        assert_eq!(hosts[1]["missing"], false);
+        assert_eq!(hosts[1]["decisions"]["coverage"], "unavailable");
+        for (index, reason) in [(2_usize, "configured, but"), (3, "not configured")] {
+            assert_eq!(hosts[index]["missing"], true);
+            assert!(hosts[index]["snapshot"].is_null());
+            assert_eq!(hosts[index]["decisions"]["coverage"], "unknown");
+            assert!(hosts[index]["decisions"]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(reason));
+        }
+        let text = render_coverage(&snapshot, Some(&board), &rows);
+        assert!(text.contains("SNAPSHOT LAST SEEN"), "{text}");
+        assert!(text.contains("missing"), "{text}");
+        assert!(text.contains("may be waiting"), "{text}");
+        for shown in [text, json.to_string()] {
+            assert!(!shown.contains("secret body"), "{shown}");
+            assert!(!shown.contains("Your turn (0"), "{shown}");
+            assert!(!shown.contains("\"your_turn\""), "{shown}");
+        }
+
+        let unread = coverage_rows(&snapshot, None, None, &[], &cfg);
+        assert_eq!(unread.len(), 2);
+        assert!(unread
+            .iter()
+            .all(|row| row.coverage == QueueCoverage::Unknown));
+        assert_eq!(
+            coverage_json(&snapshot, None, &unread)["your_turn_coverage"],
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn coverage_flags_parse_and_are_explained_in_help() {
+        use clap::FromArgMatches as _;
+        let command = || FleetArgs::augment_args(clap::Command::new("fleet"));
+        let parse = |args: &[&str]| {
+            command()
+                .try_get_matches_from(["fleet", "status"].iter().chain(args))
+                .and_then(|matches| FleetArgs::from_arg_matches(&matches))
+        };
+        let parsed = parse(&["--coverage", "--json", "--expect-host", "june-mba"]).unwrap();
+        let FleetCommand::Status {
+            coverage,
+            expect_host,
+            table,
+            ..
+        } = parsed.command
+        else {
+            panic!("not status");
+        };
+        assert!(coverage);
+        assert_eq!(expect_host, ["june-mba"]);
+        assert_eq!(table.output(), HostOutputArg::Json);
+        for refused in [
+            &["--expect-host", "june-mba"][..],
+            &["--coverage", "--why"],
+            &["--coverage", "--expand-turn"],
+            &["--coverage", "--show-labels"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+
+        let mut command = command();
+        let help = command
+            .find_subcommand_mut("status")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        // Wherever the lines wrap.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for words in [
+            "--coverage",
+            "--expect-host <ALIAS>",
+            "unavailable:",
+            "truncated, a read failed",
+            "external participants",
+            "older tendd",
+            "Never connects",
+        ] {
+            assert!(help.contains(words), "{words}: {help}");
+        }
     }
 }
