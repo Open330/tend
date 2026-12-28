@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Tend for Windows uses wry 0.57. It no longer builds with the old `rand` 0.7 that a security notice names.
+
 ## [0.10.96] - 2026-12-28
 
 ### Fixed
