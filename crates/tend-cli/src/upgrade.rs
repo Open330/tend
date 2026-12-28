@@ -25,7 +25,7 @@
 //! channel and does the right thing per channel:
 //!
 //! - inside a tend source checkout → the git-pull + cargo-install flow above;
-//! - a Homebrew-managed binary → delegate to `brew upgrade tend`;
+//! - a Homebrew-managed binary → delegate to `brew update`, `brew upgrade tend`;
 //! - anything else (release-archive or hand-copied binary) → self-update
 //!   from the GitHub release matching this platform: download the target
 //!   archive and its `.sha256` sidecar, verify, atomically swap `tend` and
@@ -127,7 +127,7 @@ pub async fn run(args: Args, socket: PathBuf, config: Option<PathBuf>) -> Result
 
     let head = current_head(&repo).unwrap_or_else(|| "HEAD".into());
     report_after_upgrade(before.as_deref());
-    finish(&restart, &head, &socket)
+    finish(&restart, &format!("Upgraded to {head}"), &socket)
 }
 
 /// Snapshot the workspace tend tracks before anything is replaced, so a
@@ -185,7 +185,8 @@ async fn run_without_repo(args: &Args, socket: &Path, config: Option<&Path>) -> 
         if args.dry_run {
             let _ = cliclack::note(
                 "Plan",
-                "brew upgrade tend
+                "brew update
+brew upgrade tend
 check the live config with the new tend (no restart if it fails)
 ask tendd to re-exec itself (service-manager fallback for an older/stopped daemon)
 verify IPC generation/socket",
@@ -194,13 +195,28 @@ verify IPC generation/socket",
             return Ok(());
         }
         let before = snapshot_before_upgrade(socket).await;
+        // On its own `brew upgrade` looks for new versions once a day, so for
+        // the first hours of a release it would find nothing to do.
+        let _ = cliclack::log::step("brew update");
+        if let Err(error) = run_streaming(Command::new("brew").arg("update")) {
+            let _ = cliclack::log::warning(format!(
+                "brew update failed ({error}); a newer Tend may be missed"
+            ));
+        }
         let _ = cliclack::log::step("brew upgrade tend");
         run_streaming(Command::new("brew").args(["upgrade", "tend"]))
             .context("brew upgrade tend")?;
         // brew has already swapped the files; what is left to protect is the
         // running daemon, which must not be restarted onto this build.
+        let new_tend = homebrew_bin(&exe).unwrap_or(exe);
+        let installed = version_of(&new_tend);
+        let unchanged = installed.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        if unchanged && daemon_is_current(socket).await {
+            let _ = cliclack::outro(format!("up to date (v{})", env!("CARGO_PKG_VERSION")));
+            return Ok(());
+        }
         check_config_with(
-            &homebrew_bin(&exe).unwrap_or(exe),
+            &new_tend,
             config,
             "brew has installed the new build, but tendd was NOT restarted and keeps \
              running the previous one. Fix the config, then run `tend daemon restart`.",
@@ -208,7 +224,7 @@ verify IPC generation/socket",
         return finish_with_restart(
             args,
             socket,
-            &format!("v{}", latest_installed_version()),
+            &homebrew_result(installed.as_deref(), unchanged),
             before.as_deref(),
         )
         .await;
@@ -290,7 +306,8 @@ verify IPC generation/socket",
     let _ = std::fs::remove_dir_all(&staging);
     installed?;
 
-    finish_with_restart(args, socket, &latest, before.as_deref()).await
+    let done = format!("Upgraded to {latest}");
+    finish_with_restart(args, socket, &done, before.as_deref()).await
 }
 
 /// Whether release `latest` is strictly newer than `current` (both `vX.Y.Z`).
@@ -413,7 +430,7 @@ fn homebrew_bin(exe: &Path) -> Option<PathBuf> {
 async fn finish_with_restart(
     args: &Args,
     socket: &Path,
-    version: &str,
+    done: &str,
     before: Option<&Path>,
 ) -> Result<()> {
     let restart = if args.no_restart {
@@ -424,37 +441,32 @@ async fn finish_with_restart(
         restart_daemon(socket).await
     };
     report_after_upgrade(before);
-    finish(&restart, version, socket)
+    finish(&restart, done, socket)
 }
 
 /// Convert the restart result into honest user messaging and an exit status.
-fn finish(restart: &RestartOutcome, version: &str, socket: &Path) -> Result<()> {
+/// `done` says what the install itself came to.
+fn finish(restart: &RestartOutcome, done: &str, socket: &Path) -> Result<()> {
     match restart {
         RestartOutcome::ManualRequired(reason) => {
             let _ = cliclack::log::warning(format!(
                 "{reason}. Start tendd yourself to run the new build:\n    tendd --socket {}",
                 socket.display()
             ));
-            let _ = cliclack::outro(format!(
-                "Upgraded to {version} — tendd needs a manual restart."
-            ));
+            let _ = cliclack::outro(format!("{done} — tendd needs a manual restart."));
             Ok(())
         }
         RestartOutcome::Failed(reason) => {
-            let _ = cliclack::outro(format!("Upgraded to {version} — tendd is down."));
+            let _ = cliclack::outro(format!("{done} — tendd is down."));
             Err(anyhow!("{reason}"))
         }
         RestartOutcome::Restarted => {
             let _ = cliclack::log::success(format!("tendd responsive on {}", socket.display()));
-            let _ = cliclack::outro(format!(
-                "Upgraded to {version} — try `tend doctor` for a health check."
-            ));
+            let _ = cliclack::outro(format!("{done} — try `tend doctor` for a health check."));
             Ok(())
         }
         RestartOutcome::Skipped => {
-            let _ = cliclack::outro(format!(
-                "Upgraded to {version} — try `tend doctor` for a health check."
-            ));
+            let _ = cliclack::outro(format!("{done} — try `tend doctor` for a health check."));
             Ok(())
         }
     }
@@ -583,8 +595,31 @@ fn replace_binary(fresh: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn latest_installed_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+/// The version the binary at `tend` reports: this process is still the old one.
+fn version_of(tend: &Path) -> Option<String> {
+    let out = Command::new(tend).arg("--version").output().ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `0.10.95` out of `tend 0.10.95`.
+fn parse_version(text: &str) -> Option<String> {
+    text.split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// Whether a daemon answers and is this build, so that there is nothing to restart.
+async fn daemon_is_current(socket: &Path) -> bool {
+    tend::ipc::Client::new(socket.to_path_buf())
+        .hello(Duration::from_secs(5))
+        .await
+        .is_ok_and(|hello| hello.version_skew().is_none())
+}
+
+fn homebrew_result(installed: Option<&str>, unchanged: bool) -> String {
+    match installed {
+        Some(version) if unchanged => format!("v{version} was already installed"),
+        Some(version) => format!("Upgraded to v{version}"),
+        None => "brew finished".into(),
+    }
 }
 
 /// Concrete upgrade plan. Pulled out of `Args` so the dry-run
@@ -935,6 +970,15 @@ mod tests {
         );
         assert_eq!(release_target_triple("windows", "x86_64"), None);
         assert_eq!(release_target_triple("linux", "riscv64"), None);
+    }
+
+    #[test]
+    fn a_homebrew_upgrade_names_the_version_that_is_installed_now() {
+        assert_eq!(parse_version("tend 9.8.7\n").as_deref(), Some("9.8.7"));
+        assert_eq!(parse_version(""), None);
+        assert_eq!(homebrew_result(Some("9.8.7"), false), "Upgraded to v9.8.7");
+        assert!(!homebrew_result(Some("9.8.7"), true).contains("Upgraded"));
+        assert!(!homebrew_result(None, false).contains("Upgraded"));
     }
 
     #[test]

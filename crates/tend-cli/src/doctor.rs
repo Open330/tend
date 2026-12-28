@@ -1186,11 +1186,44 @@ fn workers_verdict(inventory: &tend::collaboration::WorkerInventory) -> CheckRes
 /// and WSL1 too, where neither manager applies.
 fn check_service_manager() -> CheckResult {
     match std::env::consts::OS {
-        "macos" => check_launchctl(),
-        "linux" => check_systemctl(),
+        "macos" => unless_homebrew_runs_it(check_launchctl(), running_homebrew_service),
+        "linux" => unless_homebrew_runs_it(check_systemctl(), running_homebrew_service),
         other => CheckResult::Warn(format!(
             "Service manager — no per-OS check for {other} (start tendd manually)"
         )),
+    }
+}
+
+/// The services `brew services start tend` installs: a second one of ours beside
+/// it would only fight over the socket. Homebrew 7 renamed them.
+const HOMEBREW_SERVICES: [&str; 3] = ["sh.brew.tend", "homebrew.tend", "homebrew.mxcl.tend"];
+
+fn running_homebrew_service() -> Option<&'static str> {
+    HOMEBREW_SERVICES.into_iter().find(|name| {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = Command::new("launchctl");
+            command.args(["print", &format!("gui/{}/{name}", uid_string())]);
+            command
+        } else {
+            let mut command = Command::new("systemctl");
+            command.args(["--user", "is-active", name]);
+            command
+        };
+        command.output().is_ok_and(|out| out.status.success())
+    })
+}
+
+/// `found`, unless it is a fault that Homebrew's own service makes moot.
+fn unless_homebrew_runs_it(
+    found: CheckResult,
+    homebrew: impl FnOnce() -> Option<&'static str>,
+) -> CheckResult {
+    if !matches!(found, CheckResult::Fail(_)) {
+        return found;
+    }
+    match homebrew() {
+        Some(name) => CheckResult::Ok(format!("Service: Homebrew's {name} runs tendd")),
+        None => found,
     }
 }
 
@@ -1303,10 +1336,13 @@ fn check_unit_file() -> CheckResult {
             Some(path) if path.exists() => {
                 CheckResult::Ok(format!("Unit file present: {}", path.display()))
             }
-            Some(path) => CheckResult::Fail(format!(
-                "Unit file missing: {} — run `tend init`",
-                path.display()
-            )),
+            Some(path) => unless_homebrew_runs_it(
+                CheckResult::Fail(format!(
+                    "Unit file missing: {} — run `tend init`",
+                    path.display()
+                )),
+                running_homebrew_service,
+            ),
             None => {
                 CheckResult::Warn("Service unit — could not resolve home directory".to_string())
             }
@@ -1351,10 +1387,13 @@ fn check_systemd_unit_file() -> CheckResult {
             l.display(),
             p.display()
         )),
-        (Some(p), _, false, false) => CheckResult::Fail(format!(
-            "Unit file missing: {} — run `tend init`",
-            p.display()
-        )),
+        (Some(p), _, false, false) => unless_homebrew_runs_it(
+            CheckResult::Fail(format!(
+                "Unit file missing: {} — run `tend init`",
+                p.display()
+            )),
+            running_homebrew_service,
+        ),
         _ => CheckResult::Warn("Service unit — could not resolve home directory".to_string()),
     }
 }
@@ -2371,6 +2410,27 @@ mod tests {
             [CheckResult::Ok(_)]
         ));
         assert_eq!(bounded_examples(&["a"; 7], 7), "a, a, a, a, a, +2 more");
+    }
+
+    /// Under `brew services` the fix doctor names would start a second tendd.
+    #[test]
+    fn a_missing_service_is_healthy_when_homebrews_runs_tendd() {
+        let missing = || CheckResult::Fail("Unit file missing — run `tend init`".into());
+        let CheckResult::Ok(text) = unless_homebrew_runs_it(missing(), || Some("sh.brew.tend"))
+        else {
+            panic!("Homebrew's service runs tendd");
+        };
+        assert!(text.contains("sh.brew.tend"), "{text}");
+        assert!(matches!(
+            unless_homebrew_runs_it(missing(), || None),
+            CheckResult::Fail(_)
+        ));
+        let CheckResult::Ok(own) =
+            unless_homebrew_runs_it(CheckResult::Ok("own".into()), || panic!("not asked"))
+        else {
+            panic!("a healthy service of ours stays the answer");
+        };
+        assert_eq!(own, "own");
     }
 
     /// A shell rc autostart is the supported setup without systemd.
