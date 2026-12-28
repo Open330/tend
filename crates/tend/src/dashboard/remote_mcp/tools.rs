@@ -758,7 +758,7 @@ const TOOLS: &[Tool] = &[
         name: "start_work",
         scope: Scope::Operate,
         title: "Start new work",
-        description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists and similar_projects). Never fall back to another folder (such as the home folder) because the right one was refused or not listed: search with list_work_options query, or ask the person. The home folder itself needs confirm_home true, only when the person asked for work there. If agent sessions already run in that folder, it is refused with existing_sessions: continue one with send_followup, or pass new_session true only when the person wants a separate new session. Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
+        description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists and similar_projects). Never fall back to another folder (such as the home folder) because the right one was refused or not listed: search with list_work_options query, or ask the person. The home folder itself needs confirm_home true, only when the person asked for work there. If agent sessions already run in that folder or its worktrees, or work was just started there by any app, it is refused with existing_sessions or recent_start: continue that one with send_followup, or pass new_session true only when the person wants a separate new session. Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
         read_only: false,
         followup: false,
         schema: || json!({
@@ -1296,9 +1296,32 @@ const HOME_REFUSAL: &str =
 /// Most running sessions a refused start names.
 const MAX_EXISTING: usize = 5;
 
-/// Agent sessions already running in `project` on `host` that a follow-up
-/// can reach: what `start_work` offers before it makes another session
-/// there. Empty when follow-ups are off for this connection, so a start is
+/// Where agents keep a project's separate working copies, inside it.
+const WORKTREES: [&str; 2] = [".claude/worktrees/", ".worktrees/"];
+
+/// Whether `cwd` is `project`'s folder (`Some(true)`) or one of its
+/// working copies (`Some(false)`). Any other folder inside it is another
+/// project: a parent folder such as `~/work` holds many.
+fn same_project(cwd: &str, project: &str) -> Option<bool> {
+    let plain = |path: &str| path.trim_end_matches(['/', '\\']).replace('\\', "/");
+    // A folder its host did not report, or kept private.
+    if cwd.is_empty() {
+        return None;
+    }
+    let (cwd, project) = (plain(cwd), plain(project));
+    if cwd == project {
+        return Some(true);
+    }
+    let inside = cwd.strip_prefix(&project)?.strip_prefix('/')?;
+    WORKTREES
+        .iter()
+        .any(|dir| inside.starts_with(dir))
+        .then_some(false)
+}
+
+/// Agent sessions already running in `project` on `host`, or in one of its
+/// working copies, that a follow-up can reach: what `start_work` offers
+/// before it makes another session there. Empty when follow-ups are off for this connection, so a start is
 /// never refused for a session the caller cannot continue.
 async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
     let (None, Some(fleet)) = (followup_off(state, Scope::Operate), &state.fleet) else {
@@ -1318,8 +1341,7 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
     // nothing, is gone before anything here is matched or cut.
     let mut shown = serde_json::to_value(section).unwrap_or_default();
     crate::fleet::public_remote_agents(&mut shown);
-    let wanted = project.trim_end_matches(['/', '\\']);
-    let mut rows = Vec::new();
+    let (mut rows, mut copies) = (Vec::new(), Vec::new());
     for (index, agent) in remote.agents.iter().enumerate() {
         let mut shown = shown
             .pointer_mut(&format!("/remote/agents/{index}"))
@@ -1328,16 +1350,17 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
         crate::home_board::device_row(&mut shown);
         if agent.pane.is_none()
             || agent.session_id.is_empty()
-            || shown["cwd"]
-                .as_str()
-                .map(|cwd| cwd.trim_end_matches(['/', '\\']))
-                != Some(wanted)
             || rows
                 .iter()
+                .chain(&copies)
                 .any(|row: &Value| row["session_id"] == agent.session_id.as_str())
         {
             continue;
         }
+        let cwd = shown["cwd"].as_str().unwrap_or("");
+        let Some(own_folder) = same_project(cwd, project) else {
+            continue;
+        };
         let followup = devices::followup_availability(&snapshot, host, &agent.session_id);
         if !followup.starts_with("available") {
             continue;
@@ -1357,19 +1380,80 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
         {
             row["title"] = json!(title);
         }
-        rows.push(row);
-        if rows.len() == MAX_EXISTING {
-            break;
+        if own_folder {
+            rows.push(row);
+            if rows.len() == MAX_EXISTING {
+                break;
+            }
+        } else if copies.len() < MAX_EXISTING {
+            row["folder"] = json!(cwd);
+            copies.push(row);
         }
     }
+    rows.append(&mut copies);
+    rows.truncate(MAX_EXISTING);
     rows
+}
+
+/// Hold the folder for a new start, or say why not: the sessions already
+/// running there, or the work any device just started there. `missing`
+/// is the note for a client without `send_followup`, empty when this device
+/// cannot send follow-ups at all.
+async fn take_folder<'a>(
+    state: &'a AppState,
+    device: &str,
+    key: &str,
+    (host, project): (&str, &str),
+    missing: &str,
+) -> Result<devices::FolderHold<'a>, Value> {
+    let existing = running_in(state, host, project).await;
+    if !existing.is_empty() {
+        return Err(json!({
+            "error": "agent sessions already run in this folder; continue one instead of starting another",
+            "host": host,
+            "project": project,
+            "existing_sessions": existing,
+            "hint": format!("send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session{missing}"),
+        }));
+    }
+    state
+        .devices
+        .hold_folder(device, key, host, project)
+        .map_err(|recent| {
+            // Still being checked: it may yet be refused.
+            if recent.work.is_none() {
+                return json!({
+                    "error": "another request is starting work in this folder right now; this one started nothing",
+                    "host": host,
+                    "project": project,
+                    "hint": "call start_work again in a few seconds with the same idempotency_key: it names the work the other request started, or starts this one if that was refused",
+                });
+            }
+            let continue_it = if missing.is_empty() {
+                ""
+            } else {
+                "; continue it there with send_followup"
+            };
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            json!({
+                "error": "work was just started in this folder; nothing more was started",
+                "host": host,
+                "project": project,
+                "recent_start": {
+                    "work": recent.work,
+                    "seconds_ago": (now - recent.at).max(0),
+                },
+                "hint": format!("if this is the same request, it is already under way: do not start it again. Its session shows in list_hosts soon{continue_it}. Retry start_work with new_session true only when the person wants a separate new session{missing}"),
+            })
+        })
 }
 
 /// `start_work`: `POST /api/device/work` as the phone sends it. Before a
 /// new start (not a retry of one already made with this key) it refuses
-/// the home folder without `confirm_home`, and offers the sessions already
-/// running in that folder unless `new_session`. When the route refuses the
-/// pipeline or project, the result also names the valid ones and the
+/// the home folder without `confirm_home`, and, unless `new_session`,
+/// offers the sessions already running in that folder and names work any
+/// device just started there, whose agents do not show yet. When the route
+/// refuses the pipeline or project, the result also names the valid ones and the
 /// folders like the one asked for, so the model can retry with one of them.
 async fn start(
     state: &AppState,
@@ -1388,6 +1472,8 @@ async fn start(
         None => format!(". {TOOL_MISSING}"),
         Some(_) => String::new(),
     };
+    // Held until the route has reserved the start or refused it.
+    let mut hold = None;
     if let (true, Some(host), Some(project)) = (fresh, arg(args, "host"), arg(args, "project")) {
         if home_folder(project) && !flag("confirm_home") {
             return (
@@ -1399,18 +1485,10 @@ async fn start(
             );
         }
         if !flag("new_session") {
-            let existing = running_in(state, host, project).await;
-            if !existing.is_empty() {
-                return (
-                    StatusCode::CONFLICT,
-                    json!({
-                        "error": "agent sessions already run in this folder; continue one instead of starting another",
-                        "host": host,
-                        "project": project,
-                        "existing_sessions": existing,
-                        "hint": format!("send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session{missing}"),
-                    }),
-                );
+            let key = arg(args, "idempotency_key").unwrap_or_default();
+            match take_folder(state, &device.id, key, (host, project), &missing).await {
+                Ok(taken) => hold = Some(taken),
+                Err(refusal) => return (StatusCode::CONFLICT, refusal),
             }
         }
     }
@@ -1429,6 +1507,7 @@ async fn start(
         Some(&body),
     )
     .await;
+    drop(hold);
     let refused = answer.get("error").and_then(Value::as_str);
     let project_refused = refused == Some(CHOOSE_AGAIN[1]);
     let (Some(host), true) = (

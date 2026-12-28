@@ -79,9 +79,18 @@ detect_release_target() {
   printf '%s-%s' "$target_arch" "$target_os"
 }
 
+fetch_file() { # url dest; tries a cut-off download again, up to three times
+  fetch_try=1
+  until fetch_url "$1" "$2"; do
+    [ "$fetch_try" -lt 3 ] || return 1
+    sleep "$fetch_try"
+    fetch_try=$((fetch_try + 1))
+  done
+}
+
 fetch_url() { # url [dest]; prints to stdout when no dest is given
   if command -v curl >/dev/null 2>&1; then
-    if [ "$#" -ge 2 ]; then curl -fsSL "$1" -o "$2"; else curl -fsSL "$1"; fi
+    if [ "$#" -ge 2 ]; then curl -fsSL "$1" -o "$2"; else curl -fsSL --retry 2 "$1"; fi
   elif command -v wget >/dev/null 2>&1; then
     if [ "$#" -ge 2 ]; then wget -qO "$2" "$1"; else wget -qO- "$1"; fi
   else
@@ -126,8 +135,8 @@ run_release_onboarding() {
 
   printf 'tend-onboard: fetching tend %s (%s) — runs from a temp dir, nothing is installed\n' \
     "$version" "$target" >&2
-  fetch_url "$base/$release.tar.gz" "$download_dir/$release.tar.gz" || return 1
-  fetch_url "$base/$release.sha256" "$download_dir/$release.sha256" || return 1
+  fetch_file "$base/$release.tar.gz" "$download_dir/$release.tar.gz" || return 1
+  fetch_file "$base/$release.sha256" "$download_dir/$release.sha256" || return 1
 
   published=$(sed -n 's/^\([0-9a-fA-F]\{64\}\).*/\1/p' "$download_dir/$release.sha256" | head -1)
   actual=$(sha256_of "$download_dir/$release.tar.gz") || return 1

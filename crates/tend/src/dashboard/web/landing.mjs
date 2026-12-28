@@ -113,7 +113,7 @@ const COPY = {
       ways: [
         ["Homebrew", "brew install open330/tap/tend\ntend init\ntend doctor", "<code>tend init</code> wires tmux and the agent hooks and starts the daemon; <code>tend doctor</code> checks the result."],
         ["Tend for Mac", "brew install --cask open330/tap/tend-app", "Notarized. Updates through Homebrew; the app has no built-in updater."],
-        ["Windows 11", "irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1\npowershell -ExecutionPolicy Bypass -File install-tend.ps1", "In PowerShell, from the first release after v0.10.23. Per user, no administrator rights: the CLI, the daemon and the tray app. Not code-signed; needs rmux to see panes."],
+        ["Windows 11", "irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1\npowershell -ExecutionPolicy Bypass -File install-tend.ps1", "In PowerShell. Per user, no administrator rights: the CLI, the daemon and the tray app. Not code-signed; needs rmux to see panes."],
         ["Try it without installing", "curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh", "Runs the real <code>tend onboard</code> in a throwaway tmux server and deletes it on exit. Your tmux server is never touched."],
         ["From source", "git clone https://github.com/Open330/tend.git\ncd tend && scripts/install.sh", "Rust 1.89 or newer. Builds and installs <code>tendd</code> and <code>tend</code>, then runs <code>tend init</code>."],
       ],
@@ -220,7 +220,7 @@ const COPY = {
       ways: [
         ["Homebrew", "brew install open330/tap/tend\ntend init\ntend doctor", "<code>tend init</code>이 tmux와 에이전트 hook을 연결하고 데몬을 시작하며, <code>tend doctor</code>가 결과를 점검합니다."],
         ["Tend for Mac", "brew install --cask open330/tap/tend-app", "공증된 앱입니다. 앱 안에 업데이트 기능이 없으므로 Homebrew로 갱신합니다."],
-        ["Windows 11", "irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1\npowershell -ExecutionPolicy Bypass -File install-tend.ps1", "PowerShell에서 실행하며 v0.10.23 다음 릴리스부터 쓸 수 있습니다. 관리자 권한 없이 현재 사용자에게 CLI, 데몬, 트레이 앱을 설치합니다. 코드 서명이 없고, pane을 보려면 rmux가 필요합니다."],
+        ["Windows 11", "irm https://github.com/Open330/tend/releases/latest/download/install-tend.ps1 -OutFile install-tend.ps1\npowershell -ExecutionPolicy Bypass -File install-tend.ps1", "PowerShell에서 실행합니다. 관리자 권한 없이 현재 사용자에게 CLI, 데몬, 트레이 앱을 설치합니다. 코드 서명이 없고, pane을 보려면 rmux가 필요합니다."],
         ["설치 없이 체험", "curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh", "일회용 tmux 서버에서 진짜 <code>tend onboard</code>를 실행하고 끝나면 지웁니다. 기존 tmux 서버는 건드리지 않습니다."],
         ["소스에서", "git clone https://github.com/Open330/tend.git\ncd tend && scripts/install.sh", "Rust 1.89 이상이 필요합니다. <code>tendd</code>와 <code>tend</code>를 빌드해 설치하고 <code>tend init</code>까지 실행합니다."],
       ],

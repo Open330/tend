@@ -12,7 +12,7 @@ pub enum RuntimeError {
     SocketInUse(PathBuf),
 
     #[error(
-        "daemon not reachable at {} — is `tendd` running? (start `tendd`, run `tend doctor`, or set TEND_SOCKET)",
+        "daemon not reachable at {} — is `tendd` running? (start it with `tend daemon start`, run `tend doctor`, or set TEND_SOCKET)",
         .0.display()
     )]
     NotConnected(PathBuf),

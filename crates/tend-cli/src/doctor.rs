@@ -489,7 +489,7 @@ async fn probe_tendd(socket: &Path) -> (CheckResult, bool) {
             }
         }
         Err(_) => CheckResult::Fail(format!(
-            "tendd not responding within 1.5 s at {} — start `tendd` or run `tend init`",
+            "tendd not responding within 1.5 s at {} — run `tend daemon start` or `tend init`",
             socket.display()
         )),
     };
