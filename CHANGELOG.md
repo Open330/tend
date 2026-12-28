@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.95] - 2026-12-28
+
 ### Fixed
 - On Windows, Tend sees your panes when rmux is installed after it. The daemon looked for rmux only when it started, and only on the `Path` it started with. In the order the installer suggests (Tend, then `winget install Helvesec.RMUX`) `tend status` said nothing needed you until you signed in again; `tend daemon restart` did not help.
 - The Windows installer sets up the dashboard that Tend for Windows reads when rmux is not there yet. That step stopped at `neither tmux nor zellij found on PATH`, which now names rmux on Windows.
