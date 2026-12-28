@@ -280,6 +280,8 @@ tend-app --install                    # start with Windows, register toasts, sta
 - **Tray menu**: Open Home, Notifications, Start with Windows, Start tendd
   (when the dashboard does not answer; the app also tries it once at
   start), Quit.
+- **Language**: Korean when Korean is first in the Windows language list,
+  English otherwise. `app.log` is always English.
 - `tend-app --open ITEM` opens Home on a card; a second start hands its
   request to the running app. `tend-app --uninstall` removes the start entry
   and the toast registration.

@@ -32,11 +32,11 @@ httparse = "1"
 # toasts through the WinRT projection (safe calls), HKCU registry,
 # and the message box (safe, as the workspace forbids unsafe code).
 tao = "0.37.2"
-wry = "0.53"
+wry = "0.57"
 tray-icon = "0.21"
 winreg = "0.55"
 rfd = { version = "0.15", default-features = false }
-windows = { version = "0.61", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.61", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications", "System_UserProfile", "Foundation_Collections"] }
 
 [lints]
 workspace = true

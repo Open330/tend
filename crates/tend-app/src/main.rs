@@ -19,6 +19,7 @@ mod queue;
 mod settings;
 #[cfg(windows)]
 mod shell;
+mod words;
 
 // The exe icon resource build.rs links in, and the PNG the toast
 // registration points at; tested here, where tests run on every CI host.

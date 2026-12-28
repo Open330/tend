@@ -10,9 +10,12 @@ use crate::client::{Client, ClientError};
 use crate::mark::Rooms;
 use crate::queue::{self, Changes, Seen};
 use crate::settings;
+use crate::words::Lang;
 
 pub const INTERVAL: Duration = Duration::from_secs(15);
 pub const BACKOFF: Duration = Duration::from_secs(60);
+/// The problem of a daemon that does not run; the shell offers to start it.
+pub const NOT_RUNNING: &str = "tendd is not running (the dashboard does not answer)";
 const SLICE: Duration = Duration::from_millis(250);
 
 /// One read, for the tray.
@@ -41,21 +44,16 @@ impl Report {
 
     /// The tray's tooltip (Windows keeps it under 128 characters).
     #[must_use]
-    pub fn tooltip(&self) -> String {
+    pub fn tooltip(&self, lang: Lang) -> String {
         let text = if let Some(problem) = &self.problem {
-            format!("Tend: {problem}")
+            format!("Tend: {}", lang.problem(problem))
         } else {
-            let mut text = match self.waiting {
-                0 => "Tend: nothing needs you".to_owned(),
-                1 => "Tend: 1 thing needs you".to_owned(),
-                n => format!("Tend: {n} things need you"),
-            };
-            if !self.unavailable.is_empty() {
-                text.push_str(" (");
-                text.push_str(&self.unavailable.join(", "));
-                text.push_str(" unreachable)");
+            let needs = lang.need_you(self.waiting);
+            if self.unavailable.is_empty() {
+                format!("Tend: {needs}")
+            } else {
+                format!("Tend: {needs} ({})", lang.unreachable(&self.unavailable))
             }
-            text
         };
         text.chars().take(127).collect()
     }
@@ -178,9 +176,7 @@ impl Poller {
                 // settings again next time.
                 *client = None;
                 match error {
-                    ClientError::Unreachable(_) => {
-                        failed("tendd is not running (the dashboard does not answer)".into())
-                    }
+                    ClientError::Unreachable(_) => failed(NOT_RUNNING.into()),
                     other => failed(other.to_string()),
                 }
             }
@@ -202,8 +198,12 @@ mod tests {
             changes: Changes::default(),
         };
         assert_eq!(
-            report.tooltip(),
+            report.tooltip(Lang::En),
             "Tend: 2 things need you (mini: host is offline unreachable)"
+        );
+        assert_eq!(
+            report.tooltip(Lang::Ko),
+            "Tend: 확인할 항목 2개 (연결 안 됨: mini)"
         );
         assert_eq!(
             report.rooms(),
@@ -215,10 +215,11 @@ mod tests {
             }
         );
         report.problem = Some("tendd is not running".into());
-        assert_eq!(report.tooltip(), "Tend: tendd is not running");
+        assert_eq!(report.tooltip(Lang::En), "Tend: tendd is not running");
+        assert_eq!(report.tooltip(Lang::Ko), "Tend: tendd가 실행 중이 아닙니다");
         assert!(report.rooms().error);
         report.problem = Some("x".repeat(300));
-        assert_eq!(report.tooltip().chars().count(), 127);
+        assert_eq!(report.tooltip(Lang::En).chars().count(), 127);
     }
 
     #[test]

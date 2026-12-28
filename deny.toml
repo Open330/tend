@@ -14,8 +14,9 @@ ignore = [
     # (CoreJsonWebKey::verify_signature -> verify_rsa_signature with n/e).
     # It never loads an RSA private key, decrypts RSA data, or signs client
     # assertions. OAuth client authentication uses a client secret over HTTP.
-    # Tests sign fixture tokens with Ed25519, not RSA. No patched rsa version
-    # exists. Reassess before introducing RSA signing/decryption or changing
+    # Tests sign fixture tokens with Ed25519, not RSA. rsa 0.10.0 has the fix,
+    # but openidconnect 4.1.0 (latest, checked 2026-12-28) requires rsa 0.9.
+    # Reassess before introducing RSA signing/decryption or changing
     # the OIDC dependency: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
     "RUSTSEC-2023-0071",
 
