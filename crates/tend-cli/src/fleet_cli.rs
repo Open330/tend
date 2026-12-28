@@ -657,15 +657,59 @@ async fn execute_simple(client: &Client, host: &str, operation: FleetOperation) 
     Ok(())
 }
 
+/// The pane `query` names on `host`. The list it is looked up in is read again
+/// before it counts as missing: a pane opened since the last refresh is not
+/// in it, nor is one whose tmux was too slow to answer that refresh. An exact
+/// key is not looked for again: it may name a pane of a server that is gone,
+/// and one started since reuses the ids.
 pub(crate) async fn resolve_pane(client: &Client, host: &str, query: &str) -> Result<PaneKey> {
+    if let Some(key) = find_pane(client, host, query).await? {
+        return Ok(key);
+    }
+    if is_exact(query) {
+        bail!("exact pane key is stale or absent on host '{host}'; list its panes again for the current one");
+    }
+    let reread = client.fleet_execute(host, &FleetOperation::Refresh).await;
+    if let Some(key) = find_pane(client, host, query).await? {
+        return Ok(key);
+    }
+    match reread {
+        // A host that is not connected accepts a refresh and reads nothing.
+        Ok(_) if !is_connected(client, host).await? => bail!(
+            "pane '{query}' was not found on host '{host}', which is not connected now: see `tend fleet status`"
+        ),
+        Ok(_) => bail!(
+            "pane '{query}' was not found on host '{host}'. If it is open, its tmux may be too slow to answer: try again"
+        ),
+        Err(error) => bail!(
+            "pane '{query}' was not found on host '{host}', and its panes could not be read again: {error}"
+        ),
+    }
+}
+
+fn is_exact(query: &str) -> bool {
+    query.trim_start().starts_with('{')
+}
+
+async fn is_connected(client: &Client, host: &str) -> Result<bool> {
+    let fleet = client.fleet_snapshot(None).await?;
+    Ok(fleet.hosts.iter().any(|known| {
+        known.alias == host
+            && matches!(
+                known.state,
+                FleetHostState::Online | FleetHostState::Degraded
+            )
+    }))
+}
+
+async fn find_pane(client: &Client, host: &str, query: &str) -> Result<Option<PaneKey>> {
     let records = pane_records(client, host).await?;
-    if query.trim_start().starts_with('{') {
+    if is_exact(query) {
         let exact: PaneKey = serde_json::from_str(query).context("decoding exact PaneKey JSON")?;
-        return records
+        return Ok(records
             .iter()
             .any(|(_, key, _)| key == &exact)
-            .then_some(exact)
-            .with_context(|| format!("exact pane key is stale or absent on host '{host}'"));
+            .then_some(exact));
     }
     let mut matches = records
         .into_iter()
@@ -674,8 +718,8 @@ pub(crate) async fn resolve_pane(client: &Client, host: &str, query: &str) -> Re
         })
         .collect::<Vec<_>>();
     match matches.len() {
-        0 => bail!("pane '{query}' was not found on host '{host}'"),
-        1 => Ok(matches.remove(0)),
+        0 => Ok(None),
+        1 => Ok(Some(matches.remove(0))),
         count => bail!(
             "pane '{query}' is ambiguous across {count} backend endpoints on host '{host}'; run `tend fleet panes {host} --json` and pass an exact key object",
         ),
@@ -2013,6 +2057,67 @@ async fn request_reload(client: &Client) {
 
 #[cfg(test)]
 mod tests {
+    /// A list that missed the pane is read once more; the pane it still does
+    /// not have is missing.
+    #[tokio::test]
+    async fn a_pane_that_the_list_missed_is_looked_for_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("t.sock");
+        let store = std::sync::Arc::new(tend::fleet::FleetStore::new());
+        let mut host = crate::fleet_watch::tests::host();
+        let listed = std::mem::take(&mut host.remote.as_mut().unwrap().panes);
+        store.upsert_host(host).await;
+        let (runtime, mut commands) = tend::fleet::FleetRuntime::new(store.clone());
+        let answering = tokio::spawn(async move {
+            let mut refreshes = 0;
+            while let Some(command) = commands.recv().await {
+                assert!(matches!(command.operation, FleetOperation::Refresh));
+                refreshes += 1;
+                store
+                    .mutate_host("dev", |host| {
+                        host.remote.as_mut().unwrap().panes.clone_from(&listed);
+                    })
+                    .await;
+                let _ = command
+                    .reply
+                    .send(Ok(tend::fleet::FleetCommandResult::accepted("refreshed")));
+                if refreshes == 2 {
+                    break;
+                }
+            }
+            refreshes
+        });
+        let (shutdown, stopped) = tokio::sync::broadcast::channel(1);
+        let server =
+            tend::ipc::Server::new(socket.clone(), tend::Store::shared()).with_fleet(runtime);
+        let server = tokio::spawn(async move { server.run(stopped).await });
+        let client = Client::new(socket);
+        for _ in 0..200 {
+            if client.hello(Duration::from_millis(100)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let key = resolve_pane(&client, "dev", "%1").await.unwrap();
+        assert_eq!(key.pane_id, "%1");
+        // In the list now, so nothing is read again.
+        let exact = serde_json::to_string(&key).unwrap();
+        assert_eq!(resolve_pane(&client, "dev", &exact).await.unwrap(), key);
+        let stale = exact.replace("%1", "%8");
+        let stale = resolve_pane(&client, "dev", &stale).await.unwrap_err();
+        assert!(stale.to_string().contains("stale or absent"), "{stale}");
+        let missing = resolve_pane(&client, "dev", "%9").await.unwrap_err();
+        assert!(missing.to_string().contains("try again"), "{missing}");
+        assert_eq!(
+            answering.await.unwrap(),
+            2,
+            "one for each pane id not in the list"
+        );
+        let _ = shutdown.send(());
+        let _ = server.await;
+    }
+
     #[test]
     fn attn_counts_decisions_only_and_never_reads_a_cut_queue_as_all() {
         use tend::decision_queue::{PendingItem, PendingQueue};
