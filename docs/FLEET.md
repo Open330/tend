@@ -212,16 +212,17 @@ Use `--coverage` to check whether each host's decision queue was read in full.
 tend fleet status --coverage --expect-host june-mba --json
 ```
 
-`--expect-host` is repeatable and always lists that alias, even when the
-selector leaves it out. A host absent from the Fleet snapshot appears with
+`--coverage` cannot be combined with `--why`, `--expand-turn`, `--show-labels`
+or `-L`. `--expect-host` requires `--coverage`, is repeatable, and always lists
+that alias, even when the selector leaves it out. A host absent from the Fleet snapshot appears with
 `missing: true` and `snapshot: null`. The flag never connects to the host.
 
 Read `decisions.coverage` for each host, and `decisions.reason` for the cause.
 
 | Value | Meaning |
 |---|---|
-| `complete` | The queue was read in full. |
-| `partial` | Some or all of the queue was not read. |
+| `complete` | The queue was read in full, including cards from external participants. |
+| `partial` | Some or all of it was not read: it was truncated, a read failed or a kind is missing. |
 | `unavailable` | The host is not connected, or nothing was read. |
 | `unknown` | Tend cannot tell, for example when the host is missing or tendd is older. |
 

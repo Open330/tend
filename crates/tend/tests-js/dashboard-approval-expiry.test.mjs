@@ -152,7 +152,21 @@ test("Home warns once for a carded approval, across refreshes, and only an opera
   await settle();
   assert.match(rows()[0].text, /Expired .*Open a new engagement for @dots/);
   assert.doesNotMatch(rows()[0].text, /approve/i);
-  document.activeElement = null;
+
+  // Another operator, while that draft is still being typed: the last one's
+  // notice goes at once, and this one is told the same stage anew.
+  access.login = { role: "operator", signed_in: true, email: "b@example.com" };
+  await home.refresh();
+  assert.equal(rows().length, 0);
+  assert.equal(region.textContent, "");
+  document.activeElement = null; // The field left the page.
+  await settle();
+  assert.equal(rows().length, 1);
+  assert.match(region.textContent, /@dots.*Expired/);
+  region.textContent = "";
+  await home.refresh();
+  await settle();
+  assert.equal(region.textContent, "", "once for this operator too");
 
   // Not an operator: the notice and what was announced both go.
   access.write_authorized = false;

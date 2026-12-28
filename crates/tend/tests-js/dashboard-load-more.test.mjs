@@ -41,9 +41,13 @@ function findAll(node, pred, hits = []) {
 }
 
 const nodes = new Map();
+const statusbar = new Node("footer");
+/// The field being typed in: as in a browser, focus goes with it when it
+/// leaves the page.
+let focused = null;
 globalThis.document = {
   hidden: false,
-  activeElement: null,
+  get activeElement() { return focused && findAll(this.getElementById("lanes"), (n) => n === focused).length ? focused : null; },
   documentElement: new Node("html"),
   title: "",
   getElementById(id) {
@@ -51,7 +55,7 @@ globalThis.document = {
     return nodes.get(id);
   },
   createElement: (tag) => new Node(tag),
-  querySelector: () => null,
+  querySelector: (selector) => (selector === ".statusbar" ? statusbar : null),
   querySelectorAll: () => [],
   addEventListener() {},
 };
@@ -122,8 +126,22 @@ const yourTurn = () => document.getElementById("lanes").children.find((n) => n.c
 const row = () => findAll(yourTurn(), (n) => n.className.includes("load-more"))[0];
 const control = (label) => row() && findAll(row(), (n) => n.tag === "button" && n.text.includes(label))[0];
 const cards = () => findAll(yourTurn(), (n) => n.tag === "article").length;
+const field = () => findAll(document.getElementById("lanes"), (n) => n.tag === "textarea")[0];
+const press = (label) => findAll(yourTurn(), (n) => n.tag === "button" && n.text.trim() === label)[0].press();
+
+/// Open the first card's answer and type in it, with the focus there.
+function compose(text) {
+  press("Answer…");
+  const area = field();
+  area.closest = (selector) => (selector === ".composer" ? {} : null);
+  area.value = text;
+  for (const fn of area.listeners.input) fn({});
+  focused = area;
+  return area;
+}
 
 function defaults() {
+  focused = null;
   waiting = 120;
   unavailable = [];
   email = "a@example.com";
@@ -235,6 +253,28 @@ test("a larger read that fails keeps the board, says so and is not repeated", as
   assert.doesNotMatch(row().text, /Couldn't read more/);
 });
 
+test("a larger read that worked and later times out gives way to the default, once", async () => {
+  waiting = 900;
+  await home.refresh();
+  for (const next of [200, 400, 500]) {
+    control(`Show up to ${next} per host`).press();
+    await settle();
+  }
+  assert.equal(cards(), 500);
+  homeStatus = (limit) => {
+    if (limit > 100) throw new DOMException("timed out", "TimeoutError");
+    return 200;
+  };
+  reads = [];
+  await home.refresh();
+  assert.deepEqual(homeReads(), ["/api/home?limit=500", "/api/home"]);
+  assert.equal(cards(), 100);
+  assert.match(row().text, /Couldn't read more\. Still reading up to 100 per host/);
+  await home.refresh();
+  await home.refresh();
+  assert.deepEqual(homeReads().slice(2), ["/api/home", "/api/home"], "no poll asks for the large read again");
+});
+
 test("a host that could not be read stays said after a larger read", async () => {
   unavailable = ["host is offline"];
   await home.refresh();
@@ -292,6 +332,40 @@ test("a press still waiting when the account changes is not the new account's", 
   assert.equal(control("Show up to 200 per host").disabled, false);
 });
 
+test("another account while composing: cards, composer, draft and limit all go", async () => {
+  control("Show up to 200 per host").press();
+  await settle();
+  const area = compose("a's words");
+  await home.refresh();
+  assert.equal(field(), area, "the same person's typing holds the board");
+
+  email = "b@example.com";
+  waiting = 1;
+  reads = [];
+  await home.refresh();
+  assert.equal(document.getElementById("lanes").children.length, 0, "nothing of the last person's while the board is read again");
+  await settle();
+  assert.deepEqual(homeReads(), ["/api/home?limit=200", "/api/home"]);
+  assert.equal(cards(), 1);
+  assert.equal(field(), undefined, "no composer left open");
+  press("Answer…");
+  assert.equal(field().value, "", "no draft left behind");
+});
+
+test("a decision still being retried is never sent as the next account", async () => {
+  compose("a's words");
+  press("Send");
+  await settle();
+  const decisions = () => posts.filter((path) => path.startsWith("/api/decisions/requests/")).length;
+  assert.equal(decisions(), 1, "sent once, not confirmed");
+  email = "b@example.com";
+  await home.refresh();
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(decisions(), 1, "the retry is not made with the new credential");
+  assert.deepEqual(posts.splice(0), ["/api/decisions/requests/req_0"]);
+  assert.equal(findAll(yourTurn(), (n) => n.className.startsWith("result")).length, 0, "nor its outcome shown");
+});
+
 test("in Korean, the same controls and words", async () => {
   speak("ko-KR");
   waiting = 900;
@@ -305,6 +379,6 @@ test("in Korean, the same controls and words", async () => {
   assert.ok(control("호스트당 100개로 되돌리기"));
 });
 
-test("none of this wrote anything", () => {
+test("nothing else wrote anything", () => {
   assert.deepEqual(posts, []);
 });
