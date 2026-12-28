@@ -68,6 +68,15 @@ impl PaneBackend for SlowBackend {
 }
 
 async fn send(answers: Answers, pane: &str) -> (Result<FleetCommandResult, String>, Vec<String>) {
+    send_by(Duration::from_secs(20), answers, pane).await
+}
+
+/// `left` is how long the sender still waits.
+async fn send_by(
+    left: Duration,
+    answers: Answers,
+    pane: &str,
+) -> (Result<FleetCommandResult, String>, Vec<String>) {
     let slow = Arc::new(SlowBackend {
         answers,
         typed: Mutex::default(),
@@ -83,6 +92,7 @@ async fn send(answers: Answers, pane: &str) -> (Result<FleetCommandResult, Strin
         true,
         None,
         None,
+        Instant::now() + left,
     )
     .await;
     let typed = slow.typed.lock().unwrap().clone();
@@ -102,6 +112,15 @@ async fn a_pane_that_could_not_be_checked_is_not_called_gone() {
     let error = refused.unwrap_err();
     assert!(error.contains("could not check pane %1"), "{error}");
     assert!(!error.contains("no longer exists"), "{error}");
+    assert!(typed.is_empty(), "{typed:?}");
+}
+
+/// Its sender is about to be told that it timed out, and may send it again.
+#[tokio::test]
+async fn a_prompt_with_too_little_time_left_is_not_typed() {
+    let (refused, typed) = send_by(Duration::from_secs(4), Answers::AtOnce, "%1").await;
+    let error = refused.unwrap_err();
+    assert!(error.contains("Nothing was sent"), "{error}");
     assert!(typed.is_empty(), "{typed:?}");
 }
 

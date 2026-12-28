@@ -528,7 +528,7 @@ impl LocalTask {
         let Some(command) = spawn_server_inventory(command, &self.agents) else {
             return;
         };
-        let result = self.execute(command.operation).await;
+        let result = self.execute(command.operation, command.answer_by).await;
         let _ = command.reply.send(result);
     }
 
@@ -577,7 +577,11 @@ impl LocalTask {
     }
 
     #[allow(clippy::too_many_lines)] // one exhaustive local Fleet operation table
-    async fn execute(&self, operation: FleetOperation) -> Result<FleetCommandResult, String> {
+    async fn execute(
+        &self,
+        operation: FleetOperation,
+        answer_by: Instant,
+    ) -> Result<FleetCommandResult, String> {
         match operation {
             FleetOperation::Connect => Ok(FleetCommandResult::accepted(
                 "local host is always connected",
@@ -638,6 +642,7 @@ impl LocalTask {
                     submit,
                     origin,
                     force,
+                    answer_by,
                 )
                 .await
             }
@@ -1722,10 +1727,11 @@ async fn local_send_prompt(
     submit: bool,
     origin: Option<tend::PromptOrigin>,
     force: Option<bool>,
+    answer_by: Instant,
 ) -> Result<FleetCommandResult, String> {
-    /// `Client::fleet_execute` gives up after 25 seconds.
-    const TYPE_WITHIN: Duration = Duration::from_secs(15);
-    let asked = Instant::now();
+    /// Typing and submitting take a few tmux calls of up to a second each.
+    const TYPING: Duration = Duration::from_secs(5);
+    let type_by = answer_by.checked_sub(TYPING).unwrap_or(answer_by);
     let backend = exact_local_backend(backends, &pane).await?;
     if !backend.caps().send_text {
         return Err(format!(
@@ -1751,8 +1757,8 @@ async fn local_send_prompt(
         )
         .await?;
     }
-    still_awaited(asked, TYPE_WITHIN, &pane.pane_id)?;
-    let delivered = tend::prompt_delivery::deliver_prompt_holding(
+    let delivered = tend::prompt_delivery::deliver_prompt_by(
+        Some(type_by),
         guard,
         collaboration,
         store,
@@ -1777,6 +1783,7 @@ async fn local_send_prompt(
             Err(tend::prompt_delivery::WORKER_DRAINING.to_string())
         }
         Err(tend::prompt_delivery::DeliveryRefused::NotSent) => {
+            still_awaited(type_by, &pane.pane_id)?;
             Err("backend refused text injection".to_string())
         }
         Err(tend::prompt_delivery::DeliveryRefused::Unknown) => {
@@ -1825,6 +1832,7 @@ fn local_boot_id() -> String {
 struct HostCommand {
     expected_node: Option<NodeId>,
     operation: FleetOperation,
+    answer_by: Instant,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
 
@@ -1833,6 +1841,7 @@ impl From<FleetCommandEnvelope> for HostCommand {
         Self {
             expected_node: value.expected_node,
             operation: value.operation,
+            answer_by: value.answer_by,
             reply: value.reply,
         }
     }
@@ -2549,6 +2558,7 @@ impl HostTask {
         let FleetOperation::WorkCommand { args, stdin } = command.operation else {
             return Some(command);
         };
+        let answer_by = command.answer_by;
         let reply = command.reply;
         if let Err(error) = self.authorize_work_command(&args, stdin.as_deref()) {
             let _ = reply.send(Err(error));
@@ -2558,6 +2568,7 @@ impl HostTask {
             return Some(HostCommand {
                 expected_node: command.expected_node,
                 operation: FleetOperation::WorkCommand { args, stdin },
+                answer_by,
                 reply,
             });
         }
@@ -3891,6 +3902,7 @@ mod relay_io_tests {
             let command = HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -3985,6 +3997,7 @@ mod relay_io_tests {
         let command = HostCommand {
             expected_node: None,
             operation: FleetOperation::Refresh,
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());
@@ -4268,6 +4281,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             response,
@@ -5494,6 +5508,7 @@ mod tests {
             let command = HostCommand {
                 expected_node: None,
                 operation,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -5593,6 +5608,7 @@ mod tests {
                     peek: false,
                     device: false,
                 },
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             (command, answer)
@@ -5628,6 +5644,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5637,6 +5654,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5647,6 +5665,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5661,6 +5680,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
         );
@@ -5700,6 +5720,7 @@ mod tests {
                     args: args.iter().map(ToString::to_string).collect(),
                     stdin: None,
                 },
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             receiver,
@@ -5737,6 +5758,7 @@ mod tests {
             HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             },
             None,
@@ -5782,6 +5804,7 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());
@@ -6425,6 +6448,7 @@ mod tests {
             let command = HostCommand {
                 expected_node: None,
                 operation: FleetOperation::Refresh,
+                answer_by: Instant::now() + Duration::from_secs(60),
                 reply,
             };
             assert!(commands.send(command).await.is_ok());
@@ -6446,6 +6470,7 @@ mod tests {
         let command = HostCommand {
             expected_node: None,
             operation: FleetOperation::Disconnect,
+            answer_by: Instant::now() + Duration::from_secs(60),
             reply,
         };
         assert!(commands.send(command).await.is_ok());

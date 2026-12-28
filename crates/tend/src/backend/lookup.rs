@@ -69,15 +69,15 @@ fn read(
     }
 }
 
-/// Refuse to type once `limit` has passed since the prompt was asked for.
-/// Whoever asked gives up on its own clock and may send the prompt again, so
-/// one typed late is typed twice. Call it last before typing.
-pub fn still_awaited(asked: Instant, limit: Duration, pane_id: &str) -> Result<(), String> {
-    if asked.elapsed() <= limit {
+/// Refuse to type after `type_by`. Whoever asked gives up on its own clock and
+/// may send the prompt again, so one typed late is typed twice. Call it on the
+/// thread that types, last before typing.
+pub fn still_awaited(type_by: Instant, pane_id: &str) -> Result<(), String> {
+    if Instant::now() <= type_by {
         return Ok(());
     }
     Err(format!(
-        "checking pane {pane_id} took too long, which happens when the machine is overloaded. \
+        "getting to pane {pane_id} took too long, which happens when the machine is overloaded. \
          Nothing was sent, so it is safe to try again"
     ))
 }
@@ -220,12 +220,10 @@ mod tests {
 
     #[test]
     fn a_prompt_checked_for_too_long_is_not_typed() {
-        let limit = Duration::from_secs(5);
-        assert!(still_awaited(Instant::now(), limit, "%3").is_ok());
-        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else {
-            return;
-        };
-        let error = still_awaited(long_ago, limit, "%3").unwrap_err();
+        let now = Instant::now();
+        assert!(still_awaited(now + Duration::from_secs(60), "%3").is_ok());
+        std::thread::sleep(Duration::from_millis(2));
+        let error = still_awaited(now, "%3").unwrap_err();
         assert!(error.contains("Nothing was sent"), "{error}");
     }
 }
