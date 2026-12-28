@@ -675,7 +675,7 @@ pub(crate) async fn resolve_pane(client: &Client, host: &str, query: &str) -> Re
     }
     match reread {
         // A host that is not connected accepts a refresh and reads nothing.
-        Ok(_) if !is_connected(client, host).await => bail!(
+        Ok(_) if !is_connected(client, host).await? => bail!(
             "pane '{query}' was not found on host '{host}', which is not connected now: see `tend fleet status`"
         ),
         Ok(_) => bail!(
@@ -691,16 +691,15 @@ fn is_exact(query: &str) -> bool {
     query.trim_start().starts_with('{')
 }
 
-async fn is_connected(client: &Client, host: &str) -> bool {
-    client.fleet_snapshot(None).await.is_ok_and(|fleet| {
-        fleet.hosts.iter().any(|known| {
-            known.alias == host
-                && matches!(
-                    known.state,
-                    FleetHostState::Online | FleetHostState::Degraded
-                )
-        })
-    })
+async fn is_connected(client: &Client, host: &str) -> Result<bool> {
+    let fleet = client.fleet_snapshot(None).await?;
+    Ok(fleet.hosts.iter().any(|known| {
+        known.alias == host
+            && matches!(
+                known.state,
+                FleetHostState::Online | FleetHostState::Degraded
+            )
+    }))
 }
 
 async fn find_pane(client: &Client, host: &str, query: &str) -> Result<Option<PaneKey>> {
