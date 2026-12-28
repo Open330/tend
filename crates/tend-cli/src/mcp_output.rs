@@ -103,7 +103,9 @@ pub fn fleet_pane_view(
     let (kind, pane) = panes
         .iter()
         .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
-    let agent = tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents);
+    // One that ended is not the pane's agent, as in `fleet_view`.
+    let agent = tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents)
+        .filter(|agent| agent.state != tend::AgentState::Stopped);
     Some(json!({"host":alias,"host_state":host.state,"pane_key":key,
         "observed_at":timestamp(remote.observed_at),"agent":agent.map(fleet_agent_row)}))
 }
@@ -198,6 +200,12 @@ mod tests {
         assert_eq!(view["agent"]["agent_session_id"], "mine", "{view}");
         assert_eq!(view["host_state"], "online");
         assert!(view.get("capture").is_none());
+
+        // It ended, and its shell is still open.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.agents.retain(|agent| agent.session_id != "mine");
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert!(view["agent"].is_null(), "{view}");
 
         // An agent that did not say which server it is on may be the other's.
         let remote = snapshot.hosts[0].remote.as_mut().unwrap();
