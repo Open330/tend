@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use tend::backend::lookup::{look_again, unread_message, PaneLookup};
+use tend::backend::TextSend;
 use tend::collaboration::CollaborationOrigin;
 use tend::fleet::{
     load_or_create_node_id, read_bounded_line, sanitize_capture_text, DecisionQueueBatchRead,
@@ -731,15 +733,20 @@ async fn answer_request(
                 .context("tmux backend is unavailable")?;
             let verify_backend = backend.clone();
             let verify_window = window.clone();
-            let exists = tokio::task::spawn_blocking(move || {
-                verify_backend.list_panes().iter().any(|pane| {
-                    PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window
-                })
+            let found = tokio::task::spawn_blocking(move || {
+                look_again(
+                    &verify_backend,
+                    "%",
+                    &verify_window.session.endpoint.socket,
+                    |pane| PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window,
+                )
             })
             .await
             .context("window verification task panicked")?;
-            if !exists {
-                bail!("exact window target is stale or no longer exists");
+            match found {
+                PaneLookup::Present => {}
+                PaneLookup::Gone => bail!("exact window target is stale or no longer exists"),
+                PaneLookup::Unread => bail!(unread_message("the window")),
             }
             let capture_window = window.clone();
             let capture = tokio::task::spawn_blocking(move || {
@@ -856,8 +863,9 @@ async fn answer_request(
                 None
             };
             let outcome = tokio::task::spawn_blocking(move || {
-                if !backend.send_prompt_text_on(Some(&socket), &pane_id, &text) {
-                    return None;
+                match backend.send_prompt_text_checked(Some(&socket), &pane_id, &text) {
+                    TextSend::Sent => {}
+                    failed => return Err(failed),
                 }
                 let submitted = if submit {
                     std::thread::sleep(tend::backend::prompt_submit_grace(&pane_id));
@@ -865,7 +873,7 @@ async fn answer_request(
                 } else {
                     false
                 };
-                Some(tend::ipc::SendPromptOutcome {
+                Ok(tend::ipc::SendPromptOutcome {
                     sent: true,
                     submitted,
                     submission_confirmed: None,
@@ -878,7 +886,13 @@ async fn answer_request(
                     let _ = client.forget_expected_prompt(token).await;
                 }
             }
-            let outcome = outcome.context("backend refused text injection")?;
+            // Called refused, a text that did land would be sent again.
+            let outcome = outcome.map_err(|failed| {
+                anyhow::anyhow!(match failed {
+                    TextSend::Refused => "backend refused text injection",
+                    _ => "backend did not confirm text injection; it may have been typed",
+                })
+            })?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::sent(outcome)),
@@ -1526,17 +1540,31 @@ async fn exact_backend(backends: &[SharedBackend], key: &PaneKey) -> Result<Shar
                 key.window.session.endpoint.host
             )
         })?;
-    let scan_backend = backend.clone();
-    let panes = tokio::task::spawn_blocking(move || scan_backend.list_panes())
+    let (scan_backend, wanted) = (backend.clone(), key.clone());
+    let found = tokio::task::spawn_blocking(move || look_for_pane(&scan_backend, &wanted))
         .await
         .context("pane scan task panicked")?;
-    if !panes
-        .iter()
-        .any(|pane| PaneKey::from_pane(backend.kind(), pane) == *key)
-    {
-        bail!("exact pane target is stale or no longer exists");
-    }
+    present(found, key)?;
     Ok(backend)
+}
+
+fn look_for_pane(backend: &SharedBackend, key: &PaneKey) -> PaneLookup {
+    look_again(
+        backend,
+        &key.pane_id,
+        &key.window.session.endpoint.socket,
+        |pane| PaneKey::from_pane(backend.kind(), pane) == *key,
+    )
+}
+
+/// Refuse a target that is gone, and one that could not be checked, each in
+/// its own words.
+fn present(found: PaneLookup, key: &PaneKey) -> Result<()> {
+    match found {
+        PaneLookup::Present => Ok(()),
+        PaneLookup::Gone => bail!("exact pane target is stale or no longer exists"),
+        PaneLookup::Unread => bail!(unread_message(&format!("pane {}", key.pane_id))),
+    }
 }
 
 async fn collect_snapshot(
@@ -1882,13 +1910,7 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
         .into_iter()
         .find(|backend| backend.kind() == target.pane.window.session.endpoint.host)
         .context("target backend is unavailable")?;
-    if !backend
-        .list_panes()
-        .iter()
-        .any(|pane| PaneKey::from_pane(backend.kind(), pane) == target.pane)
-    {
-        bail!("exact pane target is stale or no longer exists");
-    }
+    present(look_for_pane(&backend, &target.pane), &target.pane)?;
     if fit {
         crate::interactive_child::capture_hangups();
     }
@@ -4002,6 +4024,123 @@ mod tests {
             "{:?}",
             asked.lock().unwrap()
         );
+    }
+
+    /// A tmux that lists its panes from the `answers_from`th look on, and
+    /// takes text without confirming it when `confirms` is off.
+    struct SlowBackend {
+        pane: tend::tmux::PaneInfo,
+        answers_from: usize,
+        confirms: bool,
+        looks: std::sync::atomic::AtomicUsize,
+        typed: Mutex<Vec<String>>,
+    }
+
+    impl tend::backend::PaneBackend for SlowBackend {
+        fn kind(&self) -> HostKind {
+            HostKind::Tmux
+        }
+        fn list_panes(&self) -> Vec<tend::tmux::PaneInfo> {
+            self.observe_panes().panes
+        }
+        fn observe_panes(&self) -> tend::backend::PaneObservation {
+            use tend::backend::PaneObservation;
+            let look = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
+            if look < self.answers_from {
+                PaneObservation::incomplete(Vec::new())
+            } else {
+                PaneObservation::complete(vec![self.pane.clone()])
+            }
+        }
+        fn resolve_pane(&self, _: &str) -> Option<tend::tmux::PaneInfo> {
+            None
+        }
+        fn capture_pane(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
+            std::collections::HashMap::new()
+        }
+        fn current_pane(&self) -> Option<String> {
+            None
+        }
+        fn focus_pane(&self, _: &str) -> bool {
+            false
+        }
+        fn send_text(&self, _: &str, text: &str) -> bool {
+            self.typed.lock().unwrap().push(text.into());
+            self.confirms
+        }
+        fn caps(&self) -> tend::backend::BackendCaps {
+            tend::backend::BackendCaps::default()
+        }
+    }
+
+    /// Relay one prompt to a [`SlowBackend`]: the outcome, and what was typed.
+    async fn relay_to_slow(
+        answers_from: usize,
+        confirms: bool,
+        gone: bool,
+    ) -> (Result<RelayFrame>, Vec<String>) {
+        let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
+            "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
+            "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
+            "title": "", "pane_pid": 0,
+        }))
+        .unwrap();
+        let mut pane = PaneKey::from_pane(HostKind::Tmux, &info);
+        if gone {
+            pane.pane_id = "%8".into();
+        }
+        let slow = Arc::new(SlowBackend {
+            pane: info,
+            answers_from,
+            confirms,
+            looks: 0.into(),
+            typed: Mutex::default(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = handle_request(
+            RelayRequest::SendPrompt {
+                request_id: "one".into(),
+                pane,
+                text: "hello".into(),
+                submit: true,
+                origin: None,
+                force: None,
+            },
+            Client::new(dir.path().join("no-daemon.sock")),
+            vec![slow.clone() as SharedBackend],
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
+        let typed = slow.typed.lock().unwrap().clone();
+        (outcome, typed)
+    }
+
+    #[tokio::test]
+    async fn a_slow_pane_listing_neither_loses_nor_repeats_a_relayed_prompt() {
+        let (sent, typed) = relay_to_slow(2, true, false).await;
+        sent.expect("found on the second look");
+        assert_eq!(typed, ["hello", "\r"], "typed once");
+
+        let (refused, typed) = relay_to_slow(usize::MAX, true, false).await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("could not check pane %7"), "{error}");
+        assert!(typed.is_empty(), "{typed:?}");
+
+        let (refused, typed) = relay_to_slow(1, true, true).await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("no longer exists"), "{error}");
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_relayed_prompt_is_not_called_refused() {
+        let (unconfirmed, typed) = relay_to_slow(1, false, false).await;
+        let error = unconfirmed.unwrap_err().to_string();
+        assert!(error.contains("it may have been typed"), "{error}");
+        assert_eq!(typed, ["hello"]);
     }
 
     /// A pane whose screen is fixed, for a relayed capture.

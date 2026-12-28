@@ -55,6 +55,7 @@
 pub mod cmux;
 pub mod herdr;
 pub mod inventory;
+pub mod lookup;
 pub mod rmux;
 pub mod tmux;
 pub(crate) mod unix_socket;
@@ -103,14 +104,37 @@ pub struct PaneObservation {
     /// backend reports one. Empty for a backend that does not say; the
     /// subject check then never reads absence from it.
     pub servers: Vec<crate::subject_evidence::ServerAnswer>,
+    /// The sockets that were asked and gave no usable answer. Empty for a
+    /// backend that does not say which one it was.
+    pub unanswered: Vec<String>,
 }
 
 impl PaneObservation {
+    /// Whether `pane_id` missing from these rows may only mean that its
+    /// server did not answer. With no `socket` named, a listing that failed
+    /// but still has rows counts as an answer, as one dead server must not
+    /// put every pane in doubt.
+    #[must_use]
+    pub fn may_hide(&self, pane_id: &str, socket: Option<&str>) -> bool {
+        self.completeness == ObservationCompleteness::Incomplete
+            && match socket {
+                Some(socket) => {
+                    self.unanswered.is_empty()
+                        || self
+                            .unanswered
+                            .iter()
+                            .any(|silent| pane_endpoints_match(Some(pane_id), silent, socket))
+                }
+                None => self.panes.is_empty(),
+            }
+    }
+
     pub fn complete(panes: Vec<PaneInfo>) -> Self {
         Self {
             panes,
             completeness: ObservationCompleteness::Complete,
             servers: Vec::new(),
+            unanswered: Vec::new(),
         }
     }
 
@@ -119,6 +143,7 @@ impl PaneObservation {
             panes,
             completeness: ObservationCompleteness::Incomplete,
             servers: Vec::new(),
+            unanswered: Vec::new(),
         }
     }
 
@@ -130,6 +155,7 @@ impl PaneObservation {
             panes,
             completeness: ObservationCompleteness::Partial,
             servers: Vec::new(),
+            unanswered: Vec::new(),
         }
     }
 
@@ -537,6 +563,12 @@ pub trait PaneBackend: Send + Sync + 'static {
         PaneObservation::complete(self.list_panes())
     }
 
+    /// [`Self::observe_panes`], waiting longer for a slow host: the second
+    /// look after one that got no answer ([`lookup::look_again`]).
+    fn observe_panes_patiently(&self) -> PaneObservation {
+        self.observe_panes()
+    }
+
     /// Panes with their `@tend_*` Work marks, for building the Work
     /// projection. `None` for backends that cannot carry those marks; their
     /// panes then join the projection unmarked (never as a Work), rather than
@@ -738,6 +770,9 @@ impl<T: PaneBackend + ?Sized> PaneBackend for Arc<T> {
     }
     fn observe_panes(&self) -> PaneObservation {
         (**self).observe_panes()
+    }
+    fn observe_panes_patiently(&self) -> PaneObservation {
+        (**self).observe_panes_patiently()
     }
     fn resolve_pane(&self, pane_id: &str) -> Option<PaneInfo> {
         (**self).resolve_pane(pane_id)

@@ -854,6 +854,7 @@ pub(super) async fn device_capture(
     conn: &mut Conn,
     pane: crate::topology::PaneKey,
 ) -> Response {
+    use crate::backend::lookup::PaneLookup;
     if caller_is_agent(ctx, conn).await {
         return Response::err("an agent does not read for a device");
     }
@@ -868,18 +869,22 @@ pub(super) async fn device_capture(
     };
     let key = pane.clone();
     let captured = tokio::task::spawn_blocking(move || {
-        let listed = backend
-            .list_panes()
-            .iter()
-            .any(|info| crate::topology::PaneKey::from_pane(backend.kind(), info) == key);
-        listed.then(|| {
-            backend.capture_pane_on(Some(&key.window.session.endpoint.socket), &key.pane_id)
-        })
+        let socket = &key.window.session.endpoint.socket;
+        // One look only: this caller waits three seconds for its answer.
+        match crate::backend::lookup::look(&backend, &key.pane_id, socket, |info| {
+            crate::topology::PaneKey::from_pane(backend.kind(), info) == key
+        }) {
+            PaneLookup::Present => Ok(backend.capture_pane_on(Some(socket), &key.pane_id)),
+            missing => Err(missing),
+        }
     })
     .await;
     let text = match captured {
-        Ok(Some(text)) => text,
-        Ok(None) => return Response::err("exact pane target is stale or no longer exists"),
+        Ok(Ok(text)) => text,
+        Ok(Err(PaneLookup::Unread)) => {
+            return Response::err(crate::backend::lookup::unread_message("the pane"))
+        }
+        Ok(Err(_)) => return Response::err("exact pane target is stale or no longer exists"),
         Err(_) => return Response::err("capture task panicked"),
     };
     Response::with_capture(text.map(device_capture_text))

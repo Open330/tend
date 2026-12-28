@@ -1,0 +1,103 @@
+//! A prompt to a pane on this host while its tmux is slow to answer.
+
+use super::*;
+use crate::test_support::collaboration_pane;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tend::backend::{BackendCaps, PaneBackend, PaneObservation};
+use tend::tmux::PaneInfo;
+
+/// Lists its pane from the `answers_from`th look on; before that, a look
+/// ends the way a tmux that did not answer in time does.
+struct SlowBackend {
+    answers_from: usize,
+    looks: std::sync::atomic::AtomicUsize,
+    typed: Mutex<Vec<String>>,
+}
+
+impl PaneBackend for SlowBackend {
+    fn kind(&self) -> HostKind {
+        HostKind::Tmux
+    }
+    fn list_panes(&self) -> Vec<PaneInfo> {
+        self.observe_panes().panes
+    }
+    fn observe_panes(&self) -> PaneObservation {
+        if self.looks.fetch_add(1, Ordering::SeqCst) + 1 < self.answers_from {
+            PaneObservation::incomplete(Vec::new())
+        } else {
+            PaneObservation::complete(vec![collaboration_pane("%1", "0")])
+        }
+    }
+    fn resolve_pane(&self, _: &str) -> Option<PaneInfo> {
+        None
+    }
+    fn capture_pane(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn pane_pid_map(&self) -> HashMap<u32, String> {
+        HashMap::new()
+    }
+    fn current_pane(&self) -> Option<String> {
+        None
+    }
+    fn focus_pane(&self, _: &str) -> bool {
+        false
+    }
+    fn send_text(&self, _: &str, text: &str) -> bool {
+        self.typed.lock().unwrap().push(text.into());
+        true
+    }
+    fn caps(&self) -> BackendCaps {
+        BackendCaps::default()
+    }
+}
+
+async fn send(
+    answers_from: usize,
+    pane: &str,
+) -> (Result<FleetCommandResult, String>, Vec<String>) {
+    let slow = Arc::new(SlowBackend {
+        answers_from,
+        looks: 0.into(),
+        typed: Mutex::default(),
+    });
+    let sent = local_send_prompt(
+        &[slow.clone() as SharedBackend],
+        &tend::Store::shared(),
+        &tend::collaboration::CollaborationStore::in_memory(
+            tend::collaboration::CollaborationOptions::default(),
+        ),
+        PaneKey::from_pane(HostKind::Tmux, &collaboration_pane(pane, "0")),
+        "hello".into(),
+        true,
+        None,
+        None,
+    )
+    .await;
+    let typed = slow.typed.lock().unwrap().clone();
+    (sent, typed)
+}
+
+#[tokio::test]
+async fn a_pane_missed_by_a_slow_listing_gets_its_prompt_once() {
+    let (sent, typed) = send(2, "%1").await;
+    sent.expect("found on the second look");
+    assert_eq!(typed, ["hello", "\r"]);
+}
+
+#[tokio::test]
+async fn a_pane_that_could_not_be_checked_is_not_called_gone() {
+    let (refused, typed) = send(usize::MAX, "%1").await;
+    let error = refused.unwrap_err();
+    assert!(error.contains("could not check pane %1"), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
+    assert!(typed.is_empty(), "{typed:?}");
+}
+
+#[tokio::test]
+async fn a_pane_missing_from_an_answer_is_gone() {
+    let (refused, typed) = send(1, "%2").await;
+    assert!(refused.unwrap_err().contains("no longer exists"));
+    assert!(typed.is_empty(), "{typed:?}");
+}

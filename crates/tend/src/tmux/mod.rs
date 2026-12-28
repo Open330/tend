@@ -31,6 +31,9 @@ const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 /// A control command that may have to start the server first: sourcing a
 /// `tmux.conf` with plugins takes longer than a call on a running server.
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole of a second pane listing, after one that got no answer
+/// ([`observe_panes_patiently`]), over every socket together.
+const PATIENT_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Absolute path to the `tmux` binary, resolved once per process.
 ///
@@ -301,13 +304,13 @@ fn command_output_with_timeout(
 }
 
 fn tmux_output(args: &[&str]) -> Result<Output, TmuxError> {
+    tmux_output_within(args, TMUX_COMMAND_TIMEOUT)
+}
+
+fn tmux_output_within(args: &[&str], timeout: Duration) -> Result<Output, TmuxError> {
     let mut cmd = tmux_command();
     cmd.args(args);
-    command_output_with_timeout(
-        cmd,
-        TMUX_COMMAND_TIMEOUT,
-        format!("tmux {}", args.join(" ")),
-    )
+    command_output_with_timeout(cmd, timeout, format!("tmux {}", args.join(" ")))
 }
 
 /// Build a tmux `Command` scoped to `TEND_TMUX_SOCKET` when that env var
@@ -1020,6 +1023,13 @@ impl PaneScan {
         }
         self.observation.panes.extend(observation.panes);
         self.observation.servers.extend(observation.servers);
+        self.observation.unanswered.extend(observation.unanswered);
+    }
+
+    /// A socket that gave no usable answer.
+    fn add_unanswered(&mut self, socket: String, error: TmuxError) {
+        self.observation.unanswered.push(socket);
+        self.add_failure(error);
     }
 
     /// A socket that answered that no server runs there.
@@ -1044,6 +1054,11 @@ fn is_stale_socket_error(stderr: &str) -> bool {
 }
 
 fn scan_panes() -> PaneScan {
+    scan_panes_within(&|| TMUX_COMMAND_TIMEOUT)
+}
+
+/// `timeout` is asked before each tmux call for how long that call may take.
+fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
     // Under `launchd` (gui-domain user agent) tmux's default socket
     // lookup resolves to a different temp dir than the user's
     // interactive shell, so a bare `tmux list-panes -a` finds no server
@@ -1053,15 +1068,21 @@ fn scan_panes() -> PaneScan {
     // enumerable socket exists (e.g. CI sandboxes).
     let sockets = scanner::enumerate_sockets();
     if sockets.is_empty() {
-        return bare_fallback(scanner::own_tmux_dir_only(), scan_panes_bare);
+        return bare_fallback(scanner::own_tmux_dir_only(), || scan_panes_bare(timeout()));
     }
     let mut scan = PaneScan::empty();
     for sock in &sockets {
         let Some(sock_str) = sock.to_str() else {
-            scan.add_failure(TmuxError::BadOutput("non-UTF-8 tmux socket path".into()));
+            scan.add_unanswered(
+                socket_short_name(&sock.to_string_lossy()),
+                TmuxError::BadOutput("non-UTF-8 tmux socket path".into()),
+            );
             continue;
         };
-        match tmux_output(&["-S", sock_str, "list-panes", "-a", "-F", &scan_format()]) {
+        match tmux_output_within(
+            &["-S", sock_str, "list-panes", "-a", "-F", &scan_format()],
+            timeout(),
+        ) {
             Ok(o) if o.status.success() => {
                 let socket = socket_short_name(sock_str);
                 match String::from_utf8(o.stdout) {
@@ -1077,14 +1098,17 @@ fn scan_panes() -> PaneScan {
                                 });
                         }
                         if !observed.is_complete() {
-                            scan.add_failure(TmuxError::BadOutput(format!(
-                                "malformed list-panes output from socket {socket}",
-                            )));
+                            scan.add_unanswered(
+                                socket.clone(),
+                                TmuxError::BadOutput(format!(
+                                    "malformed list-panes output from socket {socket}",
+                                )),
+                            );
                         }
                         scan.add_observation(observed);
                     }
                     Err(error) => {
-                        scan.add_failure(TmuxError::BadOutput(error.to_string()));
+                        scan.add_unanswered(socket, TmuxError::BadOutput(error.to_string()));
                     }
                 }
             }
@@ -1096,12 +1120,10 @@ fn scan_panes() -> PaneScan {
                 if is_stale_socket_error(&stderr) {
                     scan.add_stopped_server(socket_short_name(sock_str));
                 } else {
-                    scan.add_failure(TmuxError::NonZero(stderr));
+                    scan.add_unanswered(socket_short_name(sock_str), TmuxError::NonZero(stderr));
                 }
             }
-            Err(e) => {
-                scan.add_failure(e);
-            }
+            Err(e) => scan.add_unanswered(socket_short_name(sock_str), e),
         }
     }
     scan
@@ -1136,6 +1158,13 @@ pub fn observe_panes() -> PaneObservation {
     scan_panes().observation
 }
 
+/// [`observe_panes`] for the second look at a host that did not answer the
+/// first: one slow server may take what is left of [`PATIENT_SCAN_TIMEOUT`].
+pub fn observe_panes_patiently() -> PaneObservation {
+    let started = std::time::Instant::now();
+    scan_panes_within(&|| PATIENT_SCAN_TIMEOUT.saturating_sub(started.elapsed())).observation
+}
+
 /// Best-effort pane listing retained for discovery, previews, and legacy
 /// callers. Partial multi-socket scans return their successful rows. A scan
 /// with no rows and at least one hard failure retains the historical `Err`.
@@ -1164,8 +1193,8 @@ fn bare_fallback(restricted: bool, bare: impl FnOnce() -> PaneScan) -> PaneScan 
     }
 }
 
-fn scan_panes_bare() -> PaneScan {
-    let out = match tmux_output(&["list-panes", "-a", "-F", PANE_FMT]) {
+fn scan_panes_bare(timeout: Duration) -> PaneScan {
+    let out = match tmux_output_within(&["list-panes", "-a", "-F", PANE_FMT], timeout) {
         Ok(out) => out,
         Err(error) => {
             return PaneScan {
@@ -2098,6 +2127,24 @@ mod tests {
         assert_eq!(scan.observation.panes.len(), 1);
         assert!(!scan.observation.is_complete());
         assert!(scan.last_error.is_some());
+    }
+
+    #[test]
+    fn a_silent_socket_puts_only_its_own_panes_in_doubt() {
+        let mut scan = PaneScan::empty();
+        scan.add_observation(observe_pane_lines_for_socket(
+            "%10\tmain\t0\t0\t/dev/pts/0\tclaude\tclaude session\n",
+            Some("default"),
+        ));
+        scan.add_unanswered(
+            "amux".into(),
+            TmuxError::Timeout {
+                command: "tmux -S amux list-panes".into(),
+                timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(scan.observation.may_hide("%3", Some("amux")));
+        assert!(!scan.observation.may_hide("%3", Some("default")));
     }
 
     #[test]

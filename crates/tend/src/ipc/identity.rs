@@ -3,6 +3,7 @@ use super::{
     CollaborationPaneEvidence, CollaborationProvenance, CollaborationStore, CollaborationTopology,
     HostKind, PaneInfo, Participant, Response, SharedBackend, SharedStore, Stream,
 };
+use crate::backend::PaneObservation;
 
 /// A fresh Codex thread behind the shared app-server reports no pane, and the
 /// reconciler binds it only every `reconciler.interval_secs`. Its first
@@ -31,22 +32,18 @@ pub(super) async fn collaboration_participants(
     backends: &[SharedBackend],
     collaboration: &CollaborationStore,
     origin_session: Option<&str>,
-    scanned: Option<Vec<PaneInfo>>,
+    scanned: Option<RequestPaneScan>,
 ) -> CollaborationTopology {
     let mut agents = store.snapshot().await;
     let listed = backends.to_vec();
     let discovery_agents = agents.clone();
-    let (panes, mut participants) = tokio::task::spawn_blocking(move || {
+    let (scan, panes, mut participants) = tokio::task::spawn_blocking(move || {
         // Reuse the inventory this request already took for caller
         // provenance; only a request that observed nothing scans here.
-        let panes = scanned.unwrap_or_else(|| {
-            listed
-                .iter()
-                .flat_map(|backend| backend.list_panes())
-                .collect::<Vec<_>>()
-        });
+        let scan = scanned.unwrap_or_else(|| RequestPaneScan::take(&listed));
+        let panes = scan.panes();
         let participants = collaboration::participants_from(&discovery_agents, &panes);
-        (panes, participants)
+        (scan, panes, participants)
     })
     .await
     .unwrap_or_default();
@@ -69,6 +66,7 @@ pub(super) async fn collaboration_participants(
         participants,
         panes,
         agents,
+        scan,
     }
 }
 
@@ -120,7 +118,7 @@ pub(super) struct CollaborationConnectionActor {
     /// The pane inventory the current request took while observing the
     /// caller, handed to participant discovery so one request scans once.
     /// Cleared before every request; never reused across requests.
-    pub(super) request_panes: Option<Vec<PaneInfo>>,
+    pub(super) request_panes: Option<RequestPaneScan>,
 }
 
 impl CollaborationConnectionActor {
@@ -133,25 +131,25 @@ impl CollaborationConnectionActor {
             return;
         };
         let pane_backends = backends.to_vec();
-        let Ok((observed, panes, borrowed)) = tokio::task::spawn_blocking(move || {
+        let Ok((observed, scan, borrowed)) = tokio::task::spawn_blocking(move || {
             let borrowed = crate::adapters::proc_ancestry::under_shared_codex_app_server(pid);
             let scan = RequestPaneScan::take(&pane_backends);
             let observed = observed_process_pane(pid, &pane_backends, &scan);
-            (observed, scan.into_panes(), borrowed)
+            (observed, scan, borrowed)
         })
         .await
         else {
             return;
         };
         self.pane_scan_ok = !borrowed;
-        self.request_panes = Some(panes);
+        self.request_panes = Some(scan);
         if let Some((pane, evidence)) = observed {
             self.observed_pane = Some(pane);
             self.pane_evidence = Some(evidence);
         }
     }
 
-    pub(super) fn take_request_panes(&mut self) -> Option<Vec<PaneInfo>> {
+    pub(super) fn take_request_panes(&mut self) -> Option<RequestPaneScan> {
         self.request_panes.take()
     }
 
@@ -200,8 +198,9 @@ pub(super) fn observe_collaboration_actor(stream: &Stream) -> CollaborationConne
 /// One request's pane inventory, per backend in `backends` order. Taken
 /// fresh for every request that observes its caller; it is the same
 /// inventory participant discovery would otherwise list again.
+#[derive(Debug, Default)]
 pub(super) struct RequestPaneScan {
-    pub(super) per_backend: Vec<Vec<PaneInfo>>,
+    pub(super) per_backend: Vec<(HostKind, PaneObservation)>,
 }
 
 impl RequestPaneScan {
@@ -209,13 +208,25 @@ impl RequestPaneScan {
         Self {
             per_backend: backends
                 .iter()
-                .map(|backend| backend.list_panes())
+                .map(|backend| (backend.kind(), backend.observe_panes()))
                 .collect(),
         }
     }
 
-    pub(super) fn into_panes(self) -> Vec<PaneInfo> {
-        self.per_backend.into_iter().flatten().collect()
+    pub(super) fn panes(&self) -> Vec<PaneInfo> {
+        self.per_backend
+            .iter()
+            .flat_map(|(_, observed)| observed.panes.iter().cloned())
+            .collect()
+    }
+
+    /// Whether `pane` missing from this scan may only mean that its server
+    /// did not answer.
+    pub(super) fn may_hide(&self, pane: &str, socket: Option<&str>) -> bool {
+        let kind = crate::backend::pane_id_host_kind(pane);
+        self.per_backend
+            .iter()
+            .any(|(host, observed)| Some(*host) == kind && observed.may_hide(pane, socket))
     }
 
     /// [`PaneBackend::resolve_pane`] answered from the scan for hosts whose
@@ -223,7 +234,7 @@ impl RequestPaneScan {
     /// namespaced id). Other hosts keep their native resolver.
     pub(super) fn resolve_unique(&self, backends: &[SharedBackend], pane: &str) -> Option<String> {
         let mut matches = std::collections::BTreeSet::new();
-        for (backend, panes) in backends.iter().zip(&self.per_backend) {
+        for (backend, (_, observed)) in backends.iter().zip(&self.per_backend) {
             match backend.kind() {
                 HostKind::Tmux | HostKind::Rmux => {
                     let id = if backend.kind() == HostKind::Rmux
@@ -233,7 +244,7 @@ impl RequestPaneScan {
                     } else {
                         pane.to_owned()
                     };
-                    for found in panes.iter().filter(|found| found.pane_id == id) {
+                    for found in observed.panes.iter().filter(|found| found.pane_id == id) {
                         matches.insert((found.pane_id.clone(), found.socket.clone()));
                     }
                 }
@@ -261,9 +272,10 @@ impl RequestPaneScan {
         backends
             .iter()
             .zip(&self.per_backend)
-            .flat_map(|(backend, panes)| match backend.kind() {
+            .flat_map(|(backend, (_, observed))| match backend.kind() {
                 HostKind::Cmux => backend.pane_pid_map().into_iter().collect::<Vec<_>>(),
-                HostKind::Tmux | HostKind::Rmux | HostKind::Zellij | HostKind::Herdr => panes
+                HostKind::Tmux | HostKind::Rmux | HostKind::Zellij | HostKind::Herdr => observed
+                    .panes
                     .iter()
                     .filter(|pane| pane.pane_pid != 0)
                     .map(|pane| (pane.pane_pid, pane.pane_id.clone()))

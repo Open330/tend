@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tend::backend::lookup::{look_again, unread_message, PaneLookup};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
@@ -35,6 +36,8 @@ use uuid::Uuid;
 
 mod decision_batch;
 mod relay_child;
+#[cfg(test)]
+mod slow_host_tests;
 
 use relay_child::{RelayChild, StderrTail};
 
@@ -1590,17 +1593,22 @@ async fn exact_local_backend(
                 key.window.session.endpoint.host
             )
         })?;
-    let scanner = backend.clone();
-    let panes = tokio::task::spawn_blocking(move || scanner.list_panes())
-        .await
-        .map_err(|error| format!("local pane scan panicked: {error}"))?;
-    if !panes
-        .iter()
-        .any(|pane| PaneKey::from_pane(backend.kind(), pane) == *key)
-    {
-        return Err("exact local pane target is stale or no longer exists".into());
+    let (scanner, wanted) = (backend.clone(), key.clone());
+    let found = tokio::task::spawn_blocking(move || {
+        look_again(
+            &scanner,
+            &wanted.pane_id,
+            &wanted.window.session.endpoint.socket,
+            |pane| PaneKey::from_pane(scanner.kind(), pane) == wanted,
+        )
+    })
+    .await
+    .map_err(|error| format!("local pane scan panicked: {error}"))?;
+    match found {
+        PaneLookup::Present => Ok(backend),
+        PaneLookup::Gone => Err("exact local pane target is stale or no longer exists".into()),
+        PaneLookup::Unread => Err(unread_message(&format!("pane {}", key.pane_id))),
     }
-    Ok(backend)
 }
 
 async fn local_capture(
@@ -1637,16 +1645,22 @@ async fn local_capture_window(
         .ok_or_else(|| "tmux backend is unavailable".to_string())?;
     let verify_backend = backend.clone();
     let verify_window = window.clone();
-    let exists = tokio::task::spawn_blocking(move || {
-        verify_backend
-            .list_panes()
-            .iter()
-            .any(|pane| PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window)
+    let found = tokio::task::spawn_blocking(move || {
+        look_again(
+            &verify_backend,
+            "%",
+            &verify_window.session.endpoint.socket,
+            |pane| PaneKey::from_pane(verify_backend.kind(), pane).window == verify_window,
+        )
     })
     .await
     .map_err(|error| format!("local window verification panicked: {error}"))?;
-    if !exists {
-        return Err("exact local window target is stale or no longer exists".into());
+    match found {
+        PaneLookup::Present => {}
+        PaneLookup::Gone => {
+            return Err("exact local window target is stale or no longer exists".into())
+        }
+        PaneLookup::Unread => return Err(unread_message("the window")),
     }
     let capture = tokio::task::spawn_blocking(move || {
         let socket = window.session.endpoint.socket.clone();

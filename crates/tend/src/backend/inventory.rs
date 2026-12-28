@@ -96,6 +96,9 @@ impl PaneBackend for InventoryBackend {
     fn observe_panes(&self) -> PaneObservation {
         self.inner.observe_panes()
     }
+    fn observe_panes_patiently(&self) -> PaneObservation {
+        self.inner.observe_panes_patiently()
+    }
     fn work_panes(&self) -> Option<Vec<(PaneInfo, crate::tmux::scanner::TendPaneMetadata)>> {
         self.inner.work_panes()
     }
