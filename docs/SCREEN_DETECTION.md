@@ -181,8 +181,9 @@ Claude rewords these dialogs between versions. The rules are tested on real
 screens of 2.1.335 and 2.1.358 at two widths
 (`crates/tend/src/screen/fixtures/claude-dialogs.txt`);
 `scripts/first-look/capture-dialogs.sh` prints them for another version. A
-question with choices is read however tall it is, as long as the pane shows
-its header; one taller than the pane is not recognized.
+question with choices is read when it is taller than 40 lines too, as long as
+the pane shows its header and the question is one paragraph. One taller than
+the pane, or with a numbered list inside a choice, is not recognized there.
 
 `scripts/first-run-real/existing-tmux.sh` checks this with real providers in
 a private tmux: names, PIDs, tmux options and keys must be unchanged.
