@@ -4,6 +4,7 @@
 // a cut or unread queue is whole.
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { fromServerBoard } from "../src/dashboard/web/home-board.mjs";
 
 class Node {
   constructor(tag) {
@@ -76,6 +77,8 @@ const recent = new Date(Date.now() - 60_000).toISOString();
 /// in, what the board read answers by limit, and a gate holding it.
 let waiting;
 let unavailable;
+/// What the operator's board says of mba's external cards, by limit.
+let external;
 let email;
 let homeStatus;
 let queueStatus;
@@ -89,14 +92,16 @@ function board(limit) {
     entry: { kind: "human_request", request_id: `req_${n}`, body: `Question ${n}?`, created_at: recent },
   }));
   const truncated = waiting > limit;
+  const outside = external(limit);
+  const partial = truncated || unavailable.length || outside.external_truncated || outside.external_unavailable?.length;
   return {
     hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
     decision_hosts: [
-      { alias: "mba", local: true, control: true, truncated, unavailable: [] },
+      { alias: "mba", local: true, control: true, truncated, unavailable: [], ...outside },
       { alias: "mini", local: false, control: true, truncated: false, unavailable },
     ],
     lanes: { needs_you: { groups: items.length ? [{ project: null, items }] : [] }, running: { groups: [] }, finished: { groups: [] } },
-    counts: { your_turn: items.length, coverage: truncated || unavailable.length ? "partial" : "complete" },
+    counts: { your_turn: items.length, coverage: partial ? "partial" : "complete" },
   };
 }
 
@@ -144,6 +149,7 @@ function defaults() {
   focused = null;
   waiting = 120;
   unavailable = [];
+  external = () => ({});
   email = "a@example.com";
   homeStatus = () => 200;
   queueStatus = 200;
@@ -285,6 +291,41 @@ test("a host that could not be read stays said after a larger read", async () =>
   waiting = 0;
   await home.refresh();
   assert.doesNotMatch(yourTurn().text, /Nothing needs you/);
+});
+
+test("only external cards cut: a larger read is offered until they are whole", async () => {
+  waiting = 3;
+  external = (limit) => (limit < 200 ? { external_truncated: true } : {});
+  await home.refresh();
+  assert.match(yourTurn().text, /mba: …/);
+  reads = [];
+  control("Show up to 200 per host").press();
+  await settle();
+  assert.deepEqual(homeReads(), ["/api/home?limit=200"]);
+  assert.doesNotMatch(yourTurn().text, /mba: …/);
+  assert.equal(control("Show up to"), undefined);
+});
+
+test("external cards that could not be read are said, with no larger read to offer", async () => {
+  waiting = 0;
+  external = () => ({ external_unavailable: ["external cards could not be read"] });
+  await home.refresh();
+  assert.match(yourTurn().text, /mba: Unavailable: external cards could not be read/);
+  assert.doesNotMatch(yourTurn().text, /Nothing needs you/);
+  assert.equal(row(), undefined);
+});
+
+test("ordinary and external gaps are noted once per host, and are partial without a coverage", () => {
+  const read = (section) => fromServerBoard({ decision_hosts: [{ alias: "mba", local: true, ...section }] });
+  const both = read({ truncated: true, external_truncated: true, unavailable: ["offline"], external_unavailable: ["offline", "timed out"] });
+  assert.deepEqual(both.lanes.needsYou.notes, [
+    { key: "more", host: "mba" },
+    { key: "unavailable", host: "mba", what: "offline" },
+    { key: "unavailable", host: "mba", what: "timed out" },
+  ]);
+  assert.equal(read({ external_truncated: true }).partial, true);
+  assert.equal(read({ external_unavailable: ["offline"] }).partial, true);
+  assert.equal(read({ truncated: false, unavailable: [] }).partial, false);
 });
 
 test("without the daemon's board there is no larger read to offer", async () => {
