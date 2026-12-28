@@ -351,6 +351,19 @@ fn route<'a>(
                 .await,
             ))
         }),
+        RequestBody::ExternalOwnerCheck => Box::pin(async move {
+            turn.kind = "external_owner_check";
+            let denied =
+                decisions::refuse_agent_caller(ctx, conn, decisions::OwnerAction::ExternalOwner)
+                    .await;
+            Ok(Flow::Respond(match denied {
+                Some(reason) => Response::err(reason),
+                None => Response {
+                    external_owner: Some(true),
+                    ..Response::ok()
+                },
+            }))
+        }),
         RequestBody::DecisionQueues { origin, reads } => Box::pin(async move {
             Ok(Flow::Respond(
                 Box::pin(decisions::queues(ctx, conn, turn, origin, reads)).await,

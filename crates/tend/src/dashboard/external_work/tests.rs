@@ -26,6 +26,8 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 mod advisor_ux;
+mod progress;
+mod renew;
 mod standing;
 
 const TOKEN: &str = "operator-token";
@@ -6192,6 +6194,7 @@ async fn open_work_older_than_the_follow_up_window_still_counts() {
     env.state.outbound.set_created_at_for_test(outbound_id, old);
     let group = super::home_group(&env.state).await;
     assert_eq!(group["pending"][0]["id"], outbound_id, "{group}");
+    assert_eq!(group["pending"][0]["expires_at"], engagement.expires_at);
     assert_eq!(group["count"], 1, "{group}");
     // The participant asks on the old assignment: Home lists the question.
     let (view, _) = env

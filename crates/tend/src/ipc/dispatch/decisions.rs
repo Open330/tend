@@ -1041,6 +1041,7 @@ pub(super) enum OwnerAction {
     DecisionOutside,
     DecisionSeen,
     DecisionDecline,
+    ExternalOwner,
     /// Keep, Seen and Close on another Fleet host.
     DecisionOnHost,
     #[cfg(feature = "dashboard")]
@@ -1079,7 +1080,8 @@ impl OwnerAction {
             Self::HomeOlder | Self::HomeTriage | Self::HomeDismissSeen | Self::TrustedHubs => {
                 OverSsh::Refused
             }
-            Self::DecisionOlder
+            Self::ExternalOwner
+            | Self::DecisionOlder
             | Self::StartRecovery
             | Self::StartFailed
             | Self::StartAnswer
@@ -1098,6 +1100,9 @@ impl OwnerAction {
             Self::HomeOutside => "Waiting outside Tend",
             Self::DecisionOutside => "Waiting outside Tend",
             Self::DecisionSeen => "only the person marks an FYI seen",
+            Self::ExternalOwner => {
+                "only the person approves or renews an external send or opens its reply"
+            }
             Self::DecisionDecline => "only the person declines a question",
             Self::DecisionOnHost => "only the person keeps or closes questions on another host",
             #[cfg(feature = "dashboard")]
@@ -1369,6 +1374,7 @@ mod caller_tests {
             OwnerAction::DecisionOutside => OverSsh::Terminal,
             OwnerAction::DecisionSeen => OverSsh::Terminal,
             OwnerAction::DecisionDecline => OverSsh::Terminal,
+            OwnerAction::ExternalOwner => OverSsh::Refused,
             OwnerAction::DecisionOnHost => OverSsh::Terminal,
             #[cfg(feature = "dashboard")]
             OwnerAction::HomeTriage => OverSsh::Refused,
@@ -1397,6 +1403,7 @@ mod caller_tests {
         OwnerAction::DecisionOutside,
         OwnerAction::DecisionSeen,
         OwnerAction::DecisionDecline,
+        OwnerAction::ExternalOwner,
         OwnerAction::DecisionOnHost,
         #[cfg(feature = "dashboard")]
         OwnerAction::HomeTriage,

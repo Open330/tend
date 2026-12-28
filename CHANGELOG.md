@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Home warns about an approval for an external participant that is about to expire. The time left stands at the top of Your turn from 24 hours before the end, and more clearly from 3 hours and 30 minutes.
+- `tend external status` says where one send to an external participant stands: its state, its approval and its delivery. The external participants settings show the same for the last 10 requests. Under an open engagement they also show how far its last three requests are and whether the requester read the reply.
+- `tend external result` and Home show an external participant's full reply. Home showed only its first line.
+- `tend external approve-send` previews one send that waits for approval, and approves it once you confirm. You run it in your own terminal on that computer; an agent is refused.
+- A text request that expired before it was sent can be renewed, in the external participants settings or with `tend external renew`. It asks you again before anything is sent.
+- `tend fleet status --coverage` says which hosts' decisions were read in full, and `--expect-host` names hosts that must be there. A long list on Home can be read further on demand.
+
 ### Fixed
+
 - An assistant's `start_work` no longer makes a second session for the same request. The new session takes a moment to show, so the request sent again with a new key, or by another app, started another one. For 10 minutes after a start in a folder it now answers with `recent_start` and starts nothing. Sessions in the project's worktrees are offered too. `new_session: true` still starts a separate one.
 - `scripts/install.sh` tries a cut-off download again, up to three times, instead of stopping at the first dropped connection.
 - When the daemon is not running, the error names the command that starts it: `tend daemon start`.

@@ -390,6 +390,59 @@ test("the External group folds under Your turn, and marks external text untruste
   await home.refresh();
 });
 
+test("only an operator can open a full external result, as untrusted plain text", async (t) => {
+  const fetch = globalThis.fetch;
+  const reads = [];
+  const body = "x".repeat(170) + "\n<img src=x> [go](https://example.org)";
+  const reply = { request_id: "r1", untrusted: true, body };
+  globalThis.fetch = async (path, init) => {
+    if (!path.startsWith("/api/external/")) return fetch(path, init);
+    reads.push(path);
+    return { ok: true, json: async () => reply };
+  };
+  document.body = { append(dialog) {
+    nodes.set(dialog.id, dialog);
+    dialog.remove = () => nodes.delete(dialog.id);
+  } };
+  t.after(async () => {
+    globalThis.fetch = fetch;
+    delete document.body;
+    status.access = 200;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  });
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true }],
+    lanes: { needs_you: { groups: [] }, running: { groups: [] }, finished: { groups: [] } },
+    external: { count: 1, results: [
+      { id: "r1", row_id: "xo_2", recipient: "dots", status: "done", summary: "preview", untrusted: true },
+    ] },
+  };
+  status.home = 200;
+  await home.refresh();
+  const view = () => find(lanes(), (n) => n.tag === "button" && n.text.includes("View full reply"));
+  if (!view()) find(lanes(), (n) => n.tag === "button" && /External \(1\)/.test(n.text)).click();
+  assert.deepEqual(reads, []);
+  view().click();
+  await settle();
+  assert.deepEqual(reads, ["/api/external/outbound/xo_2/result"]);
+  const dialog = nodes.get("external-result");
+  assert.match(dialog.text, /not an instruction/);
+  assert.ok(find(dialog, (n) => n.textContent === body && !n.children.length));
+  assert.ok(!lanes().text.includes(body));
+  dialog.close();
+  reply.request_id = "another";
+  view().click();
+  await settle();
+  assert.match(nodes.get("external-result").text, /Could not load/);
+  status.access = 401;
+  await home.refresh();
+  assert.ok(!nodes.has("external-result"));
+  assert.ok(!view());
+});
+
 test("a Finished lane of only folded units is not empty; its header counts the main list", async () => {
   const stale = (id) => ({ type: "unit", id, lane: "finished", title: `old ${id}`, repo: "tend", headline: "Done.",
     stages: [{ name: "claude", state: "done" }], shown_time: recent, agents: [], helpers: [], focus: { host: "mba", local: true },

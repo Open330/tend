@@ -427,6 +427,34 @@ async function submit(path, body, retry = true) {
 
 // ---- DOM helpers -------------------------------------------------------
 
+// Fetch only on demand. Keep the full reply out of the board, persisted
+// UI state and Markdown rendering. Shell teardown closes share dialogs.
+async function showExternalResult(item) {
+  if (!canWrite()) return;
+  const dialog = el("dialog", "share-dialog");
+  dialog.id = "external-result";
+  dialog.setAttribute("aria-label", S.externalFullResult);
+  const text = el("p", "d-update", S.loading);
+  text.setAttribute("aria-live", "polite");
+  dialog.append(
+    el("h3", null, `@${item.recipient} · ${item.status}`),
+    el("p", "external-untrusted", S.externalUntrusted),
+    text,
+    button(S.close, () => dialog.close()),
+  );
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  try {
+    const result = await read(`/api/external/outbound/${encodeURIComponent(item.row_id)}/result`);
+    if (!dialog.open || !canWrite()) return;
+    text.textContent = result?.untrusted === true && result.request_id === item.id && typeof result.body === "string"
+      ? result.body : S.externalResultUnavailable;
+  } catch {
+    if (dialog.open) text.textContent = S.externalResultUnavailable;
+  }
+}
+
 // Home's External group: what waits for the owner's approval before it
 // leaves the Fleet, questions from external participants, and their
 // results. A participant's text is shown as text, under an untrusted label.
@@ -443,6 +471,9 @@ function externalSection(external) {
     for (const item of items) {
       const row = el("div", "external-row", line(item));
       if (item.untrusted) row.append(el("span", "external-untrusted", ` ${S.externalUntrusted}`));
+      if (items === external.results && item.untrusted && item.row_id && item.id && canWrite()) {
+        row.append(button(S.externalFullResult, () => showExternalResult(item)));
+      }
       box.append(row);
     }
   }
@@ -4334,6 +4365,7 @@ async function poll() {
   take("history", history);
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
+  if (!canWrite() || home.reason?.auth) $("external-result")?.close?.();
   checkAssistantTip(accessNow);
   if (operatorAccess(accessNow) || queueAuthorized) openKept(identity);
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
