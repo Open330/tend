@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.97] - 2026-12-29
+
 ### Added
 
 - Home warns about an approval for an external participant that is about to expire. The time left stands at the top of Your turn from 24 hours before the end, and more clearly from 3 hours and 30 minutes.
