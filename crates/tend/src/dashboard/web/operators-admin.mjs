@@ -229,14 +229,20 @@ export function traceLines(status, id, words, when) {
   const reached = ["delivered", "claimed", "replied", "closed"].includes(delivery) ? time(status.delivered_at) : null;
   const plain = reached && ["delivered", "replied"].includes(delivery);
   const reply = delivery === "replied" ? "yes" : delivery === "unknown" ? "unknown" : "none";
-  const expires = delivery === "replied" ? null : time(status.expires_at);
+  // Once revoked, an engagement's expiry no longer matters.
+  const revoked = time(status.revoked_at);
+  const expires = revoked || delivery === "replied" ? null : time(status.expires_at);
   // "Nothing was sent" only when the delivery agrees.
-  const advice = delivery === "not_sent" && ["expired", "refused"].includes(status.state) ? said[status.state]
-    : delivery === "closed" ? said.closed : null;
+  const unsent = delivery === "not_sent";
+  const advice = revoked
+    ? (delivery === "replied" || status.state === "declined" ? null : unsent ? said.revokedUnsent : said.revokedUncertain)
+    : unsent && ["expired", "refused"].includes(status.state) ? said[status.state]
+      : delivery === "closed" ? said.closed : null;
   return [
     said.approval(join(said.approvals[approval], approval === "approved" && time(status.approved_at))),
     said.delivery(join(!plain && said.deliveries[delivery], reached && said.deliveredAt(reached))),
     said.reply(join(said.replies[reply], reply === "yes" && time(status.replied_at))),
+    revoked && said.revoked(revoked),
     expires && said.expires(expires),
     advice,
   ].filter(Boolean);

@@ -656,10 +656,12 @@ fn status_text(status: &Value, now: i64) -> String {
             format!("{}{age}", when(unix))
         },
     );
-    let engagement = match at("expires_at") {
-        Some(expires) if expires <= now => format!("expired {}", when(expires)),
-        Some(expires) => format!("expires {}", when(expires)),
-        None => "expiry unknown".to_owned(),
+    // Once revoked, its expiry no longer matters, even one still ahead.
+    let engagement = match (at("revoked_at"), at("expires_at")) {
+        (Some(revoked), _) => format!("revoked {}", when(revoked)),
+        (None, Some(expires)) if expires <= now => format!("expired {}", when(expires)),
+        (None, Some(expires)) => format!("expires {}", when(expires)),
+        (None, None) => "expiry unknown".to_owned(),
     };
     let text = |key: &str| id_in(status, key).map(one_line);
     let or_none = |key: &str| text(key).unwrap_or_else(|| "-".to_owned());
@@ -694,16 +696,24 @@ fn status_text(status: &Value, now: i64) -> String {
 }
 
 /// How to recover a send that ended without going through, or whose
-/// engagement ran out before a reply. An older build could refuse a row after
-/// its send, so only `not_sent` allows sending again without checking first.
+/// engagement was revoked or ran out before a reply. An older build could
+/// refuse a row after its send, so only `not_sent` leads to a new send; for
+/// any other delivery the participant has to be asked first.
 fn next_step(status: &Value, now: i64) -> Option<String> {
-    let engagement_over = status["expires_at"].as_i64().is_some_and(|at| at <= now);
+    let revoked = status["revoked_at"].as_i64().is_some();
+    let expired = status["expires_at"].as_i64().is_some_and(|at| at <= now);
     let delivery = status["delivery"].as_str();
     let ended = match status["state"].as_str() {
         Some("expired") => "the send expired",
         Some("refused") => "the send was refused; resolve the reason",
+        // Revoking closes the mailbox request too, so `closed` still counts.
         Some("awaiting_approval" | "sending" | "sent")
-            if engagement_over && !matches!(delivery, Some("replied" | "closed")) =>
+            if revoked && delivery != Some("replied") =>
+        {
+            "the engagement was revoked before a recorded reply"
+        }
+        Some("awaiting_approval" | "sending" | "sent")
+            if expired && !matches!(delivery, Some("replied" | "closed")) =>
         {
             "the engagement expired before a recorded reply"
         }
@@ -712,8 +722,12 @@ fn next_step(status: &Value, now: i64) -> Option<String> {
     let mut steps = vec![ended.to_owned()];
     if delivery != Some("not_sent") {
         steps.push("it may have gone out, so ask the participant before repeating it".into());
+        return Some(steps.join("; "));
     }
-    if engagement_over {
+    if revoked {
+        steps.push("approval does not reopen a revoked engagement".into());
+    }
+    if revoked || expired {
         steps.push("open a new engagement with `tend external engage`".into());
     }
     steps.push(
@@ -1277,6 +1291,7 @@ mod tests {
         for delivery in ["unknown", "delivered", "something_new"] {
             let refused = next_step(&row("refused", delivery, Value::Null), 400).unwrap();
             assert!(refused.contains("may have gone out"), "{refused}");
+            assert!(!refused.contains("tend external assign"), "{refused}");
         }
         // The engagement ends at its expiry, not after it.
         let expired = next_step(&row("expired", "not_sent", json!(400)), 400).unwrap();
@@ -1300,6 +1315,45 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("\nnext:          "), "{shown}");
+    }
+
+    #[test]
+    fn a_revoked_engagement_is_not_read_as_live_until_its_expiry() {
+        let row = |state: &str, delivery: &str, revoked: Value| json!({"id": "xo_1", "state": state, "delivery": delivery, "expires_at": 1000, "revoked_at": revoked});
+
+        let text = status_text(&row("sent", "delivered", json!(100)), 400);
+        assert!(
+            text.contains("engagement:    revoked 1970-01-01T00:01:40Z\n"),
+            "{text}"
+        );
+        assert!(!text.contains("expires "), "{text}");
+        // Its expiry passing later does not turn it into an expired one.
+        let text = status_text(&row("sent", "delivered", json!(100)), 2000);
+        assert!(text.contains("engagement:    revoked "), "{text}");
+        assert!(!text.contains("expired"), "{text}");
+
+        // Nothing went out: approving is no way on, a new engagement is.
+        for state in ["awaiting_approval", "refused", "expired"] {
+            let next = next_step(&row(state, "not_sent", json!(100)), 400).unwrap();
+            assert!(next.contains("approval does not reopen"), "{next}");
+            assert!(next.contains("tend external engage`"), "{next}");
+            assert!(next.contains("tend external assign`"), "{next}");
+            assert!(!next.contains("may have gone out"), "{next}");
+        }
+        // It may have gone out: ask, and offer no command that repeats it.
+        for delivery in ["queued", "delivered", "claimed", "closed", "unknown"] {
+            let next = next_step(&row("sent", delivery, json!(100)), 400).unwrap();
+            assert!(next.contains("revoked before a recorded reply"), "{next}");
+            assert!(next.contains("ask the participant"), "{next}");
+            assert!(!next.contains("tend external"), "{next}");
+        }
+        for quiet in [
+            row("sent", "replied", json!(100)),
+            row("declined", "not_sent", json!(100)),
+            row("sent", "delivered", Value::Null),
+        ] {
+            assert_eq!(next_step(&quiet, 400), None, "{quiet}");
+        }
     }
 
     /// A one-request loopback dashboard: its config, and the request it got.

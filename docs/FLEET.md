@@ -206,6 +206,39 @@ several relays, and adds `+` when coverage is partial. Host selection
 narrows the table. `ATTN` shows each host's share of the fleet count.
 Older daemons report per-host queue counts.
 
+Use `--coverage` to check whether each host's decision queue was read in full.
+
+```sh
+tend fleet status --coverage --expect-host june-mba --json
+```
+
+`--expect-host` is repeatable and always lists that alias, even when the
+selector leaves it out. A host absent from the Fleet snapshot appears with
+`missing: true` and `snapshot: null`. The flag never connects to the host.
+
+Read `decisions.coverage` for each host, and `decisions.reason` for the cause.
+
+| Value | Meaning |
+|---|---|
+| `complete` | The queue was read in full. |
+| `partial` | Some or all of the queue was not read. |
+| `unavailable` | The host is not connected, or nothing was read. |
+| `unknown` | Tend cannot tell, for example when the host is missing or tendd is older. |
+
+Decisions may be waiting on any host that is not `complete`. The top-level
+`your_turn_coverage` describes the whole board, not only the listed hosts.
+`snapshot.last_seen_at` is the last contact time in the Fleet snapshot. A
+recent time, or an `online` state, does not show that the queue was read.
+
+The command exits successfully even when coverage is incomplete, so scripts
+must check these fields. The output has no decision counts, titles or bodies.
+It does include host aliases, connection states and times, so review it before
+sharing.
+
+When a host's queue is cut, Home on the web dashboard offers **Show up to N per
+host**. It raises the limit from 100 to at most 500 items per host. A queue that
+is still cut at 500 stays marked as incomplete.
+
 Your turn groups cards by project and host. Expand a group in Home or use
 `tend fleet status --expand-turn` to see each card's `ID@REVISION` and title.
 `tend status --expand-turn` shows the local groups. `tend status --json`

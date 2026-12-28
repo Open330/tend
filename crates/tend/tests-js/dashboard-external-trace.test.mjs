@@ -54,7 +54,29 @@ test("a request that ended says what to do next, in both languages", () => {
   }
 });
 
-test("missing or unfamiliar states are unknown, and nothing else in the answer is shown", () => {
+test("a revoked engagement is not shown as open until its expiry", () => {
+  for (const words of [en, ko]) {
+    const said = words.externalTrace;
+    const revoked = (status) => lines({ approval: "approved", expires_at: 90, revoked_at: 40, ...status }, words).slice(3);
+    // Nothing went out: approving is no way on, a new engagement is.
+    for (const state of ["awaiting_approval", "refused", "expired"]) {
+      assert.deepEqual(revoked({ state, delivery: "not_sent" }), [said.revoked("t40"), said.revokedUnsent]);
+    }
+    // It may have gone out: check first, whatever the row says.
+    for (const delivery of ["queued", "delivered", "claimed", "closed", "unknown"]) {
+      assert.deepEqual(revoked({ delivery }), [said.revoked("t40"), said.revokedUncertain]);
+    }
+    assert.deepEqual(revoked({ delivery: "replied" }), [said.revoked("t40")]);
+    assert.deepEqual(revoked({ state: "declined", delivery: "not_sent" }), [said.revoked("t40")]);
+    // Still live, or an older host that does not say.
+    for (const revoked_at of [null, undefined]) {
+      assert.deepEqual(revoked({ delivery: "delivered", revoked_at }), [said.expires("t90")]);
+    }
+  }
+  for (const advice of ["closed", "revokedUncertain"]) assert.doesNotMatch(en.externalTrace[advice], /press Ask/);
+});
+
+test("missing or unfamiliar states are unknown,and nothing else in the answer is shown", () => {
   const unknown = ["Your approval: unknown", "Delivery: unknown", "Reply: unknown"];
   assert.deepEqual(lines({}), unknown);
   assert.deepEqual(lines({ approval: "constructor", delivery: "later", approved_at: 1, delivered_at: 2, replied_at: 3, expires_at: "soon" }), unknown);

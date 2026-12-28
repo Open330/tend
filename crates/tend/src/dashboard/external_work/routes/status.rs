@@ -59,6 +59,9 @@ struct Status {
     updated_at: i64,
     /// When the engagement ends; `null` while there is none on record.
     expires_at: Option<i64>,
+    /// When the engagement was revoked, if it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<i64>,
     approval: Approval,
     delivery: Delivery,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,12 +133,11 @@ pub(super) async fn outbound_status(
             )
         }
     };
-    let expires_at = state
+    let engagement = state
         .external
         .engagements()
         .into_iter()
-        .find(|engagement| engagement.id == row.engagement_id)
-        .map(|engagement| engagement.expires_at);
+        .find(|engagement| engagement.id == row.engagement_id);
     let approval = approval(&state.collaboration, &row).await;
     let delivery = delivery(&state.collaboration, &row).await;
     // The row's note says why it ended; on any other row it is the relay's
@@ -155,7 +157,8 @@ pub(super) async fn outbound_status(
         request_id: row.request_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
-        expires_at,
+        expires_at: engagement.as_ref().map(|engagement| engagement.expires_at),
+        revoked_at: engagement.and_then(|engagement| engagement.revoked_at),
         approval: approval.approval,
         delivery: delivery.delivery,
         reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
@@ -251,13 +254,15 @@ enum Held {
 }
 
 async fn delivery(mailbox: &CollaborationStore, row: &Row) -> DeliveryEvidence {
-    if !matches!(
+    // Never approved, so never sent.
+    if matches!(
         row.state,
-        RowState::Sent | RowState::Sending | RowState::Refused
+        RowState::Declined | RowState::Expired | RowState::Inbound
     ) {
         return DeliveryEvidence::new(Delivery::NotSent, None);
     }
-    // A refused row is looked up too: the mailbox may hold what it became.
+    // An awaiting or refused row is looked up too: a stop between the mailbox
+    // write and the row's own leaves it behind what the mailbox holds.
     let held = match &row.payload {
         Payload::Answer {
             request_id,
@@ -290,9 +295,8 @@ async fn delivery(mailbox: &CollaborationStore, row: &Row) -> DeliveryEvidence {
     };
     match (held, row.state) {
         (Held::Request(request), _) => assignment_delivery(&request),
-        (Held::Nothing | Held::Other, RowState::Refused) => {
-            DeliveryEvidence::new(Delivery::NotSent, None)
-        }
+        (Held::Nothing, RowState::AwaitingApproval | RowState::Refused)
+        | (Held::Other, RowState::Refused) => DeliveryEvidence::new(Delivery::NotSent, None),
         (Held::Nothing, RowState::Sending) => DeliveryEvidence::new(
             Delivery::Queued,
             Some("not in the participant's mailbox yet; the relay retries it"),
@@ -390,6 +394,7 @@ mod tests {
 
     const TOKEN: &str = "operator-token";
     const OBJECTIVE: &str = "Summarize the private parser paths";
+    const ANSWER: &str = "The main one";
 
     struct Env {
         state: AppState,
@@ -540,6 +545,56 @@ mod tests {
             self.relay().process_approvals().await;
         }
 
+        /// An answer proposed to the participant's question: its outbound id,
+        /// its card's, the assignment it is on and the question's sequence.
+        async fn propose_answer(&self) -> (String, String, String, u64) {
+            let (id, card) = self.assign().await;
+            self.approve(&card).await;
+            let request = text(&self.status(&id).await["request_id"]);
+            let view = self.view(&request).await;
+            let attempt = view["attempt"]["id"].clone();
+            self.tool("ext_claim", json!({"id": request, "key": "c1"}))
+                .await;
+            self.tool(
+                "ext_update",
+                json!({"id": request, "attempt": attempt, "generation": 0, "key": "q1",
+                    "body": "Which branch?", "question": true}),
+            )
+            .await;
+            let answers_seq = self
+                .state
+                .collaboration
+                .peek_for(&relay_console(), &request)
+                .await
+                .unwrap()
+                .updates
+                .iter()
+                .find(|update| update.question)
+                .unwrap()
+                .sequence;
+            let receipt = self
+                .relay()
+                .propose(
+                    &relay_console(),
+                    &self.engagement,
+                    "dots",
+                    Payload::Answer {
+                        request_id: request.clone(),
+                        body: ANSWER.into(),
+                        answers_seq,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            (
+                text(&receipt["outbound_id"]),
+                text(&receipt["approval_request_id"]),
+                request,
+                answers_seq,
+            )
+        }
+
         async fn status(&self, id: &str) -> Value {
             let (status, body) = read_as(&self.state, id, TOKEN).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -635,52 +690,114 @@ mod tests {
     #[tokio::test]
     async fn an_answer_is_delivered_once_the_mailbox_has_it() {
         let env = env().await;
-        let (id, card) = env.assign().await;
+        let (answer, card, _, _) = env.propose_answer().await;
+        let status = env.status(&answer).await;
+        assert_stands(&status, "awaiting_approval", "pending", "not_sent");
         env.approve(&card).await;
-        let request = text(&env.status(&id).await["request_id"]);
-        let view = env.view(&request).await;
-        let attempt = view["attempt"]["id"].clone();
-        env.tool("ext_claim", json!({"id": request, "key": "c1"}))
-            .await;
-        env.tool(
-            "ext_update",
-            json!({"id": request, "attempt": attempt, "generation": 0, "key": "q1",
-                "body": "Which branch?", "question": true}),
+        let status = env.status(&answer).await;
+        assert_stands(&status, "sent", "approved", "delivered");
+        assert!(status["delivered_at"].is_i64(), "{status}");
+    }
+
+    /// A stop between the mailbox commit and the row's own update leaves the
+    /// row awaiting an answer the participant already has.
+    #[tokio::test]
+    async fn an_answer_committed_before_its_row_moved_is_delivered() {
+        let env = env().await;
+        let (answer, card, request, answers_seq) = env.propose_answer().await;
+        env.decide(
+            &card,
+            ApprovalDecision::Approved,
+            ApprovalCredential::OperatorToken,
         )
         .await;
-        let answers_seq = env
-            .state
+        let status = env.status(&answer).await;
+        assert_stands(&status, "awaiting_approval", "approved", "not_sent");
+        env.state
             .collaboration
-            .peek_for(&relay_console(), &request)
-            .await
-            .unwrap()
-            .updates
-            .iter()
-            .find(|update| update.question)
-            .unwrap()
-            .sequence;
-        let receipt = env
-            .relay()
-            .propose(
+            .external_owner_answer(
                 &relay_console(),
-                &env.engagement,
-                "dots",
-                Payload::Answer {
-                    request_id: request,
-                    body: "The main one".into(),
-                    answers_seq,
-                },
+                &Participant::external(&env.engagement.participant_id, &env.engagement.id),
+                &request,
+                ANSWER.into(),
+                answers_seq,
                 None,
             )
             .await
             .unwrap();
-        let answer = text(&receipt["outbound_id"]);
         let status = env.status(&answer).await;
-        assert_stands(&status, "awaiting_approval", "pending", "not_sent");
-        env.approve(&text(&receipt["approval_request_id"])).await;
-        let status = env.status(&answer).await;
-        assert_stands(&status, "sent", "approved", "delivered");
+        assert_stands(&status, "awaiting_approval", "approved", "delivered");
         assert!(status["delivered_at"].is_i64(), "{status}");
+
+        // The mailbox cannot be asked, so it may have gone.
+        let off = env.state.clone().with_collaboration(mailbox(false));
+        let (code, status) = read_as(&off, &answer, TOKEN).await;
+        assert_eq!(code, StatusCode::OK, "{status}");
+        assert_stands(&status, "awaiting_approval", "unknown", "unknown");
+        assert!(status["reason"].is_string(), "{status}");
+    }
+
+    /// The same stop for an assignment, as a released build could leave it,
+    /// under either id shape.
+    #[tokio::test]
+    async fn an_assignment_committed_before_its_row_moved_is_delivered() {
+        let env = env().await;
+        let (id, card) = env.assign().await;
+        env.decide(
+            &card,
+            ApprovalDecision::Approved,
+            ApprovalCredential::OperatorToken,
+        )
+        .await;
+        let row = env.state.outbound.get(&id).unwrap().unwrap();
+        let current = env
+            .relay()
+            .dispatch_assignment(&row, &env.engagement)
+            .await
+            .unwrap();
+        let status = env.status(&id).await;
+        assert_stands(&status, "awaiting_approval", "approved", "delivered");
+        assert!(status["delivered_at"].is_i64(), "{status}");
+
+        let mailbox = &env.state.collaboration;
+        let (_, _, uuid) = assignment_request(&row).unwrap();
+        let legacy = collaboration::dispatch_row_id(&uuid, false);
+        mailbox.rekey_for_test(&current, &legacy).await;
+        let status = env.status(&id).await;
+        assert_stands(&status, "awaiting_approval", "approved", "delivered");
+
+        // Something else under its id proves neither.
+        let mut other = mailbox.row_for_test(&legacy).await.unwrap();
+        other.body = "Another request".into();
+        mailbox.put_rows_for_test(&[other]).await;
+        let status = env.status(&id).await;
+        assert_stands(&status, "awaiting_approval", "approved", "unknown");
+        assert!(status["reason"].is_string(), "{status}");
+        assert!(status.get("delivered_at").is_none(), "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_engagement_shows_when_it_was_revoked() {
+        let env = env().await;
+        let (id, _) = env.assign().await;
+        assert!(env.status(&id).await.get("revoked_at").is_none());
+        assert!(env
+            .state
+            .external
+            .revoke_engagement(&env.engagement.id)
+            .unwrap());
+        let revoked_at = env
+            .state
+            .external
+            .engagements()
+            .into_iter()
+            .find(|engagement| engagement.id == env.engagement.id)
+            .unwrap()
+            .revoked_at
+            .unwrap();
+        let status = env.status(&id).await;
+        assert_eq!(status["revoked_at"], revoked_at, "{status}");
+        assert_eq!(status["expires_at"], env.engagement.expires_at);
     }
 
     #[tokio::test]

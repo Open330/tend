@@ -174,7 +174,10 @@ const EN = {
     expires: (time) => `Expiry: ${time}`,
     expired: "Nothing was sent. If you still need it, press Ask on an open engagement to send a new request, or open an engagement first.",
     refused: "Nothing was sent. Check that the engagement is still open, then press Ask to send a new request.",
-    closed: "The request closed with no reply recorded. If you still need it, press Ask on an open engagement to send a new one.",
+    closed: "The request closed with no reply recorded. The participant may have worked on it, so check with them before asking again.",
+    revoked: (time) => `Engagement closed (revoked): ${time}`,
+    revokedUnsent: "Nothing was sent, and approving won't reopen this engagement. If you still need it, open a new engagement and press Ask there.",
+    revokedUncertain: "The engagement closed with no reply recorded. The request may have reached the participant, so check with them before asking again.",
   },
   externalSendStates: {
     awaiting_approval: "waiting for your approval in Home",
@@ -1028,7 +1031,10 @@ const KO = {
     expires: (time) => `만료 시각: ${time}`,
     expired: "아무것도 보내지 않았습니다. 아직 필요하면 열린 참여에서 맡기기를 눌러 새로 요청하세요. 열린 참여가 없으면 먼저 참여를 여세요.",
     refused: "아무것도 보내지 않았습니다. 참여가 아직 열려 있는지 확인한 뒤 맡기기를 눌러 새로 요청하세요.",
-    closed: "답변 기록 없이 요청이 닫혔습니다. 아직 필요하면 열린 참여에서 맡기기를 눌러 새로 요청하세요.",
+    closed: "답변 기록 없이 요청이 닫혔습니다. 참가자가 이미 작업했을 수 있으니 다시 맡기기 전에 참가자에게 확인하세요.",
+    revoked: (time) => `참여를 닫은 시각(해제됨): ${time}`,
+    revokedUnsent: "아무것도 보내지 않았습니다. 승인해도 이 참여는 다시 열리지 않습니다. 아직 필요하면 참여를 새로 열고 맡기기를 누르세요.",
+    revokedUncertain: "답변 기록 없이 참여가 닫혔습니다. 요청이 참가자에게 전달됐을 수 있으니 다시 맡기기 전에 참가자에게 확인하세요.",
   },
   externalSendStates: {
     awaiting_approval: "홈에서 승인 대기",
