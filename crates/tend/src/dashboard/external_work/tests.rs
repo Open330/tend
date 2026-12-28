@@ -26,6 +26,8 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 mod advisor_ux;
+mod progress;
+mod renew;
 mod standing;
 
 const TOKEN: &str = "operator-token";
@@ -1585,6 +1587,11 @@ async fn naming_an_unengaged_participant_offers_to_open_an_engagement() {
         .unwrap();
     assert_eq!(card.from.agent_session_id, OUTBOUND_SESSION);
     assert!(card.body.contains("Open an engagement"), "{}", card.body);
+    // With no engagement there is no expiry to show, on the card or on Home.
+    assert!(!card.body.contains("Approve before:"), "{}", card.body);
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["pending"][0]["id"], receipt["outbound_id"], "{group}");
+    assert!(group["pending"][0].get("expires_at").is_none(), "{group}");
     // Approving opens an engagement on this Work and sends the assignment.
     env.decide(approval_id, ApprovalDecision::Approved).await;
     let opened: Vec<_> = env
@@ -6187,6 +6194,7 @@ async fn open_work_older_than_the_follow_up_window_still_counts() {
     env.state.outbound.set_created_at_for_test(outbound_id, old);
     let group = super::home_group(&env.state).await;
     assert_eq!(group["pending"][0]["id"], outbound_id, "{group}");
+    assert_eq!(group["pending"][0]["expires_at"], engagement.expires_at);
     assert_eq!(group["count"], 1, "{group}");
     // The participant asks on the old assignment: Home lists the question.
     let (view, _) = env
@@ -6216,6 +6224,172 @@ async fn open_work_older_than_the_follow_up_window_still_counts() {
     let group = super::home_group(&env.state).await;
     assert_eq!(group["count"], 1, "{group}");
     assert_eq!(group["questions"], json!([]), "{group}");
+}
+
+/// A bound card and its Home row give the same expiry, the engagement's own;
+/// the card stays as frozen when the proposal is retried or swept again.
+#[tokio::test]
+async fn a_bound_card_and_its_home_row_show_the_engagement_expiry() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    // 2100-01-01T00:00:00Z.
+    let expires_at = 4_102_444_800;
+    let engagement = env.engage_until(&pid, "local", WORK, InputLevel::Excerpts, expires_at);
+    let relay = env.relay();
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let payload = Payload::Assignment {
+        objective: "Read notes".into(),
+        acceptance_criteria: vec!["Quote line two".into()],
+        basis_revision: None,
+        inputs: Vec::new(),
+        brief: None,
+    };
+    let console = relay_console();
+    let propose = || {
+        relay.propose(
+            &console,
+            &engagement,
+            "dots",
+            payload.clone(),
+            Some(dispatch.clone()),
+        )
+    };
+    let receipt = propose().await.unwrap();
+    let outbound_id = receipt["outbound_id"].as_str().unwrap();
+    let approval_id = receipt["approval_request_id"].as_str().unwrap();
+    let frozen = env
+        .state
+        .outbound
+        .get(outbound_id)
+        .unwrap()
+        .unwrap()
+        .card_body
+        .unwrap();
+    assert!(
+        frozen.contains("\nApprove before: 2100-01-01T00:00:00Z (UTC), when this engagement expires; approving later sends nothing.\n"),
+        "{frozen}"
+    );
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["pending"][0]["id"], outbound_id, "{group}");
+    assert_eq!(group["pending"][0]["expires_at"], expires_at, "{group}");
+
+    let retry = propose().await.unwrap();
+    assert_eq!(retry["outbound_id"], outbound_id, "{retry}");
+    assert_eq!(retry["approval_request_id"], approval_id, "{retry}");
+    let row = env.state.outbound.get(outbound_id).unwrap().unwrap();
+    relay.recover_unlinked(&row).await;
+    let after = env.state.outbound.get(outbound_id).unwrap().unwrap();
+    assert_eq!(after.card_body.as_deref(), Some(frozen.as_str()));
+    assert_eq!(after.approval_request_id.as_deref(), Some(approval_id));
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), approval_id)
+        .await
+        .unwrap();
+    assert_eq!(card.body.trim(), frozen.trim());
+}
+
+/// An expiry no calendar date can represent is still shown, as stored.
+#[tokio::test]
+async fn an_unrepresentable_expiry_is_shown_as_stored() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage_until(&pid, "local", WORK, InputLevel::Excerpts, i64::MAX);
+    assert_eq!(
+        super::expiry_utc(&engagement),
+        format!("Unix time {}", i64::MAX)
+    );
+}
+
+/// Home's pending approvals: the soonest live expiry first, then those with no
+/// known expiry, then those whose engagement has ended, all before the cut, so
+/// 20 newer rows never hide the one about to expire.
+#[tokio::test]
+async fn home_orders_pending_approvals_by_expiry_before_the_cut() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let engage =
+        |secs: i64| env.engage_until(&pid, "local", WORK, InputLevel::Excerpts, now + secs);
+    let (soon, later) = (engage(3600), engage(7200));
+    let (expired, revoked) = (engage(-60), engage(1800));
+    assert!(env.external.revoke_engagement(&revoked.id).unwrap());
+    let insert = |engagement_id: &str, created_at: i64| {
+        let id = format!("xo_{}", uuid::Uuid::new_v4().simple());
+        env.state
+            .outbound
+            .insert(&super::store::Row {
+                id: id.clone(),
+                engagement_id: engagement_id.into(),
+                participant_id: pid.clone(),
+                participant_name: "dots".into(),
+                proposer: serde_json::to_string(&agent(None)).unwrap(),
+                workspace_id: WS.into(),
+                work_id: WORK.into(),
+                payload: Payload::Assignment {
+                    objective: "do it".into(),
+                    acceptance_criteria: vec!["done".into()],
+                    basis_revision: None,
+                    inputs: Vec::new(),
+                    brief: None,
+                },
+                state: State::AwaitingApproval,
+                approval_request_id: Some(format!("req_{id}")),
+                request_id: None,
+                note: None,
+                created_at,
+                updated_at: created_at,
+                dispatch_id: None,
+                approval_reason: Some("the first send on this engagement".into()),
+                card_body: Some("Send to @dots? (frozen)".into()),
+            })
+            .unwrap();
+        id
+    };
+    // Oldest first: the urgent one is the oldest of all.
+    let urgent = insert(&soon.id, now - 100);
+    let later_old = insert(&later.id, now - 90);
+    let later_new = insert(&later.id, now - 80);
+    let unbound = insert("", now - 70);
+    let unknown = insert("engagement_missing", now - 60);
+    let ended = insert(&expired.id, now - 50);
+    let withdrawn = insert(&revoked.id, now - 40);
+
+    let group = super::home_group(&env.state).await;
+    let got: Vec<_> = group["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap().to_owned(),
+                row.get("expires_at").map(|at| at.as_i64().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (urgent.clone(), Some(soon.expires_at)),
+            (later_new, Some(later.expires_at)),
+            (later_old, Some(later.expires_at)),
+            (unknown, None),
+            (unbound, None),
+            (withdrawn, None),
+            (ended, Some(expired.expires_at)),
+        ],
+        "{group}"
+    );
+
+    for n in 0..20 {
+        insert(&later.id, now - 20 + n);
+    }
+    let group = super::home_group(&env.state).await;
+    let pending = group["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 20, "{group}");
+    assert_eq!(group["count"], 20, "{group}");
+    assert_eq!(pending[0]["id"], urgent.as_str(), "{group}");
 }
 
 /// A pane's assignment sent longer ago than the follow-up window and still

@@ -166,6 +166,14 @@ a { color: inherit; text-decoration: none; }
 .fold.closed .i-chevron, details:not([open]) > .fold .i-chevron { transform: rotate(-90deg); }
 .lane-tools { gap: 6px; }
 .external-approvals { color: var(--orange); }
+.approval-expiry { display: grid; gap: 4px; }
+.approval-expiry-row { padding: 6px 8px; border-left: 3px solid var(--border); font-size: var(--size-detail); overflow-wrap: anywhere; }
+.approval-expiry-row.soon { border-color: var(--orange); }
+.approval-expiry-row:is(.urgent, .expired) { border-color: var(--red); }
+.approval-expiry-row.urgent { background: color-mix(in srgb, var(--red) 12%, transparent); }
+.approval-expiry-when { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.approval-expiry-when time, .approval-expiry-renew { color: var(--text-secondary); }
+.approval-expiry-live { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
 .external-group { display: grid; gap: 4px; }
 .external-row { padding: 0 4px; font-size: var(--size-detail); overflow-wrap: anywhere; }
 .external-untrusted { color: var(--text-tertiary); font-size: var(--size-meta); }
@@ -689,13 +697,15 @@ dialog.share-dialog button.primary:hover:not(:disabled) { background: color-mix(
 dialog.share-dialog .share-message { position: sticky; top: -8px; z-index: 1; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--panel); }
 dialog.share-dialog .share-message:empty { display: none; }
 .access-external, .access-devices { display: grid; gap: 8px; }
-.access-external .share-row, .access-devices .share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.access-external-section .share-row, .access-devices .share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .access-external .share-row p, .access-devices .share-row p { flex: 1 1 220px; min-width: 0; }
 .access-standing { display: grid; gap: 6px; }
-.access-standing .share-row p { color: var(--text-secondary); font-size: var(--size-detail); }
+.access-standing > p, .access-standing .share-row p { color: var(--text-secondary); font-size: var(--size-detail); }
 .access-external-engagements { display: grid; gap: 6px; }
 .access-external-engagements .line-buttons { display: inline-flex; gap: 6px; margin-left: 6px; vertical-align: middle; }
 .access-external-engagements li > p { margin-top: 2px; color: var(--text-secondary); font-size: var(--size-detail); }
+.access-external-engagements .access-renewal { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-left: 2px solid var(--accent); padding-left: 8px; }
+.access-external-engagements .access-renewal > p { flex: 1 1 220px; min-width: 0; color: var(--text); }
 .access-external-engagements form { margin-top: 6px; }
 dialog.share-dialog :is(.access-open-engagement, .access-assign-external, .access-standing-text) { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
 /* Access ▸ Connect ChatGPT or Claude (remote MCP). */

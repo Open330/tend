@@ -524,3 +524,73 @@ async fn a_lower_mailbox_cap_refuses_new_texts_and_never_a_replay() {
     assert!(!is_error, "{out}");
     assert_eq!(out["replayed"], true, "{out}");
 }
+
+#[tokio::test]
+async fn external_final_reply_returns_only_to_the_requesting_session_once() {
+    use crate::collaboration::turn_offer::{TurnBoundaryEvent, REPLY_READY_OFFER};
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let _engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let mailbox = &env.state.collaboration;
+    mailbox.set_hook_transport(true);
+    mailbox.set_turn_continuation(true);
+    let proposal = env.relay().propose_from_agent(ask("Review")).await.unwrap();
+    env.decide(
+        proposal["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let row = env
+        .state
+        .outbound
+        .get(proposal["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let id = row.request_id.unwrap();
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap();
+    let (out, error) = env
+        .tool(&token, "ext_claim", json!({"id": id, "key":"claim"}))
+        .await;
+    assert!(!error, "{out}");
+    for _ in 0..2 {
+        let (out, error) = env
+            .tool(&token, "ext_submit", text_example(&id, attempt))
+            .await;
+        assert!(!error, "{out}");
+    }
+
+    // A replacement session in the same pane must not receive this handoff.
+    let sender = agent(None);
+    let mut replacement = sender.clone();
+    replacement.agent_session_id = "other-session".into();
+    let caps = [REPLY_READY_OFFER.to_owned()];
+    let offers = |caller| {
+        mailbox.offer_turn_boundary_with(caller, TurnBoundaryEvent::Stop, None, None, &caps)
+    };
+    assert!(offers(&replacement).await.unwrap().is_empty());
+    let delivered = offers(&sender).await.unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0]["request_id"], id);
+    assert_eq!(delivered[0]["offer"], REPLY_READY_OFFER);
+    assert_eq!(delivered[0]["external"], true);
+    assert!(!delivered[0].to_string().contains("Your answer"));
+    assert!(offers(&sender).await.unwrap().is_empty());
+    assert!(mailbox
+        .reserve_reply_wakes(&sender)
+        .await
+        .unwrap()
+        .is_none());
+    let read = mailbox
+        .wait_for_terminal(&sender, &id, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(read.reply.unwrap().body, "Your answer");
+    assert!(!mailbox
+        .peek_for(&sender, &id)
+        .await
+        .unwrap()
+        .reply_wake_owed());
+}

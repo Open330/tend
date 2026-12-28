@@ -763,6 +763,16 @@ function serverDecision(item, sections) {
   };
 }
 
+/// Whether a host's cards were cut, and each reason some could not be read
+/// once: its ordinary cards and, on the operator's board only, its external
+/// ones (`external_truncated`, `external_unavailable`).
+function sectionGaps(section) {
+  return {
+    cut: Boolean(section.truncated || section.external_truncated),
+    unavailable: [...new Set([...(section.unavailable || []), ...(section.external_unavailable || [])])],
+  };
+}
+
 /// The daemon's board in the page's shape, with what was decided (the
 /// history) after the finished units, and the folds the Mac applies.
 export function fromServerBoard(server, { history = null, filter = {}, now = Date.now(), window = FINISHED_WINDOW_MS, showReviewed = false } = {}) {
@@ -795,8 +805,9 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   lanes.needsYou = lanes.needsYou.filter((u) => !u.fyi);
   const notes = { needsYou: [], running: [], finished: [] };
   for (const section of sections) {
-    if (section.truncated) notes.needsYou.push({ key: "more", host: section.alias });
-    for (const source of section.unavailable || []) notes.needsYou.push({ key: "unavailable", host: section.alias, what: source });
+    const gaps = sectionGaps(section);
+    if (gaps.cut) notes.needsYou.push({ key: "more", host: section.alias });
+    for (const source of gaps.unavailable) notes.needsYou.push({ key: "unavailable", host: section.alias, what: source });
     if (!section.local && section.control === false) notes.needsYou.push({ key: "observeOnly", host: section.alias });
   }
   for (const host of server?.hosts || []) {
@@ -911,7 +922,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     // The badge: Your turn as tendd counts it, never narrowed by a filter.
     yourTurn: mine ? lanes.needsYou.filter((unit) => unit.mine && !unit.unanswerable).length : allTurn,
     // tendd's coverage, or (an older tendd) any section cut or unread.
-    partial: counts.coverage ? counts.coverage === "partial" : sections.some((s) => s.truncated || (s.unavailable || []).length),
+    partial: counts.coverage ? counts.coverage === "partial" : sections.map(sectionGaps).some((gaps) => gaps.cut || gaps.unavailable.length),
     projects: Array.isArray(server?.projects) ? server.projects : [],
     hosts: ordered((server?.hosts || []).map((h) => ({ alias: h.alias, local: Boolean(h.local), state: h.local ? "online" : h.state || "unknown", error: h.error || null, hue: hostHue(h.alias) }))),
     agentCount: Number(server?.agent_count) || 0,
@@ -1087,4 +1098,42 @@ export function externalGroup(external, carded = new Set()) {
   const questions = list("questions");
   const results = list("results");
   return { count: pending.length + questions.length + results.length, pending, questions, results };
+}
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+/// How close an approval is to its end (`expires_at`, Unix seconds): "day"
+/// (24 hours or less), "soon" (3 hours), "urgent" (30 minutes) or "expired".
+/// Null when it is further off or has no known end.
+export function approvalExpiryStage(expiresAt, now) {
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+  const left = expiresAt * 1000 - now;
+  if (left <= 0) return "expired";
+  if (left <= 30 * MINUTE_MS) return "urgent";
+  if (left <= 3 * HOUR_MS) return "soon";
+  return left <= 24 * HOUR_MS ? "day" : null;
+}
+
+/// The pending approvals to warn about, the soonest end first and each once.
+/// Read from the raw `external`, so one already shown as a card is included.
+export function expiringApprovals(external, now) {
+  const rows = externalGroup(external).pending
+    .map((item) => ({ item, key: item.approval_request_id || item.id, stage: approvalExpiryStage(item.expires_at, now) }))
+    .filter((row) => row.key && row.stage)
+    .sort((a, b) => a.item.expires_at - b.item.expires_at);
+  const seen = new Set();
+  return rows.filter((row) => !seen.has(row.key) && seen.add(row.key)).map(({ item, key, stage }) => {
+    // Rounded up: a live approval never reads "0 min".
+    const minutes = Math.max(0, Math.ceil((item.expires_at * 1000 - now) / MINUTE_MS));
+    return { key, stage, recipient: item.recipient || "", summary: item.summary || "", at: item.expires_at * 1000, hours: Math.floor(minutes / 60), minutes: minutes % 60 };
+  });
+}
+
+/// The rows not yet announced at their stage, remembered in `announced`.
+export function unannouncedExpiries(rows, announced) {
+  return rows.filter(({ key, stage }) => {
+    const mark = JSON.stringify([key, stage]);
+    return !announced.has(mark) && announced.add(mark);
+  });
 }

@@ -5,11 +5,12 @@
 //! | --- | --- |
 //! | `POST /api/external/assignments` | propose an assignment (`tend external assign`) |
 //! | `GET /api/external/outbound` | recent outbound rows and inbound messages |
+//! | `GET /api/external/outbound/{id}/status` | where one outbound row stands ([`status`]) |
 use super::{Payload, Relay};
 use crate::dashboard::server::AppState;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -17,6 +18,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+
+mod status;
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -28,7 +31,16 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             "/api/external/assignments",
             post(assign).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/api/external/outbound/{id}/renew",
+            post(super::renew::renew),
+        )
+        .route("/api/external/outbound/{id}/result", get(result))
         .route("/api/external/outbound", get(outbound))
+        .route(
+            "/api/external/outbound/{id}/status",
+            get(status::outbound_status),
+        )
 }
 
 #[derive(Deserialize)]
@@ -147,6 +159,16 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
     }
 }
 
+fn sent_id(row: &super::Row) -> Option<&str> {
+    row.request_id
+        .as_deref()
+        .filter(|id| row.state == super::State::Sent && !id.trim().is_empty())
+}
+
+fn assignment_id(row: &super::Row) -> Option<&str> {
+    sent_id(row).filter(|_| matches!(row.payload, Payload::Assignment { .. }))
+}
+
 async fn outbound(State(state): State<AppState>) -> Response {
     let since = time::OffsetDateTime::now_utc().unix_timestamp() - 30 * 24 * 60 * 60;
     let read = state.outbound.recent(since).and_then(|rows| {
@@ -162,27 +184,77 @@ async fn outbound(State(state): State<AppState>) -> Response {
             // setting. A row is charged before it is sent, so that alone does
             // not say so. `ask_findings`: what the text check found when that
             // setting was on and the owner was asked instead (kinds only).
-            let rows: Vec<serde_json::Value> = rows
-                .into_iter()
-                .map(|row| {
-                    let mut value = json!(row);
-                    value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
-                    let sent = row.state == super::store::State::Sent
-                        && row
-                            .request_id
-                            .as_deref()
-                            .is_some_and(|id| !id.trim().is_empty());
-                    if sent && charged.contains(&row.id) {
-                        value["unasked"] = json!(true);
-                    }
-                    value
+            let relay = Relay::from_state(&state);
+            let keys: Vec<_> = rows
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        assignment_id(row)?,
+                        row.participant_id.as_str(),
+                        row.engagement_id.as_str(),
+                    ))
                 })
                 .collect();
-            Json(json!({ "outbound": rows })).into_response()
+            let progress = state.collaboration.external_progress(&keys).await;
+            let mut values = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut value = json!(row);
+                value["renewable"] = json!(super::renew::eligible(&relay, row));
+                if let Some((status, received, read)) =
+                    assignment_id(row).and_then(|id| progress.get(id))
+                {
+                    value["mailbox_status"] = json!(status);
+                    value["reply_received"] = json!(received);
+                    value["reply_read"] = json!(read);
+                }
+                value["ask_findings"] = json!(findings.remove(&row.id).unwrap_or_default());
+                if sent_id(row).is_some() && charged.contains(&row.id) {
+                    value["unasked"] = json!(true);
+                }
+                values.push(value);
+            }
+            Json(json!({ "outbound": values })).into_response()
         }
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "the outbound store is unavailable",
         ),
     }
+}
+
+// A dashboard view must not acknowledge a reply on the requester's behalf.
+async fn sent_request(
+    state: &AppState,
+    row: &super::Row,
+) -> Option<crate::collaboration::CollaborationRequest> {
+    use crate::collaboration::{CollaborationStore, Participant};
+    let id = assignment_id(row)?;
+    let request = state
+        .collaboration
+        .peek_for(&super::relay_console(), id)
+        .await
+        .ok()?;
+    let (from, input, _) = super::assignment_request(row).ok()?;
+    let to = Participant::external(&row.participant_id, &row.engagement_id);
+    CollaborationStore::is_external_dispatch_of(&request, &from, &to, &input).then_some(request)
+}
+
+async fn result(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let row = match state.outbound.get(&id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "unknown outbound row"),
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the outbound store is unavailable",
+            )
+        }
+    };
+    let Some(request) = sent_request(&state, &row).await else {
+        return error(StatusCode::NOT_FOUND, "sent assignment unavailable");
+    };
+    let Some(reply) = request.reply else {
+        return error(StatusCode::CONFLICT, "no reply yet");
+    };
+    Json(json!({"request_id":request.id, "status":reply.status, "body":reply.body, "untrusted":true})).into_response()
 }

@@ -880,6 +880,23 @@ impl Store {
         Ok(self.rows("id = ?1", &id)?.pop())
     }
 
+    /// The send `id`, for the owner's status read: unlike [`Self::get`], one
+    /// on record whose payload does not decode is an
+    /// [`io::ErrorKind::InvalidData`] error, not a missing row. An inbound
+    /// message shares the table and is no send, readable or not.
+    pub(in crate::dashboard) fn send_checked(&self, id: &str) -> io::Result<Option<Row>> {
+        let (mut rows, undecodable) =
+            Self::rows_checked_in(&self.connection(), "id = ?1 AND kind != 'message'", [id])?;
+        if undecodable.is_empty() {
+            Ok(rows.pop())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the outbound row's payload does not decode",
+            ))
+        }
+    }
+
     /// The row whose mailbox request is `request_id` (an assignment or an
     /// inbound message).
     pub(in crate::dashboard) fn by_request(&self, request_id: &str) -> io::Result<Option<Row>> {

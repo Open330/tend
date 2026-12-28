@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use store::{Charge, Row, State};
 
+mod renew;
 pub(in crate::dashboard) mod routes;
 pub(in crate::dashboard) mod store;
 #[cfg(test)]
@@ -84,21 +85,7 @@ fn sha256_hex(text: &str) -> String {
         })
 }
 
-/// A deterministic dispatch id for an approval card, derived from the proposal
-/// row id, so `CollaborationStore::create` dedupes a second create (foreground,
-/// sweep, or the unbound flow) to the SAME card instead of making a new one.
-/// Linking that one card is then idempotent by construction. The row id itself
-/// carries the proposal identity (participant + the caller's dispatch id for a
-/// retried proposal reuse the same row id via `insert_deduped`).
-fn card_dispatch_id(row_id: &str) -> String {
-    let digest = Sha256::digest(format!("tend:external-approval-card:{row_id}").as_bytes());
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_random_bytes(bytes)
-        .into_uuid()
-        .hyphenated()
-        .to_string()
-}
+use super::card_dispatch_id;
 
 /// Build the approval-card request from a row's FROZEN body (rendered once at
 /// insert). `None` for a row that needs no approval (`card_body` is `None`). The
@@ -653,6 +640,8 @@ fn different_request(id: &str) -> SendFailure {
     ))
 }
 
+const ENGAGEMENT_CLOSED: &str = "the engagement is revoked or expired";
+
 /// The note of a row whose card closed unanswered, on an engagement that ended.
 const CARD_CLOSED_WITH_ENGAGEMENT: &str =
     "the approval card closed without a decision; the engagement has ended";
@@ -700,6 +689,17 @@ pub(in crate::dashboard) fn engagement_deadline(
     engagement: &Engagement,
 ) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::from_unix_timestamp(engagement.expires_at).ok()
+}
+
+/// The engagement's expiry as an approval card shows it: UTC, to the second.
+/// One no calendar date can represent is shown as stored.
+fn expiry_utc(engagement: &Engagement) -> String {
+    engagement_deadline(engagement)
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("Unix time {}", engagement.expires_at))
 }
 
 /// Whether an engagement's host is this one. P1 serves only local Work.
@@ -915,7 +915,7 @@ impl Relay {
             })
             .map_err(|error| match error {
                 super::external::EngagementError::Closed => {
-                    SendFailure::Refused("the engagement is revoked or expired".to_owned())
+                    SendFailure::Refused(ENGAGEMENT_CLOSED.to_owned())
                 }
                 super::external::EngagementError::ActionNotAllowed => {
                     SendFailure::Refused(format!(
@@ -1556,6 +1556,7 @@ impl Relay {
              Recipient: @{name} ({participant}), engagement {engagement_id}\n\
              Work: {workspace}/{work} · input level: {level}\n\
              Proposed by: {by}\n\
+             Approve before: {expires} (UTC), when this engagement expires; approving later sends nothing.\n\
              Needs you because: {reason}\n\n\
              Exact payload, sent as-is and nothing else:\n{exact}\n",
             name = row.participant_name,
@@ -1564,6 +1565,7 @@ impl Relay {
             workspace = engagement.workspace_id,
             work = engagement.work_id,
             level = engagement.input_level.as_str(),
+            expires = expiry_utc(engagement),
             by = if proposer.console {
                 "the owner (tend external assign)".to_owned()
             } else {
@@ -3416,14 +3418,24 @@ fn line(text: &str, max: usize) -> String {
 /// Home's External group: sends waiting for the owner's approval, external
 /// participants' open questions and messages, and their submitted results.
 /// A participant's own text is marked `untrusted`.
+///
+/// A `pending` row has `expires_at` (Unix seconds) when it is bound to an
+/// engagement on record that is not revoked. The soonest to expire come
+/// first, then those with no known expiry, then those whose engagement has
+/// ended; the newest first among equals.
 pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::AppState) -> Value {
     const MAX: usize = 20;
     // What is still open counts however old it is (an engagement can
     // outlive the window); a closed assignment's result only within it.
-    let since = now_unix() - FOLLOW_WINDOW;
+    let now = now_unix();
+    let since = now - FOLLOW_WINDOW;
     let Ok(rows) = state.outbound.live(since) else {
         return json!({ "count": 0 });
     };
+    // Read once, from memory, for every row.
+    let engagements = state.external.engagements();
+    let engagements: std::collections::HashMap<&str, &Engagement> =
+        engagements.iter().map(|e| (e.id.as_str(), e)).collect();
     let console = relay_console();
     let (mut pending, mut questions, mut results) = (Vec::new(), Vec::new(), Vec::new());
     for row in rows.iter().rev() {
@@ -3434,11 +3446,27 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
                     Payload::Answer { body, .. } => line(body, 120),
                     Payload::Message { .. } => String::new(),
                 };
-                pending.push(json!({
+                let mut item = json!({
                     "id": row.id, "kind": payload.kind(), "recipient": row.participant_name,
                     "approval_request_id": row.approval_request_id, "summary": summary,
                     "at": row.created_at,
-                }));
+                });
+                let engagement = engagements
+                    .get(row.engagement_id.as_str())
+                    .filter(|e| e.participant_id == row.participant_id);
+                let urgency = match engagement {
+                    Some(e) if e.revoked_at.is_some() => (2, 0),
+                    Some(e) => {
+                        item["expires_at"] = json!(e.expires_at);
+                        if e.expires_at > now {
+                            (0, e.expires_at)
+                        } else {
+                            (2, 0)
+                        }
+                    }
+                    None => (1, 0),
+                };
+                pending.push((urgency, item));
             }
             (State::Inbound, Payload::Message { body }) => questions.push(json!({
                 "id": row.request_id, "recipient": row.participant_name, "kind": "message",
@@ -3456,7 +3484,7 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
                 }
                 if let Some(reply) = &request.reply {
                     results.push(json!({
-                        "id": id, "recipient": row.participant_name, "status": reply.status,
+                        "id": id, "row_id": row.id, "recipient": row.participant_name, "status": reply.status,
                         "objective": line(objective, 120), "summary": line(&reply.body, 160),
                         "untrusted": true, "at": reply.at.unix_timestamp(),
                     }));
@@ -3474,7 +3502,14 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
             _ => {}
         }
     }
-    pending.truncate(MAX);
+    // Before the cut, so newer rows never hide an approval about to expire.
+    // The sort is stable: equals stay newest first.
+    pending.sort_by_key(|(urgency, _)| *urgency);
+    let pending: Vec<Value> = pending
+        .into_iter()
+        .take(MAX)
+        .map(|(_, item)| item)
+        .collect();
     questions.truncate(MAX);
     results.truncate(MAX);
     json!({

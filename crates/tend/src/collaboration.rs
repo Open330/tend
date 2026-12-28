@@ -5947,6 +5947,30 @@ impl CollaborationStore {
         Some((request.workspace_id.clone()?, request.work_id.clone()?))
     }
 
+    /// Owner outbound list. Take one committed snapshot without copying any
+    /// message bodies or acknowledging replies on behalf of the requester.
+    #[cfg(feature = "dashboard")]
+    pub(crate) async fn external_progress<'a>(
+        &self,
+        keys: &[(&'a str, &str, &str)],
+    ) -> HashMap<&'a str, (RequestStatus, bool, bool)> {
+        if self.ensure_enabled().is_err() {
+            return HashMap::new();
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        let rows = self.requests.read().await;
+        keys.iter()
+            .filter_map(|&(id, participant, engagement)| {
+                let row = rows.get(id)?;
+                let to = row.to.external.as_ref()?;
+                (to.participant_id == participant && to.engagement_id == engagement).then_some((
+                    id,
+                    (row.status, row.reply.is_some(), row.reply_read_at.is_some()),
+                ))
+            })
+            .collect()
+    }
+
     /// Observe instructions/progress without acknowledging an unseen reply.
     pub async fn peek_for(
         &self,

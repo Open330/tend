@@ -1329,6 +1329,9 @@ async fn dispatch(
             "the audit could not be written; nothing was started",
         );
     }
+    state
+        .devices
+        .note_folder_start(&start, &target.alias, &body.project);
     run_and_record(state, device, who, &body, &target, pipeline, start).await
 }
 
@@ -1394,6 +1397,11 @@ async fn run_and_record(
     state
         .devices
         .finish_start(&device.id, &body.idempotency_key, end, detail.as_deref());
+    if end == "failed" {
+        state
+            .devices
+            .forget_folder_start(&device.id, &body.idempotency_key);
+    }
     let mut result = who;
     result["action"] = json!("device_work_finished");
     result["idempotency_key"] = json!(body.idempotency_key);

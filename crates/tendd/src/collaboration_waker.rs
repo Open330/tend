@@ -1130,6 +1130,7 @@ fn reply_wake_prompt(
             request
                 .attempt
                 .as_ref()
+                .filter(|_| !request.to.is_external())
                 .map(|a| format!(
                     " [attempt {}, basis {}; recipient report, not independently verified]",
                     a.id,
@@ -1139,6 +1140,14 @@ fn reply_wake_prompt(
         )
     };
     if let ([request], 0) = (batch.requests.as_slice(), batch.remaining) {
+        if request.to.is_external() {
+            return format!(
+                "[tend:{id}] {entry} is ready. Read it with tend_wait(id=\"{id}\") or `tend msg wait {id}`. {guidance}",
+                id = request.id,
+                entry = entry(request),
+                guidance = tend::collaboration::turn_offer::EXTERNAL_REPLY_GUIDANCE,
+            );
+        }
         return format!(
             "[tend:{}] {} is ready. Read it with tend_wait (MCP; tend_wait_reply before tend 0.10.15) or `tend msg wait {}`.",
             request.id,
@@ -1157,10 +1166,19 @@ fn reply_wake_prompt(
     } else {
         format!(" {} more will follow.", batch.remaining)
     };
-    format!(
+    let mut prompt = format!(
         "[tend] {} replies are ready: {entries}.{more} Read each with tend_wait (MCP; tend_wait_reply before tend 0.10.15) or `tend msg wait ID`.",
         batch.requests.len(),
-    )
+    );
+    if batch
+        .requests
+        .iter()
+        .any(|request| request.to.is_external())
+    {
+        prompt.push(' ');
+        prompt.push_str(tend::collaboration::turn_offer::EXTERNAL_REPLY_GUIDANCE);
+    }
+    prompt
 }
 
 /// Coarse age of a request, or `None` while it is recent enough that the
