@@ -1200,6 +1200,46 @@ async fn closing_a_recovery_item_records_the_dismissal_on_the_original_request_o
     assert_eq!(store.requests.read().await.len(), before, "no new request");
 }
 
+/// Closing a question because its asker is gone must not put "the reply
+/// arrived, but its sender is gone" in the person's queue in its place.
+#[tokio::test]
+async fn closing_an_askers_question_opens_no_item_about_its_reply() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    store.set_close_unanswerable(true);
+    let q = question(&store, &participant("s9", "%9", "default")).await;
+    drive(&store, &[], &everyone(), 25, gone_scan).await;
+    let gone = folded(&store, &q.id).await.unwrap();
+    let item = CloseItem {
+        request_id: q.id.clone(),
+        episode: gone.episode,
+    };
+    let outcome = store
+        .close_unanswerable(&[item], &registry(&[]).await, "cli", None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.closed, std::slice::from_ref(&q.id));
+    let closure = {
+        let mut requests = store.requests.write().await;
+        let row = requests.get_mut(&q.id).unwrap();
+        row.reply.as_mut().unwrap().at -= super::super::sender_follow::SENDER_GONE_GRACE;
+        row.closure.clone()
+    };
+    assert!(store.report_gone_sender(&q.id).await.unwrap().is_none());
+    assert!(
+        get(&store, &q.id).await.reply_wake_owed(),
+        "an asker that comes back is still told"
+    );
+
+    // One that an older version opened is withdrawn.
+    store.requests.write().await.get_mut(&q.id).unwrap().closure = None;
+    let opened = store.report_gone_sender(&q.id).await.unwrap().unwrap();
+    store.retire_gone_sender_items().await.unwrap();
+    assert!(get(&store, &opened.id).await.needs_human_response());
+    store.requests.write().await.get_mut(&q.id).unwrap().closure = closure;
+    store.retire_gone_sender_items().await.unwrap();
+    assert!(!get(&store, &opened.id).await.needs_human_response());
+}
+
 #[tokio::test]
 async fn close_all_is_refused_while_turned_off() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());

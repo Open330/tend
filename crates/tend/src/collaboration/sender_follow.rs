@@ -246,6 +246,18 @@ pub(super) fn gone_sender_body(parent: &CollaborationRequest) -> String {
     )
 }
 
+/// [`gone_sender_body`] about `lead`, naming the other replies its item
+/// covers.
+pub(super) fn gone_sender_item_body(lead: &CollaborationRequest, covers: &[String]) -> String {
+    let others: Vec<_> = covers
+        .iter()
+        .filter(|id| **id != lead.id)
+        .cloned()
+        .collect();
+    gone_sender_body(lead)
+        + &super::system_asks::covers_note(super::system_asks::SystemAskKind::ReplyWake, &others)
+}
+
 pub(super) fn gone_sender_action(
     parent: &CollaborationRequest,
     id: String,
@@ -368,7 +380,9 @@ impl CollaborationStore {
         if replied_at.is_some_and(|at| now - at >= super::system_asks::SYSTEM_ASK_STALE_AFTER) {
             return Ok(None);
         }
-        if !parent.reply_wake_owed()
+        // A question closed because its asker is gone has no answer to hand on.
+        if parent.closure.is_some()
+            || !parent.reply_wake_owed()
             || replied_at.is_none_or(|at| now - at < SENDER_GONE_GRACE)
             || parent
                 .sender_follow
@@ -421,13 +435,14 @@ impl CollaborationStore {
                     .as_deref()
                     .and_then(|id| requests.get(id).cloned())
             };
-            if let Some(own) = own {
-                existing.body = gone_sender_body(&own)
-                    + &super::system_asks::covers_note(
-                        super::system_asks::SystemAskKind::ReplyWake,
-                        &covers,
-                    );
-            }
+            let own = own.filter(|own| {
+                super::system_asks::still_waiting(
+                    super::system_asks::SystemAskKind::ReplyWake,
+                    own,
+                    &existing.id,
+                )
+            });
+            existing.body = gone_sender_item_body(own.as_ref().unwrap_or(parent), &covers);
             existing
         } else {
             gone_sender_action(
@@ -631,6 +646,55 @@ mod tests {
 
     async fn row(store: &CollaborationStore, id: &str) -> CollaborationRequest {
         store.requests.read().await[id].clone()
+    }
+
+    /// An item whose own question was closed goes on for the other reply it
+    /// covers, and sends the person to that one.
+    #[tokio::test]
+    async fn an_item_points_at_a_reply_that_still_waits() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("lead-1", "%1", Some("lead"));
+        let closed = replied(&store, &lead).await;
+        let open = replied(&store, &lead).await;
+        let later = replied(&store, &lead).await;
+        for id in [&closed, &open, &later] {
+            let mut requests = store.requests.write().await;
+            requests.get_mut(id).unwrap().reply.as_mut().unwrap().at -= SENDER_GONE_GRACE;
+        }
+        let item = store.report_gone_sender(&closed).await.unwrap().unwrap().id;
+        store.report_gone_sender(&open).await.unwrap().unwrap();
+        let read = |id: &str| format!("--request-id {id} ");
+        assert!(row(&store, &item).await.body.contains(&read(&closed)));
+
+        store
+            .requests
+            .write()
+            .await
+            .get_mut(&closed)
+            .unwrap()
+            .closure = Some(super::super::subject_check::QuestionClosure {
+            reason: super::super::subject_check::ClosureReason::SubjectGone,
+            cause: super::super::subject_check::GoneCause::Ended,
+            episode: String::new(),
+            by: "person".into(),
+            surface: "cli".into(),
+            actor: None,
+            at: OffsetDateTime::now_utc(),
+            gone_since: None,
+            after: None,
+        });
+        store.cleanup_system_asks(&[], false).await.unwrap();
+        let shown = row(&store, &item).await;
+        assert!(shown.needs_human_response());
+        assert!(shown.body.contains(&read(&open)), "{}", shown.body);
+        assert!(!shown.body.contains(&closed), "{}", shown.body);
+        assert!(!shown.body.contains("also covers"), "{}", shown.body);
+
+        // One that joins now does not bring the closed one back.
+        let joined = store.report_gone_sender(&later).await.unwrap().unwrap();
+        assert_eq!(joined.id, item);
+        assert!(!joined.body.contains(&closed), "{}", joined.body);
+        assert!(joined.body.contains(&open) && joined.body.contains(&later));
     }
 
     #[tokio::test]
