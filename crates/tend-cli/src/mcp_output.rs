@@ -91,28 +91,21 @@ fn fleet_agent_row(agent: &tend::Agent) -> Value {
 }
 
 /// One pane of a Fleet host and its agent, from the published list: no
-/// screen is read.
+/// screen is read. `None` when this list no longer has the pane.
 pub fn fleet_pane_view(
     snapshot: &tend::fleet::FleetSnapshot,
     alias: &str,
     key: &tend::PaneKey,
-) -> Value {
-    let host = snapshot.hosts.iter().find(|host| host.alias == alias);
-    let remote = host.and_then(|host| host.remote.as_ref());
-    let socket = &key.window.session.endpoint.socket;
-    let agents: Vec<_> = remote
+) -> Option<Value> {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
+    let remote = host.remote.as_ref()?;
+    let panes = crate::fleet_cli::panes_by_kind(remote);
+    let (kind, pane) = panes
         .iter()
-        .flat_map(|remote| &remote.agents)
-        .filter(|agent| {
-            agent.pane.as_deref() == Some(key.pane_id.as_str())
-                && agent.tmux_socket.as_deref().is_none_or(|known| {
-                    tend::backend::pane_endpoints_match(Some(&key.pane_id), known, socket)
-                })
-        })
-        .map(fleet_agent_row)
-        .collect();
-    json!({"host":alias,"host_state":host.map(|host| host.state),"pane_key":key,
-        "observed_at":remote.and_then(|remote| timestamp(remote.observed_at)),"agents":agents})
+        .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
+    let agent = tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents);
+    Some(json!({"host":alias,"host_state":host.state,"pane_key":key,
+        "observed_at":timestamp(remote.observed_at),"agent":agent.map(fleet_agent_row)}))
 }
 
 pub fn fleet_view(snapshot: &tend::fleet::FleetSnapshot, full: bool) -> Value {
@@ -180,25 +173,42 @@ mod tests {
 
     #[test]
     fn a_fleet_pane_read_without_its_screen_names_its_own_agent_only() {
+        let agent = |id: &str, socket: Option<&str>, state| {
+            let mut agent = crate::tests::agent(id, Some("%1"), state, "a prompt");
+            agent.tmux_socket = socket.map(Into::into);
+            agent
+        };
         let mut host = crate::fleet_watch::tests::host();
         let remote = host.remote.as_mut().unwrap();
         let key = tend::PaneKey::from_pane(tend::HostKind::Tmux, &remote.panes[0]);
-        let agent = |id: &str, socket: &str| {
-            let mut agent =
-                crate::tests::agent(id, Some("%1"), tend::AgentState::Working, "a prompt");
-            agent.tmux_socket = Some(socket.into());
-            agent
-        };
-        remote.agents = vec![agent("mine", "default"), agent("other", "work")];
-        let snapshot = tend::fleet::FleetSnapshot {
+        let mut elsewhere = remote.panes[0].clone();
+        elsewhere.socket = Some("work".into());
+        remote.panes.push(elsewhere);
+        remote.agents = vec![
+            agent("before", Some("default"), tend::AgentState::Stopped),
+            agent("mine", Some("default"), tend::AgentState::Working),
+            agent("other", Some("work"), tend::AgentState::Working),
+            agent("either", None, tend::AgentState::Working),
+        ];
+        let mut snapshot = tend::fleet::FleetSnapshot {
             generated_at: time::OffsetDateTime::now_utc(),
             hosts: vec![host],
         };
-        let view = fleet_pane_view(&snapshot, "dev", &key);
-        assert_eq!(view["agents"].as_array().unwrap().len(), 1, "{view}");
-        assert_eq!(view["agents"][0]["agent_session_id"], "mine");
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert_eq!(view["agent"]["agent_session_id"], "mine", "{view}");
         assert_eq!(view["host_state"], "online");
         assert!(view.get("capture").is_none());
+
+        // An agent that did not say which server it is on may be the other's.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.agents.retain(|agent| agent.session_id == "either");
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert!(view["agent"].is_null(), "{view}");
+
+        // The id was taken by a pane of another window since it was looked up.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.panes[0].window_id = "@7".into();
+        assert!(fleet_pane_view(&snapshot, "dev", &key).is_none());
     }
 
     #[tokio::test]

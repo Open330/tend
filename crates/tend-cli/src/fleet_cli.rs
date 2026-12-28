@@ -739,12 +739,9 @@ async fn pane_records(
     let remote = host_snapshot
         .remote
         .with_context(|| format!("fleet host '{}' has no snapshot", host_snapshot.alias))?;
-    let fallback_kind = remote.backends.first().map(|backend| backend.kind);
-    Ok(remote
-        .panes
+    Ok(panes_by_kind(&remote)
         .into_iter()
-        .filter_map(|pane| {
-            let kind = tend::backend::pane_id_host_kind(&pane.pane_id).or(fallback_kind)?;
+        .map(|(kind, pane)| {
             let key = PaneKey::from_pane(kind, &pane);
             let display = format!(
                 "{}/{}/{}",
@@ -756,9 +753,24 @@ async fn pane_records(
                 },
                 pane.pane_id
             );
-            Some((pane, key, display))
+            (pane, key, display)
         })
         .collect())
+}
+
+/// `remote`'s panes, each with the multiplexer it belongs to.
+pub(crate) fn panes_by_kind(
+    remote: &tend::fleet::RemoteSnapshot,
+) -> Vec<(tend::HostKind, tend::tmux::PaneInfo)> {
+    let fallback = remote.backends.first().map(|backend| backend.kind);
+    remote
+        .panes
+        .iter()
+        .filter_map(|pane| {
+            let kind = tend::backend::pane_id_host_kind(&pane.pane_id).or(fallback)?;
+            Some((kind, pane.clone()))
+        })
+        .collect()
 }
 
 async fn attach(client: &Client, cfg: &Config, host: &str, pane: &str, fit: bool) -> Result<()> {

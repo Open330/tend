@@ -1916,9 +1916,14 @@ async fn call_tool_inner(
             };
             if args.get("include_capture") == Some(&json!(false)) {
                 return Ok(match client.fleet_snapshot(None).await {
-                    Ok(snapshot) => json_result(&crate::mcp_output::fleet_pane_view(
-                        &snapshot, host, &target,
-                    )),
+                    Ok(snapshot) => {
+                        match crate::mcp_output::fleet_pane_view(&snapshot, host, &target) {
+                            Some(view) => json_result(&view),
+                            None => error_result(&format!(
+                                "pane '{pane}' left host '{host}' while it was being read: try again"
+                            )),
+                        }
+                    }
                     Err(error) => error_result(&format!("fleet status failed: {error}")),
                 });
             }
