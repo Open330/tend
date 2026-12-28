@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- External assignments now show pending expiry warnings on Home, mailbox progress and requester read status. Owners can inspect full replies on Home or with `tend external result`.
+- Local owners can preview and confirm a single outbound approval with `tend external approve-send`. Expired unsent text assignments can be renewed for a fresh decision in the dashboard or with `tend external renew`.
+
 ### Fixed
 - `tend upgrade` finds a new version on a Homebrew install. Homebrew looks for new versions only once a day by itself, so a release from the last hours was missed, and `tend upgrade` still said `Upgraded to` with the version you already had. It now runs `brew update` first, names the version that is really installed, and says so when it was already there.
 - `tend doctor` recognises the service of `brew services start tend`. It called it missing and told you to set up a second one with `tend init`.

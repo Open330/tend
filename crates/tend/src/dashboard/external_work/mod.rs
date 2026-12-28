@@ -39,6 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use store::{Charge, Row, State};
 
+mod reminders;
+mod renew;
 pub(in crate::dashboard) mod routes;
 pub(in crate::dashboard) mod store;
 #[cfg(test)]
@@ -84,21 +86,7 @@ fn sha256_hex(text: &str) -> String {
         })
 }
 
-/// A deterministic dispatch id for an approval card, derived from the proposal
-/// row id, so `CollaborationStore::create` dedupes a second create (foreground,
-/// sweep, or the unbound flow) to the SAME card instead of making a new one.
-/// Linking that one card is then idempotent by construction. The row id itself
-/// carries the proposal identity (participant + the caller's dispatch id for a
-/// retried proposal reuse the same row id via `insert_deduped`).
-fn card_dispatch_id(row_id: &str) -> String {
-    let digest = Sha256::digest(format!("tend:external-approval-card:{row_id}").as_bytes());
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_random_bytes(bytes)
-        .into_uuid()
-        .hyphenated()
-        .to_string()
-}
+use super::card_dispatch_id;
 
 /// Build the approval-card request from a row's FROZEN body (rendered once at
 /// insert). `None` for a row that needs no approval (`card_body` is `None`). The
@@ -653,6 +641,8 @@ fn different_request(id: &str) -> SendFailure {
     ))
 }
 
+const ENGAGEMENT_CLOSED: &str = "the engagement is revoked or expired";
+
 /// The note of a row whose card closed unanswered, on an engagement that ended.
 const CARD_CLOSED_WITH_ENGAGEMENT: &str =
     "the approval card closed without a decision; the engagement has ended";
@@ -915,7 +905,7 @@ impl Relay {
             })
             .map_err(|error| match error {
                 super::external::EngagementError::Closed => {
-                    SendFailure::Refused("the engagement is revoked or expired".to_owned())
+                    SendFailure::Refused(ENGAGEMENT_CLOSED.to_owned())
                 }
                 super::external::EngagementError::ActionNotAllowed => {
                     SendFailure::Refused(format!(
@@ -3425,10 +3415,14 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
         return json!({ "count": 0 });
     };
     let console = relay_console();
+    let mut warnings = None;
     let (mut pending, mut questions, mut results) = (Vec::new(), Vec::new(), Vec::new());
     for row in rows.iter().rev() {
         match (row.state, &row.payload) {
             (State::AwaitingApproval, payload) if row.approval_request_id.is_some() => {
+                let warnings = warnings.get_or_insert_with(|| {
+                    reminders::warnings(state.external.engagements(), now_unix())
+                });
                 let summary = match payload {
                     Payload::Assignment { objective, .. } => line(objective, 120),
                     Payload::Answer { body, .. } => line(body, 120),
@@ -3437,6 +3431,7 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
                 pending.push(json!({
                     "id": row.id, "kind": payload.kind(), "recipient": row.participant_name,
                     "approval_request_id": row.approval_request_id, "summary": summary,
+                    "expiry_warning": warnings.get(&row.engagement_id),
                     "at": row.created_at,
                 }));
             }
@@ -3456,7 +3451,7 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
                 }
                 if let Some(reply) = &request.reply {
                     results.push(json!({
-                        "id": id, "recipient": row.participant_name, "status": reply.status,
+                        "id": id, "row_id": row.id, "recipient": row.participant_name, "status": reply.status,
                         "objective": line(objective, 120), "summary": line(&reply.body, 160),
                         "untrusted": true, "at": reply.at.unix_timestamp(),
                     }));
@@ -3474,6 +3469,7 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
             _ => {}
         }
     }
+    reminders::prioritize(&mut pending);
     pending.truncate(MAX);
     questions.truncate(MAX);
     results.truncate(MAX);

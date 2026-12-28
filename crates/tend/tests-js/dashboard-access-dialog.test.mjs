@@ -46,6 +46,7 @@ async function open(t, external) {
   let dialog;
   const globals = {
     document: { createElement: (tag) => new Element(tag), body: { append: (node) => { dialog = node; } } },
+    window: { confirm: external.confirm },
     navigator: { languages: ["en"], language: "en" },
     Option: class extends Element {
       constructor(text, value) {
@@ -68,7 +69,7 @@ async function open(t, external) {
     "/api/devices": { devices: [] },
     "/api/works": { works: [] },
     "/api/external/participants": { participants: [{ id: "external_dots", name: "dots", kind: "agent", client: "c1", created_at: 40, standing_text: external.standing_text ?? null }], ...external.top },
-    "/api/external/outbound": { outbound: external.outbound || [] },
+    "/api/external/outbound": { outbound: external.outbound === undefined ? [] : external.outbound },
     "/api/external/engagements": external.engagements ?? { engagements: [engagement()] },
   };
   openAccessManager(async (path, { method, body }) => {
@@ -88,6 +89,7 @@ async function open(t, external) {
   return {
     calls,
     list,
+    refresh: dialog.querySelector(".access-external-refresh"),
     message: dialog.querySelector(".share-message"),
     form: dialog.querySelector(".access-standing-text"),
     button: (text) => list.all("button").find((button) => button.textContent === text),
@@ -125,6 +127,8 @@ test("the signed-in owner turns text-only questions without asking on from the p
 test("one press turns it off, with the dashboard token too, which cannot turn it on", async (t) => {
   const { list, message, button, calls } = await open(t, { standing_text: on, top: { can_enable_standing_text: false } });
   assert.match(list.textContent, /3 of 10 used in the last 24 hours/);
+  assert.ok(list.textContent.includes(said.remaining(7)));
+  assert.ok(list.textContent.includes(said.scope));
   assert.equal(button(said.turnOn), undefined);
   assert.equal(button(said.change), undefined);
   assert.ok(list.textContent.includes(said.signIn));
@@ -176,4 +180,56 @@ test("engagements that cannot be read leave the participants listed", async (t) 
   const { list, message } = await open(t, { engagements: "unreadable" });
   assert.equal(message.textContent, "");
   assert.match(list.textContent, /^dots/);
+});
+
+test("lowering the shared limit below recent usage shows exhaustion and keeps the off switch", async (t) => {
+  const { list, button } = await open(t, { standing_text: { ...on, daily_limit: 2 } });
+  assert.equal(list.textContent.match(/limit is used up/g)?.length, 1);
+  assert.ok(!list.textContent.includes(said.remaining(-1)));
+  assert.ok(button(said.turnOff));
+});
+
+const expired = {
+  participant_id: "external_dots", engagement_id: "old", workspace_id: "ws", work_id: "w1",
+  id: "a/b", state: "expired", renewable: true, payload: { type: "assignment", objective: "Evaluate idea" },
+};
+
+test("renewing an expired assignment asks again even with automatic sending enabled", async (t) => {
+  let accept = false;
+  const { list, button, calls, message } = await open(t, {
+    engagements: { engagements: [] }, standing_text: on,
+    outbound: [expired, { ...expired, renewable: false }, { ...expired, participant_id: "other" }],
+    confirm: (text) => {
+      assert.equal(text, words.externalRenewConfirm("dots", "ws/w1", "Evaluate idea"));
+      return accept;
+    },
+    reply: { state: "awaiting_approval", approval_request_id: "new" },
+  });
+  assert.ok(list.textContent.includes(words.externalRenewal("ws/w1", "Evaluate idea")));
+  assert.equal(list.all("button").filter((b) => b.textContent === words.externalRenew).length, 1);
+  const renew = button(words.externalRenew);
+  await renew.click();
+  assert.ok(!calls.some((call) => call.startsWith("POST")));
+  accept = true;
+  await renew.click();
+  assert.deepEqual(calls.filter((call) => call.startsWith("POST")), ["POST /api/external/outbound/a%2Fb/renew"]);
+  assert.equal(calls.filter((call) => call === "GET /api/external/outbound").length, 2);
+  assert.equal(message.textContent, words.externalAskResults.awaiting_approval);
+});
+
+test("a refused renewal stays retryable and does not claim the request was sent", async (t) => {
+  const { button, message } = await open(t, { outbound: [expired], confirm: () => true, refuse: "revoked" });
+  const renew = button(words.externalRenew);
+  await renew.click();
+  assert.equal(message.textContent, "revoked");
+  assert.equal(renew.disabled, false);
+});
+
+test("when outbound status is unavailable, refresh retries without writing", async (t) => {
+  const { list, button, refresh, calls } = await open(t, { outbound: null });
+  assert.ok(list.textContent.includes(words.externalOutboundUnavailable));
+  assert.equal(button(words.externalRenew), undefined);
+  await refresh.click();
+  assert.equal(calls.filter((call) => call === "GET /api/external/outbound").length, 2);
+  assert.ok(!calls.some((call) => call.startsWith("POST")));
 });

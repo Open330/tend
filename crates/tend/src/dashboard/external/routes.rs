@@ -46,7 +46,7 @@ async fn no_store(mut response: Response) -> Response {
     response
 }
 
-async fn audit(state: &AppState, entry: serde_json::Value) {
+pub(in crate::dashboard) async fn audit(state: &AppState, entry: serde_json::Value) {
     let mut entry = entry;
     entry["at"] = json!(time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -56,7 +56,7 @@ async fn audit(state: &AppState, entry: serde_json::Value) {
 
 /// Who is acting: the token or the signed-in operator. Mirrors the device
 /// admin routes' `approved_by`, reduced to the label this module records.
-fn created_by(state: &AppState, headers: &HeaderMap) -> String {
+pub(in crate::dashboard) fn created_by(state: &AppState, headers: &HeaderMap) -> String {
     match crate::dashboard::operator::authenticate(
         state.config.token.as_deref(),
         &state.operator,

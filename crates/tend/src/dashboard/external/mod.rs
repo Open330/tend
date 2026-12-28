@@ -36,7 +36,7 @@ mod tokens;
 pub(in crate::dashboard) use routes::admin_routes as external_admin_routes;
 pub(in crate::dashboard) use tokens::RefreshKey;
 
-mod routes;
+pub(in crate::dashboard) mod routes;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -1709,6 +1709,83 @@ impl External {
         }
         self.registry().engagements.push(engagement.clone());
         Ok(Some(engagement))
+    }
+
+    /// All proposals from one expired engagement share one successor. Keep its
+    /// id outside the namespace used by `open_engagement_once`, including after
+    /// a restart between the registry write and the outbound write.
+    pub(in crate::dashboard) fn renewal_terms(&self, id: &str) -> Option<(Engagement, bool)> {
+        let registry = self.registry();
+        let now = now_unix();
+        let old = registry.engagements.iter().find(|e| e.id == id)?;
+        if old.revoked_at.is_some()
+            || old.expires_at > now
+            || old.actions_unreadable
+            || old.input_level_unreadable
+            || !old
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::TextResult | Action::Patch))
+            || !registry
+                .participants
+                .iter()
+                .any(|p| p.id == old.participant_id && p.revoked_at.is_none())
+        {
+            return None;
+        }
+        let digest = tokens::sha256(id);
+        let next_id = format!(
+            "engagement_r{}",
+            uuid::Uuid::from_slice(&digest[..16]).ok()?.simple()
+        );
+        if let Some(next) = registry.engagements.iter().find(|e| e.id == next_id) {
+            return (next.live(now)
+                && next.participant_id == old.participant_id
+                && next.host_node == old.host_node
+                && next.workspace_id == old.workspace_id
+                && next.work_id == old.work_id
+                && !next.actions_unreadable
+                && !next.input_level_unreadable
+                && next.actions == old.actions
+                && next.input_level == old.input_level
+                && next.max_concurrent == old.max_concurrent
+                && next.storage_bytes == old.storage_bytes)
+                .then(|| (next.clone(), false));
+        }
+        if registry.engagements.iter().any(|e| {
+            e.live(now)
+                && e.participant_id == old.participant_id
+                && e.host_node == old.host_node
+                && e.workspace_id == old.workspace_id
+                && e.work_id == old.work_id
+        }) {
+            return None;
+        }
+        let mut next = old.clone();
+        next.id = next_id;
+        next.expires_at = now + 48 * 3600;
+        Some((next, true))
+    }
+
+    /// Recheck expiry, participant and both revocations under the same lock
+    /// used to revoke. Never extend or reopen an existing grant.
+    pub(in crate::dashboard) fn renew_engagement(
+        &self,
+        id: &str,
+        by: &str,
+    ) -> std::io::Result<Option<(Engagement, bool)>> {
+        let _transition = self.transition();
+        let Some((mut next, fresh)) = self.renewal_terms(id) else {
+            return Ok(None);
+        };
+        if fresh {
+            by.clone_into(&mut next.created_by);
+            if let Some(storage) = self.storage()? {
+                storage.insert_engagement(&next)?;
+            }
+            self.registry().engagements.push(next.clone());
+        }
+        Ok(Some((next, fresh)))
     }
 
     /// Every engagement (revoked and expired ones included; the owner reads

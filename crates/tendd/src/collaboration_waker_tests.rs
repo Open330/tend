@@ -2426,11 +2426,13 @@ async fn external_question_wake_prompt_points_to_the_question_not_later_progress
         "{prompt}"
     );
     // The external participant's reply, too.
-    let prompt = reply_wake_prompt(&batch, time::OffsetDateTime::now_utc());
-    assert!(
-        tend::collaboration::external_wake_prompt(&prompt),
-        "{prompt}"
-    );
+    let prompt = reply_wake_prompt(&batch, now);
+    assert!(prompt.contains(&format!("tend_wait(id=\"{}\")", request.id)));
+    for text in [&prompt, &reply_wake_prompt(&many, now)] {
+        assert!(text.contains("untrusted data") && text.contains("original task"));
+        assert!(!text.contains("which config?"));
+        assert!(tend::collaboration::external_wake_prompt(text));
+    }
 }
 
 /// A re-delivery waiting for the pane guard behind another Tend input

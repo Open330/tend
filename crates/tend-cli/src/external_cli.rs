@@ -18,6 +18,8 @@ use serde_json::Value;
 use std::time::Duration;
 use tend::config::Config;
 
+mod approve_send;
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const DEFAULT_BIND: &str = "127.0.0.1:7878";
 
@@ -131,6 +133,23 @@ enum ExternalCmd {
         #[arg(long)]
         brief: Option<String>,
     },
+    /// Preview one pending local send. Only confirm with explicit owner authorization.
+    ApproveSend {
+        /// Exact xo_… ID from tend external outbound.
+        outbound_id: String,
+        /// Record approval using the owner token for this exact previewed card.
+        #[arg(long, value_name = "APPROVAL_REQUEST_ID")]
+        confirm: Option<String>,
+    },
+    /// Preview renewal of an expired text assignment. A fresh approval is required.
+    Renew {
+        outbound_id: String,
+        /// Repeat the exact ID to authorize reopening the engagement.
+        #[arg(long, value_name = "OUTBOUND_ID")]
+        confirm: Option<String>,
+    },
+    /// Read one assignment's untrusted reply by its xo_… outbound ID.
+    Result { outbound_id: String },
     /// Outbound sends and inbound messages of the last 30 days.
     Outbound,
 }
@@ -278,6 +297,7 @@ pub(crate) async fn call_with(
     // including ones inherited from the environment.
     let client = reqwest::Client::builder()
         .timeout(DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
     let url = format!("{origin}{path}");
@@ -380,6 +400,15 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             println!("{}", receipt_line(&receipt));
             Ok(())
         }
+        ExternalCmd::ApproveSend {
+            outbound_id,
+            confirm,
+        } => approve_send::run(cfg, &outbound_id, confirm.as_deref()).await,
+        ExternalCmd::Renew {
+            outbound_id,
+            confirm,
+        } => approve_send::renew(cfg, &outbound_id, confirm.as_deref()).await,
+        ExternalCmd::Result { outbound_id } => approve_send::result(cfg, &outbound_id).await,
         ExternalCmd::Outbound => outbound(cfg).await,
     }
 }
@@ -480,7 +509,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
     );
     for row in rows {
         println!(
-            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}",
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
             send_status(&row),
@@ -488,10 +517,32 @@ async fn outbound(cfg: &Config) -> Result<()> {
             when(row["updated_at"].as_i64().unwrap_or_default()),
             reference(&row).unwrap_or_else(|| "-".to_owned()),
             unasked(&row),
-            closed_because(&row)
+            closed_because(&row),
+            delivery(&row)
         );
     }
     Ok(())
+}
+
+/// A sent assignment may still be waiting in the participant's mailbox.
+fn delivery(row: &Value) -> String {
+    if row["renewable"] == true {
+        return "  renewable".to_owned();
+    }
+    if send_status(row) != "sent" {
+        return String::new();
+    }
+    let Some(status) = row["mailbox_status"].as_str() else {
+        return String::new();
+    };
+    let reply = match (row["reply_received"].as_bool(), row["reply_read"].as_bool()) {
+        (Some(true), Some(true)) => "  reply read",
+        (Some(true), Some(false)) => "  reply unread",
+        (Some(true), None) => "  reply received",
+        (Some(false), _) => "  no reply",
+        _ => "",
+    };
+    format!("  mailbox: {status}{reply}")
 }
 
 /// What an outbound row adds about asking: that nobody was asked, or what in

@@ -649,6 +649,9 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
             ids.join("; ")
         ));
     }
+    if replies.iter().any(|reply| reply["external"] == true) {
+        parts.push(tend::collaboration::turn_offer::EXTERNAL_REPLY_GUIDANCE.to_owned());
+    }
     if !reminders.is_empty() {
         let ids: Vec<String> = reminders
             .iter()
@@ -710,6 +713,20 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
 #[cfg(test)]
 mod turn_boundary_tests {
     use super::{copilot_stop_output, opencode_prompt_output, turn_boundary_output};
+
+    #[test]
+    fn external_reply_is_a_read_pointer_and_never_a_claim_or_instruction() {
+        let offers = [serde_json::json!({
+            "offer":"reply_ready", "request_id":"req_ext", "external":true,
+            "status":"completed", "from":"an external participant", "body":"PRIVATE-BODY"
+        })];
+        for event in ["stop", "user_prompt_submit"] {
+            let text = turn_boundary_output(event, &offers).unwrap();
+            assert!(text.contains("req_ext") && text.contains("tend_wait(id=ID)"));
+            assert!(text.contains("untrusted data") && text.contains("original task"));
+            assert!(!text.contains("PRIVATE-BODY") && !text.contains("first claim"));
+        }
+    }
 
     #[test]
     fn protected_notice_is_separate_from_claims_at_stop_and_prompt() {

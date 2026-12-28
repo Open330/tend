@@ -547,6 +547,24 @@ test("an approval of what would leave the Fleet leads Your turn, once, whatever 
   assert.equal(lane.external.count, 1);
 });
 
+test("expiry warnings follow the existing approval on refresh, earliest deadline first", () => {
+  const ask = (id) => ({ type: "decision", id, authority: id, host: "local", local: true,
+    entry: { kind: "human_request", request_id: id, body: id, action: "approval" } });
+  const pending = [
+    { id: "xo_1", approval_request_id: "a1", expiry_warning: { expires_at: 8000, within_hours: 24 } },
+    { id: "xo_2", approval_request_id: "a2", expiry_warning: { expires_at: 5000, within_hours: 24 } },
+  ];
+  const host = { alias: "local", local: true, state: "online" };
+  const refresh = () => fromServerBoard({ hosts: [host], decision_hosts: [{ ...host, queue: { items: [] } }],
+    external: { pending }, lanes: { needs_you: { groups: [{ items: [ask("a1"), ask("a2")] }] } } }).lanes.needsYou;
+  assert.deepEqual(refresh().approvals.map((unit) => unit.id), ["a2", "a1"]);
+  pending[1].expiry_warning = { expires_at: 5000, within_hours: 1 };
+  const lane = refresh();
+  assert.deepEqual(lane.approvals.map((unit) => unit.expiryWarning.within_hours), [1, 24]);
+  assert.deepEqual(lane.external.pending, []);
+  assert.equal(lane.count, 2);
+});
+
 test("a card says an agent of it is in background, unless it needs you", () => {
   const unit = (lane, status) => ({ id: `${lane}-${status}`, lane, title: "Build", stages: [{ name: "claude", state: "done" }],
     agents: [{ kind: "claude_code", host: "h", local: true, state: "idle", status: { key: "status", status } }] });

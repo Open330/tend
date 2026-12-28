@@ -856,9 +856,13 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     if (lane === "needsYou") {
       // What would leave the Fleet waits only for the owner: first in the
       // lane, whatever its project or age. Still one card each in the count.
-      const asks = new Set(externalGroup(server?.external).pending.map((item) => item.approval_request_id).filter(Boolean));
+      const asks = new Map(externalGroup(server?.external).pending
+        .filter((item) => item.approval_request_id)
+        .map((item) => [item.approval_request_id, item.expiry_warning]));
       const leaving = (unit) => unit.type === "decision" && !unit.remote && asks.has(unit.id);
-      result[lane].approvals = visible.filter(leaving);
+      result[lane].approvals = visible.filter(leaving)
+        .map((unit) => ({ ...unit, expiryWarning: asks.get(unit.id) }))
+        .sort((a, b) => (a.expiryWarning?.expires_at ?? Infinity) - (b.expiryWarning?.expires_at ?? Infinity));
       if (result[lane].approvals.length) {
         folds.older = folds.older.filter((unit) => !leaving(unit));
         result[lane].older = folds.older;
