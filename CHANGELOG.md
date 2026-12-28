@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An assistant's `start_work` no longer makes a second session for the same request. The new session takes a moment to show, so the request sent again with a new key, or by another app, started another one. For 10 minutes after a start in a folder it now answers with `recent_start` and starts nothing. Sessions in the project's worktrees are offered too. `new_session: true` still starts a separate one.
+
 ## [0.10.96] - 2026-12-28
 
 ### Fixed

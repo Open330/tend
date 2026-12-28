@@ -43,10 +43,17 @@ mailbox가 session이 쉬고 있을 때 전달합니다. 질문에 답하는 것
 - **홈 폴더는 직접 골라야 합니다.** `project`가 홈 폴더 자체이면(`/Users/<이름>`,
   `/home/<이름>`, `/root`, `C:\Users\<이름>` 등) 400으로 거부됩니다. 사람이 홈
   폴더 작업을 원한 경우에만 `confirm_home: true`를 붙입니다.
-- **이미 도는 session을 먼저 제안합니다.** 후속 지시가 켜져 있고 그 폴더에서
+- **이미 도는 session을 먼저 제안합니다.** 후속 지시가 켜져 있고 그 폴더나 그 안의
+  worktree(`.claude/worktrees/`, `.worktrees/`. 응답의 `folder`에 경로가 옵니다)에서
   `send_followup`으로 닿을 수 있는 session이 이미 돌고 있으면, `start_work`는
   아무것도 시작하지 않고 409와 `existing_sessions`를 돌려줍니다. `send_followup`으로
   이어 가거나, 사람이 별도 session을 원하면 `new_session: true`로 다시 보냅니다.
+- **방금 시작한 작업도 확인합니다.** 연결된 앱이나 폰이 어떤 폴더에서 작업을 시작하면
+  10분 동안 `start_work`는 그 폴더에 새로 시작하지 않고 409와 `recent_start`(`work`,
+  `seconds_ago`)를 돌려줍니다. 새 session이 `list_hosts`에 아직 보이지 않을 수 있기
+  때문입니다. 응답을 못 받아 새 키로 다시 보내거나 두 앱이 같은 요청을 전달해도 session이
+  둘 생기지 않습니다. 별도 session을 원하면 `new_session: true`를 붙입니다. `tendd`를 다시
+  시작하면 이 기록은 사라집니다.
 
 같은 `idempotency_key`로 다시 보내면 위 검사 없이 처음 결과를 돌려줍니다. 폰 앱의
 작업 시작 화면은 처음 12개 폴더를 보여 주고, 나머지는 이름으로 찾습니다.

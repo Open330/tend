@@ -40,7 +40,7 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`, and `followup`: whether `send_followup` can reach it, or why not), for `capture_agent` and `send_followup` |
 | `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept; `followup` as in `list_hosts` |
 | `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12 per answer, with `projects_total` and `projects_truncated` when the host has more) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; `query` finds folders by name among all of them; names and folders are never shortened. See [Choosing the folder](#choosing-the-folder) |
-| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines`, `valid_projects` and `similar_projects`. The home folder needs `confirm_home`; a folder where a session already runs answers 409 with `existing_sessions` unless `new_session`. See [Choosing the folder](#choosing-the-folder) |
+| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines`, `valid_projects` and `similar_projects`. The home folder needs `confirm_home`; a folder where a session already runs, or where work was just started, answers 409 with `existing_sessions` or `recent_start` unless `new_session`. See [Choosing the folder](#choosing-the-folder) |
 | `send_followup` | `POST /api/device/followup` | more work for one existing session (`host`, `session_id` from `list_hosts`, `text`, `idempotency_key` UUID); answers `delivered`, `accepted` (queued) or `failed`. Listed only with `allow_session_followup`; see [Follow-ups](#follow-ups) |
 | `get_followup` | `GET /api/device/followup/{id}` | a follow-up's state now, by the `id` `send_followup` returned |
 
@@ -138,17 +138,26 @@ folder's session. Now:
   `C:\Users\<name>`) is refused (400) unless `confirm_home: true`, which a
   client passes only when the person asked for work there.
 - **A running session comes first.** When follow-ups are on and a session
-  that `send_followup` can reach already runs in that folder on that host,
+  that `send_followup` can reach already runs in that folder on that host, or
+  in one of its worktrees (`.claude/worktrees/`, `.worktrees/`; named as
+  `folder`),
   `start_work` answers 409 with `existing_sessions` (`session_id`, `kind`,
   `state`, `title`, `followup`, at most 5) and starts nothing: continue one
   with `send_followup`, or retry with `new_session: true` when the person
   wants a separate session. With follow-ups off, a start is never refused
   for a session the client could not continue.
+- **Work just started counts too.** For 10 minutes after any paired app or
+  phone starts work in a folder, `start_work` answers 409 with `recent_start`
+  (`work`, `seconds_ago`) instead of starting more there: the new session may
+  not show in `list_hosts` yet. This keeps a lost answer retried under a new
+  key, or two apps passing on the same request, from making two sessions.
+  `new_session: true` starts a separate one. A restart of `tendd` forgets
+  these starts.
 
-Both checks are the remote MCP endpoint's; the person picks from the phone
+These checks are the remote MCP endpoint's; the person picks from the phone
 app's own start form, which lists the first 12 folders and finds the others
 by name (**Find another folder**). A retry with an `idempotency_key` already
-used returns the first start's outcome without either check.
+used returns the first start's outcome without any of them.
 
 ## Follow-ups
 
