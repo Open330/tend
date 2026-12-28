@@ -798,6 +798,20 @@ fn append_cmux_hook_panes(
     }
 }
 
+/// The agent of `pane`, one of `panes`, by the join
+/// [`TopologySnapshot::build`] makes: one agent at most, never one that may
+/// belong to another server's pane of the same id.
+#[must_use]
+pub fn agent_in_pane<'a>(
+    host: HostKind,
+    pane: &PaneInfo,
+    panes: &[(HostKind, PaneInfo)],
+    agents: &'a [Agent],
+) -> Option<&'a Agent> {
+    let counts = pane_candidate_counts(&fold_session_groups(panes.to_vec()));
+    matching_agent(host, pane, agents, &HashSet::new(), &counts).map(|index| &agents[index])
+}
+
 fn matching_agent(
     host: HostKind,
     pane: &PaneInfo,

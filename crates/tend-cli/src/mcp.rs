@@ -1914,6 +1914,23 @@ async fn call_tool_inner(
                 Ok(target) => target,
                 Err(error) => return Ok(error_result(&format!("fleet capture failed: {error}"))),
             };
+            if args.get("include_capture") == Some(&json!(false)) {
+                return Ok(match client.fleet_snapshot(None).await {
+                    Ok(snapshot) => {
+                        match crate::mcp_output::fleet_pane_view(&snapshot, host, &target) {
+                            Some(view) => json_result(&view),
+                            None => error_result(&format!(
+                                "pane '{pane}' left host '{host}' while it was being read: try again"
+                            )),
+                        }
+                    }
+                    Err(error) => error_result(&format!("fleet status failed: {error}")),
+                });
+            }
+            let max_lines = args
+                .get("max_capture_lines")
+                .and_then(Value::as_u64)
+                .map(|lines| lines.clamp(1, 400) as usize);
             Ok(
                 match client
                     .fleet_execute(
@@ -1926,7 +1943,10 @@ async fn call_tool_inner(
                     .await
                 {
                     Ok(result) => match result.capture {
-                        Some(capture) => text_result(&capture),
+                        Some(capture) => text_result(&match max_lines {
+                            Some(lines) => newest_lines(&capture, lines),
+                            None => capture,
+                        }),
                         None => error_result("fleet capture returned no pane contents"),
                     },
                     Err(error) => error_result(&format!("fleet capture failed: {error}")),

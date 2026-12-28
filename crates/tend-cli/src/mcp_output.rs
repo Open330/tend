@@ -82,6 +82,34 @@ fn current_attention(agent: &tend::Agent) -> Option<String> {
     .map(|s| crate::truncate_cell(s, 160))
 }
 
+fn fleet_agent_row(agent: &tend::Agent) -> Value {
+    json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
+        "agent_session_id":agent.session_id,"state":agent.state,
+        "rate_limit_scope":agent.rate_limit_scope,"rate_limit_source":agent.rate_limit_source,
+        "rate_limited_until":agent.rate_limited_until.and_then(timestamp),
+        "attention":current_attention(agent)})
+}
+
+/// One pane of a Fleet host and its agent, from the published list: no
+/// screen is read. `None` when this list no longer has the pane.
+pub fn fleet_pane_view(
+    snapshot: &tend::fleet::FleetSnapshot,
+    alias: &str,
+    key: &tend::PaneKey,
+) -> Option<Value> {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
+    let remote = host.remote.as_ref()?;
+    let panes = crate::fleet_cli::panes_by_kind(remote);
+    let (kind, pane) = panes
+        .iter()
+        .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
+    // One that ended is not the pane's agent, as in `fleet_view`.
+    let agent = tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents)
+        .filter(|agent| agent.state != tend::AgentState::Stopped);
+    Some(json!({"host":alias,"host_state":host.state,"pane_key":key,
+        "observed_at":timestamp(remote.observed_at),"agent":agent.map(fleet_agent_row)}))
+}
+
 pub fn fleet_view(snapshot: &tend::fleet::FleetSnapshot, full: bool) -> Value {
     if full {
         return json!(snapshot);
@@ -91,13 +119,7 @@ pub fn fleet_view(snapshot: &tend::fleet::FleetSnapshot, full: bool) -> Value {
             .filter(|agent| agent.state != tend::AgentState::Stopped).collect();
         active.sort_by(|a,b| (&a.pane, &a.session_id).cmp(&(&b.pane, &b.session_id)));
         let count = active.len();
-        let agents: Vec<_> = active.into_iter().take(MAX_FLEET_AGENTS).map(|agent| {
-            json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
-                "agent_session_id":agent.session_id,"state":agent.state,
-                "rate_limit_scope":agent.rate_limit_scope,"rate_limit_source":agent.rate_limit_source,
-                "rate_limited_until":agent.rate_limited_until.and_then(timestamp),
-                "attention":current_attention(agent)})
-        }).collect();
+        let agents: Vec<_> = active.into_iter().take(MAX_FLEET_AGENTS).map(fleet_agent_row).collect();
         json!({"alias":host.alias,"local":host.local,"node_id":host.node_id,
             "labels":host.labels,"capabilities":host.capabilities,"mode":host.mode,"state":host.state,
             "tend_version":host.tend_version,"daemon_generation":host.daemon_generation,"latency_ms":host.latency_ms,
@@ -150,6 +172,52 @@ pub async fn require_reply_wake_withdraw(client: &Client, ids: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fleet_pane_read_without_its_screen_names_its_own_agent_only() {
+        let agent = |id: &str, socket: Option<&str>, state| {
+            let mut agent = crate::tests::agent(id, Some("%1"), state, "a prompt");
+            agent.tmux_socket = socket.map(Into::into);
+            agent
+        };
+        let mut host = crate::fleet_watch::tests::host();
+        let remote = host.remote.as_mut().unwrap();
+        let key = tend::PaneKey::from_pane(tend::HostKind::Tmux, &remote.panes[0]);
+        let mut elsewhere = remote.panes[0].clone();
+        elsewhere.socket = Some("work".into());
+        remote.panes.push(elsewhere);
+        remote.agents = vec![
+            agent("before", Some("default"), tend::AgentState::Stopped),
+            agent("mine", Some("default"), tend::AgentState::Working),
+            agent("other", Some("work"), tend::AgentState::Working),
+            agent("either", None, tend::AgentState::Working),
+        ];
+        let mut snapshot = tend::fleet::FleetSnapshot {
+            generated_at: time::OffsetDateTime::now_utc(),
+            hosts: vec![host],
+        };
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert_eq!(view["agent"]["agent_session_id"], "mine", "{view}");
+        assert_eq!(view["host_state"], "online");
+        assert!(view.get("capture").is_none());
+
+        // It ended, and its shell is still open.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.agents.retain(|agent| agent.session_id != "mine");
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert!(view["agent"].is_null(), "{view}");
+
+        // An agent that did not say which server it is on may be the other's.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.agents.retain(|agent| agent.session_id == "either");
+        let view = fleet_pane_view(&snapshot, "dev", &key).unwrap();
+        assert!(view["agent"].is_null(), "{view}");
+
+        // The id was taken by a pane of another window since it was looked up.
+        let remote = snapshot.hosts[0].remote.as_mut().unwrap();
+        remote.panes[0].window_id = "@7".into();
+        assert!(fleet_pane_view(&snapshot, "dev", &key).is_none());
+    }
 
     #[tokio::test]
     async fn history_bounds_and_capability_are_enforced_over_ipc() {
