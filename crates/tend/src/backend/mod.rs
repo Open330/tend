@@ -128,30 +128,6 @@ impl PaneObservation {
             }
     }
 
-    /// These rows, and those of `held` (an earlier list, any host's) that are
-    /// missing only because their server did not answer this time. Only where
-    /// the backend names that server: one that is merely never complete would
-    /// keep closed panes for good.
-    #[must_use]
-    pub fn rows_keeping(self, kind: HostKind, held: &[PaneInfo]) -> Vec<PaneInfo> {
-        let kept = held
-            .iter()
-            .filter(|old| {
-                !self.unanswered.is_empty()
-                    && pane_id_host_kind(&old.pane_id) == Some(kind)
-                    && self.may_hide(&old.pane_id, old.socket.as_deref())
-                    && !self
-                        .panes
-                        .iter()
-                        .any(|now| now.pane_id == old.pane_id && now.socket == old.socket)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut rows = self.panes;
-        rows.extend(kept);
-        rows
-    }
-
     pub fn complete(panes: Vec<PaneInfo>) -> Self {
         Self {
             panes,
