@@ -185,9 +185,18 @@ export function assignmentLines(rows, engagementId, words, limit = 3) {
     .slice(0, limit)
     .map((row) => {
       const status = sendStatus(row);
-      // Sent without asking, or why the text check asked: said on the
-      // request itself.
-      if (status === "sent" && row.unasked) return words.externalAssignment(row.payload.objective, words.externalUnasked);
+      if (status === "sent") {
+        // Delivery, the participant's progress and the sender reading a
+        // reply are separate events. Older hosts only report delivery.
+        const stages = [row.unasked ? words.externalUnasked : words.externalSendStates.sent];
+        if (Object.hasOwn(words.externalMailbox, row.mailbox_status)) stages.push(words.externalMailbox[row.mailbox_status]);
+        if (row.reply_received === true) {
+          stages.push(words.externalReplyReceived);
+          if (row.reply_read === true) stages.push(words.externalReplyRead);
+          if (row.reply_read === false) stages.push(words.externalReplyUnread);
+        }
+        return words.externalAssignment(row.payload.objective, stages.join(" · "));
+      }
       // A refused or closed request says why, in the server's words.
       const why = status === "awaiting_approval" ? askReason(row.ask_findings, words)
         : ["refused", "expired"].includes(status) ? row.note : null;
@@ -378,7 +387,10 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <div class="access-devices"></div>
     </section>
     <section class="access-external-section" hidden>
-    <h3>${words.externalTitle}</h3>
+    <div class="share-row">
+      <h3>${words.externalTitle}</h3>
+      <button type="button" class="access-external-refresh">${words.refresh}</button>
+    </div>
     <p>${words.externalHelp}</p>
     <div class="access-external"></div>
     <form class="access-open-engagement" hidden>
@@ -402,6 +414,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     </form>
     <form class="access-standing-text" hidden>
       <h4 class="access-standing-to"></h4>
+      <p>${words.externalStanding.scope}</p>
       <p>${words.externalStanding.covers}</p>
       <p>${words.externalStanding.check}</p>
       <p>${words.externalStanding.limits}</p>
@@ -485,6 +498,18 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const externals = pairing && !showConnection;
   const externalSection = dialog.querySelector(".access-external-section");
   const externalList = dialog.querySelector(".access-external");
+  const refreshExternal = dialog.querySelector(".access-external-refresh");
+  refreshExternal.addEventListener("click", async () => {
+    refreshExternal.disabled = true;
+    message.textContent = "";
+    try {
+      await refresh();
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      refreshExternal.disabled = false;
+    }
+  });
   const linkForm = dialog.querySelector(".access-link-external");
   const openForm = dialog.querySelector(".access-open-engagement");
   const askForm = dialog.querySelector(".access-assign-external");
@@ -807,6 +832,12 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       line.append(end);
     }
     box.append(line);
+    if (state.on) {
+      const { daily_limit, used_24h } = participant.standingText;
+      const remaining = daily_limit - used_24h;
+      if (remaining > 0) box.append(note(said.remaining(remaining)));
+      box.append(note(said.scope));
+    }
     if (setting === participant.id) box.append(standingForm);
     return box;
   }
@@ -857,6 +888,33 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     return [traces];
   }
 
+  // Expired engagements are absent from the open list. Only the host can
+  // decide whether an unsent assignment can be proposed again.
+  function renewalRow(participant, assignment) {
+    const task = `${assignment.workspace_id}/${assignment.work_id}`;
+    const objective = assignment.payload.objective;
+    const line = document.createElement("li");
+    line.className = "access-renewal";
+    line.append(note(words.externalRenewal(task, objective)));
+    const renew = document.createElement("button");
+    renew.type = "button";
+    renew.textContent = words.externalRenew;
+    renew.addEventListener("click", async () => {
+      if (!window.confirm(words.externalRenewConfirm(participant.name, task, objective))) return;
+      renew.disabled = true;
+      try {
+        const receipt = await request(`/api/external/outbound/${encodeURIComponent(assignment.id)}/renew`, { method: "POST" });
+        await refresh();
+        message.textContent = words.externalAskResults[sendStatus(receipt)];
+      } catch (error) {
+        message.textContent = error.message;
+        renew.disabled = false;
+      }
+    });
+    line.append(renew);
+    return line;
+  }
+
   function renderExternal(participantData, engagementData, devices, outbound, works) {
     const participants = participantData?.participants;
     externalList.replaceChildren();
@@ -870,6 +928,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
     const rows = externalParticipantRows(participants, engagementData?.engagements ?? null, devices);
     if (!rows.length) externalList.append(note(words.externalNone));
+    else if (!outbound) externalList.append(note(words.externalOutboundUnavailable));
     for (const participant of rows) {
       const details = [
         participant.name,
@@ -914,6 +973,13 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
         }
         list.append(line);
       });
+      if (participant.state === "live") {
+        for (const assignment of outbound || []) {
+          if (assignment.participant_id === participant.id && assignment.payload?.type === "assignment" && assignment.renewable === true) {
+            list.append(renewalRow(participant, assignment));
+          }
+        }
+      }
       externalList.append(list);
     }
     externalList.append(...renderTraces(outbound));

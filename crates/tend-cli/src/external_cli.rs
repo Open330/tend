@@ -16,7 +16,13 @@
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::time::Duration;
-use tend::config::Config;
+use tend::{
+    adapters::proc_ancestry::{caller_in_ancestry, Caller},
+    config::Config,
+    ipc::Client,
+};
+
+mod approve_send;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 const DEFAULT_BIND: &str = "127.0.0.1:7878";
@@ -131,6 +137,23 @@ enum ExternalCmd {
         #[arg(long)]
         brief: Option<String>,
     },
+    /// Preview one pending local send. Confirm from your own local terminal.
+    ApproveSend {
+        /// Exact xo_… ID from tend external outbound.
+        outbound_id: String,
+        /// Record approval using the owner token for this exact previewed card.
+        #[arg(long, value_name = "APPROVAL_REQUEST_ID")]
+        confirm: Option<String>,
+    },
+    /// Preview renewal of an expired text assignment. A fresh approval is required.
+    Renew {
+        outbound_id: String,
+        /// Repeat the exact ID to authorize reopening the engagement.
+        #[arg(long, value_name = "OUTBOUND_ID")]
+        confirm: Option<String>,
+    },
+    /// Read one assignment's untrusted reply by its xo_… outbound ID.
+    Result { outbound_id: String },
     /// Outbound sends and inbound messages of the last 30 days, on the local
     /// dashboard only.
     Outbound,
@@ -290,6 +313,7 @@ pub(crate) async fn call_with(
     // including ones inherited from the environment.
     let client = reqwest::Client::builder()
         .timeout(DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
     let url = format!("{origin}{path}");
@@ -324,7 +348,40 @@ fn when(unix: i64) -> String {
         .unwrap_or_else(|| unix.to_string())
 }
 
-pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path>) -> Result<()> {
+pub async fn run(args: Args, cfg: &Config, client: &Client) -> Result<()> {
+    run_with_caller(args, cfg, client, || caller_in_ancestry(std::process::id())).await
+}
+
+async fn run_with_caller(
+    args: Args,
+    cfg: &Config,
+    client: &Client,
+    caller: impl FnOnce() -> Option<Caller>,
+) -> Result<()> {
+    // --socket can point at a different daemon. Require the CLI's own
+    // ancestry too, then let tendd check the socket peer and tracked panes.
+    // Check before even previewing a card or reading an external reply.
+    if matches!(
+        args.action,
+        ExternalCmd::ApproveSend { .. } | ExternalCmd::Renew { .. } | ExternalCmd::Result { .. }
+    ) {
+        if caller() != Some(Caller::Person) {
+            bail!("only the person at a local terminal can do this. Use the dashboard");
+        }
+        let response = client
+            .call(&serde_json::json!({"protocol":tend::PROTOCOL_VERSION,"kind":"external_owner_check"}))
+            .await
+            .context("could not check the local caller with tendd; use the dashboard")?;
+        if response["ok"] != true || response["external_owner"] != true {
+            bail!(
+                "{}",
+                response["error"]
+                    .as_str()
+                    .unwrap_or("tendd did not verify a local person; use the dashboard")
+            );
+        }
+    }
+
     match args.action {
         ExternalCmd::List => list(cfg).await,
         ExternalCmd::Approve {
@@ -392,6 +449,15 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             println!("{}", receipt_line(&receipt));
             Ok(())
         }
+        ExternalCmd::ApproveSend {
+            outbound_id,
+            confirm,
+        } => approve_send::run(cfg, &outbound_id, confirm.as_deref()).await,
+        ExternalCmd::Renew {
+            outbound_id,
+            confirm,
+        } => approve_send::renew(cfg, &outbound_id, confirm.as_deref()).await,
+        ExternalCmd::Result { outbound_id } => approve_send::result(cfg, &outbound_id).await,
         ExternalCmd::Outbound => outbound(cfg).await,
         ExternalCmd::Status { outbound_id, json } => status(cfg, &outbound_id, json).await,
     }
@@ -496,7 +562,7 @@ async fn outbound(cfg: &Config) -> Result<()> {
     );
     for row in rows {
         println!(
-            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}",
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}{}{}{}",
             row["id"].as_str().unwrap_or("?"),
             row["payload"]["type"].as_str().unwrap_or("?"),
             send_status(&row),
@@ -504,10 +570,32 @@ async fn outbound(cfg: &Config) -> Result<()> {
             when(row["updated_at"].as_i64().unwrap_or_default()),
             reference(&row).unwrap_or_else(|| "-".to_owned()),
             unasked(&row),
-            closed_because(&row)
+            closed_because(&row),
+            delivery(&row)
         );
     }
     Ok(())
+}
+
+/// A sent assignment may still be waiting in the participant's mailbox.
+fn delivery(row: &Value) -> String {
+    if row["renewable"] == true && matches!(send_status(row), "expired" | "refused") {
+        return "  renewable".to_owned();
+    }
+    if send_status(row) != "sent" {
+        return String::new();
+    }
+    let Some(status) = row["mailbox_status"].as_str() else {
+        return String::new();
+    };
+    let reply = match (row["reply_received"].as_bool(), row["reply_read"].as_bool()) {
+        (Some(true), Some(true)) => "  reply read",
+        (Some(true), Some(false)) => "  reply unread",
+        (Some(true), None) => "  reply received",
+        (Some(false), _) => "  no reply",
+        _ => "",
+    };
+    format!("  mailbox: {status}{reply}")
 }
 
 /// What an outbound row adds about asking: that nobody was asked, or what in

@@ -237,3 +237,20 @@ test("the assignment help opens with the first-request rule, then tells repeated
   assert.doesNotMatch(ko, /내용이 새로운 요청은|그래도/);
   for (const said of [en, ko]) assert.doesNotMatch(said, /[:;]/);
 });
+
+test("mailbox progress and sender read status follow actual sends only", () => {
+  const row = { engagement_id: "e", payload: { type: "assignment", objective: "job" }, state: "sent", request_id: "r" };
+  for (const words of [stringsFor("en"), stringsFor("ko")]) {
+    const line = (fields) => assignmentLines([{ ...row, ...fields }], "e", words)[0];
+    for (const status of ["queued", "claimed", "completed", "blocked", "declined", "failed", "expired", "cancelled"]) {
+      assert.ok(words.externalMailbox[status]);
+      assert.equal(line({ mailbox_status: status }), `job — ${words.externalSendStates.sent} · ${words.externalMailbox[status]}`);
+    }
+    const reply = { unasked: true, mailbox_status: "completed", reply_received: true, reply_read: false };
+    const received = `job — ${words.externalUnasked} · ${words.externalMailbox.completed} · ${words.externalReplyReceived}`;
+    assert.equal(line(reply), `${received} · ${words.externalReplyUnread}`);
+    assert.equal(line({ ...reply, reply_read: true }), `${received} · ${words.externalReplyRead}`);
+    assert.equal(line({ ...reply, request_id: null }), `job — ${words.externalSendStates.queued}`);
+    assert.equal(line({ mailbox_status: "constructor", reply_read: true }), `job — ${words.externalSendStates.sent}`);
+  }
+});

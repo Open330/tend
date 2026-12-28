@@ -112,7 +112,7 @@ async fn finish(env: &Env, token: &str, receipt: &Value) {
 }
 
 /// Turn the setting on for `participant` as the signed-in owner would.
-fn turn_on(env: &Env, participant: &str, daily_limit: u32) {
+pub(super) fn turn_on(env: &Env, participant: &str, daily_limit: u32) {
     env.state
         .outbound
         .set_standing(

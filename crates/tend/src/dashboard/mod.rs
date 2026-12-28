@@ -100,3 +100,29 @@ pub use task_start::{TaskAgent, TaskAgents, TaskInput, TaskLauncher, TaskReceipt
 pub fn load_work_records(path: Option<std::path::PathBuf>) -> Vec<crate::work::WorkRecord> {
     work_store::WorkStore::load(path).records()
 }
+
+/// A deterministic dispatch id for an approval card, derived from the proposal
+/// row id, so `CollaborationStore::create` dedupes a second create (foreground,
+/// sweep, or the unbound flow) to the SAME card instead of making a new one.
+/// Linking that one card is then idempotent by construction. The row id itself
+/// carries the proposal identity (participant + the caller's dispatch id for a
+/// retried proposal reuse the same row id via `insert_deduped`).
+fn card_dispatch_id(row_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("tend:external-approval-card:{row_id}").as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .hyphenated()
+        .to_string()
+}
+
+/// Match a relay approval to its outbound row, including legacy dispatch IDs.
+/// This is an identity check only. The operator route still authorizes decisions.
+pub fn is_external_approval_card(row_id: &str, card_id: &str) -> bool {
+    let id = card_dispatch_id(row_id);
+    [true, false]
+        .into_iter()
+        .any(|external| crate::collaboration::dispatch_row_id(&id, external) == card_id)
+}

@@ -232,7 +232,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
         Cmd::Dashboard(args) => {
             cmd_dashboard(&client, cfg.clone(), config_path.clone(), &args).await
         }
-        Cmd::External(a) => external_cli::run(a, &cfg, config_path.as_deref()).await,
+        Cmd::External(a) => external_cli::run(a, &cfg, &client).await,
         Cmd::Activity(activity) => activity_query::run(&cfg, &activity.window, activity.args).await,
         Cmd::Hook { which } => handle_hook(&client, which).await,
         Cmd::Panes => cmd_panes(),
