@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tend::backend::lookup::{look_again, still_awaited, unread_message, PaneLookup};
+use tend::backend::lookup::{look, look_again, still_awaited, unread_message, PaneLookup};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
@@ -1584,9 +1584,28 @@ fn local_backend_info(backends: &[SharedBackend]) -> Vec<tend::fleet::FleetBacke
         .collect()
 }
 
+/// Looks once. Something that acts must not go ahead later than its caller
+/// expects; see [`exact_local_backend_patiently`].
 async fn exact_local_backend(
     backends: &[SharedBackend],
     key: &PaneKey,
+) -> Result<SharedBackend, String> {
+    find_local_backend(backends, key, false).await
+}
+
+/// Looks again when the server did not answer, for an operation that only
+/// reads, or that checks its caller's deadline before it acts.
+async fn exact_local_backend_patiently(
+    backends: &[SharedBackend],
+    key: &PaneKey,
+) -> Result<SharedBackend, String> {
+    find_local_backend(backends, key, true).await
+}
+
+async fn find_local_backend(
+    backends: &[SharedBackend],
+    key: &PaneKey,
+    patiently: bool,
 ) -> Result<SharedBackend, String> {
     let backend = backends
         .iter()
@@ -1600,12 +1619,14 @@ async fn exact_local_backend(
         })?;
     let (scanner, wanted) = (backend.clone(), key.clone());
     let found = tokio::task::spawn_blocking(move || {
-        look_again(
-            &scanner,
-            &wanted.pane_id,
-            &wanted.window.session.endpoint.socket,
-            |pane| PaneKey::from_pane(scanner.kind(), pane) == wanted,
-        )
+        let (pane_id, socket) = (&wanted.pane_id, &wanted.window.session.endpoint.socket);
+        let is_it =
+            |pane: &tend::tmux::PaneInfo| PaneKey::from_pane(scanner.kind(), pane) == wanted;
+        if patiently {
+            look_again(&scanner, pane_id, socket, is_it)
+        } else {
+            look(&scanner, pane_id, socket, is_it)
+        }
     })
     .await
     .map_err(|error| format!("local pane scan panicked: {error}"))?;
@@ -1620,7 +1641,7 @@ async fn local_capture(
     backends: &[SharedBackend],
     pane: PaneKey,
 ) -> Result<FleetCommandResult, String> {
-    let backend = exact_local_backend(backends, &pane).await?;
+    let backend = exact_local_backend_patiently(backends, &pane).await?;
     if !backend.caps().capture_pane {
         return Err(format!(
             "{} backend does not support pane capture",
@@ -1732,7 +1753,7 @@ async fn local_send_prompt(
     /// Typing and submitting take a few tmux calls of up to a second each.
     const TYPING: Duration = Duration::from_secs(5);
     let type_by = answer_by.checked_sub(TYPING).unwrap_or(answer_by);
-    let backend = exact_local_backend(backends, &pane).await?;
+    let backend = exact_local_backend_patiently(backends, &pane).await?;
     if !backend.caps().send_text {
         return Err(format!(
             "{} backend does not support text injection",

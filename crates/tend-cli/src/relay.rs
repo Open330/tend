@@ -8,10 +8,10 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tend::backend::lookup::{look_again, still_awaited, unread_message, PaneLookup};
+use tend::backend::lookup::{look, look_again, unread_message, PaneLookup};
 use tend::backend::TextSend;
 use tend::collaboration::CollaborationOrigin;
 use tend::fleet::{
@@ -268,20 +268,12 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     let request_permits = Arc::new(Semaphore::new(RELAY_REQUEST_CONCURRENCY));
     // The snapshots this connection sent lately, for a controller's delta.
     let snapshots = Arc::new(Mutex::new(SnapshotBases::default()));
-    let mut held_since = None;
     loop {
         line.clear();
-        let reading = Instant::now();
         let read = read_bounded_line(&mut stdin, &mut line, FLEET_MAX_FRAME_BYTES).await?;
         if read == 0 {
             break;
         }
-        // A line that was there at once may have been waiting for as long as
-        // the ones before it held up this loop.
-        if reading.elapsed() > ALREADY_WAITING {
-            held_since = None;
-        }
-        let received = held_since.unwrap_or_else(Instant::now);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -306,14 +298,10 @@ pub(crate) async fn run(client: Client) -> Result<()> {
         let request_revision = Arc::clone(&revision);
         // All of a batch's permits at once: a batch holding one while it
         // waits for more could deadlock with others doing the same.
-        let queued = Instant::now();
         let permit = Arc::clone(&request_permits)
             .acquire_many_owned(request_reads(&request))
             .await
             .context("relay request semaphore closed")?;
-        if queued.elapsed() > ALREADY_WAITING {
-            held_since.get_or_insert(queued);
-        }
         let request_snapshots = Arc::clone(&snapshots);
         tokio::spawn(async move {
             let _permit = permit;
@@ -353,14 +341,8 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                     .await
                 }
                 request => {
-                    handle_request_since(
-                        received,
-                        request,
-                        request_client,
-                        request_backends,
-                        request_revision,
-                    )
-                    .await
+                    handle_request(request, request_client, request_backends, request_revision)
+                        .await
                 }
             };
             let frame = match answer {
@@ -689,37 +671,14 @@ async fn handle_request(
     backends: Vec<SharedBackend>,
     revision: Arc<AtomicU64>,
 ) -> Result<RelayFrame> {
-    handle_request_since(Instant::now(), request, client, backends, revision).await
-}
-
-/// [`handle_request`] for a request that reached this relay at `received`.
-async fn handle_request_since(
-    received: Instant,
-    request: RelayRequest,
-    client: Client,
-    backends: Vec<SharedBackend>,
-    revision: Arc<AtomicU64>,
-) -> Result<RelayFrame> {
     let client = required_capabilities(&request)
         .into_iter()
         .fold(client, |client, capability| client.requiring(capability));
-    Box::pin(answer_request(
-        received, request, client, backends, revision,
-    ))
-    .await
+    Box::pin(answer_request(request, client, backends, revision)).await
 }
-
-/// The controller gives up on a command after ten seconds by default. Typing
-/// and submitting take a few tmux calls of up to a second each, so they have
-/// to start by now.
-const TYPE_WITHIN: Duration = Duration::from_secs(5);
-
-/// A line read, or a permit taken, sooner than this did not have to wait.
-const ALREADY_WAITING: Duration = Duration::from_millis(50);
 
 #[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
 async fn answer_request(
-    received: Instant,
     request: RelayRequest,
     client: Client,
     backends: Vec<SharedBackend>,
@@ -843,7 +802,6 @@ async fn answer_request(
             origin,
             force,
         } => {
-            let type_by = received + TYPE_WITHIN;
             let backend = exact_backend(&backends, &pane).await?;
             if !backend.caps().send_text {
                 bail!("{} backend does not support text injection", backend.kind());
@@ -870,7 +828,6 @@ async fn answer_request(
                         tend::prompt_delivery::TARGET_NOT_IDLE
                     );
                 }
-                still_awaited(type_by, &pane_id).map_err(anyhow::Error::msg)?;
                 let outcome = client
                     .send_prompt_with_gate(
                         &pane_id,
@@ -914,7 +871,6 @@ async fn answer_request(
                 None
             };
             let outcome = tokio::task::spawn_blocking(move || {
-                still_awaited(type_by, &pane_id)?;
                 // Called refused, a text that did land would be sent again.
                 match backend.send_prompt_text_checked(Some(&socket), &pane_id, &text) {
                     TextSend::Sent => {}
@@ -1583,6 +1539,8 @@ fn collaboration_origin(pane: &PaneKey, console: bool) -> CollaborationOrigin {
     }
 }
 
+/// Looks once: this relay does not know when its controller gives up, and what
+/// goes ahead after a longer look may be asked for a second time by then.
 async fn exact_backend(backends: &[SharedBackend], key: &PaneKey) -> Result<SharedBackend> {
     let backend = backends
         .iter()
@@ -1595,20 +1553,18 @@ async fn exact_backend(backends: &[SharedBackend], key: &PaneKey) -> Result<Shar
             )
         })?;
     let (scan_backend, wanted) = (backend.clone(), key.clone());
-    let found = tokio::task::spawn_blocking(move || look_for_pane(&scan_backend, &wanted))
-        .await
-        .context("pane scan task panicked")?;
+    let found = tokio::task::spawn_blocking(move || {
+        look(
+            &scan_backend,
+            &wanted.pane_id,
+            &wanted.window.session.endpoint.socket,
+            |pane| PaneKey::from_pane(scan_backend.kind(), pane) == wanted,
+        )
+    })
+    .await
+    .context("pane scan task panicked")?;
     present(found, key)?;
     Ok(backend)
-}
-
-fn look_for_pane(backend: &SharedBackend, key: &PaneKey) -> PaneLookup {
-    look_again(
-        backend,
-        &key.pane_id,
-        &key.window.session.endpoint.socket,
-        |pane| PaneKey::from_pane(backend.kind(), pane) == *key,
-    )
 }
 
 /// Refuse a target that is gone, and one that could not be checked, each in
@@ -1964,7 +1920,13 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
         .into_iter()
         .find(|backend| backend.kind() == target.pane.window.session.endpoint.host)
         .context("target backend is unavailable")?;
-    present(look_for_pane(&backend, &target.pane), &target.pane)?;
+    let found = look_again(
+        &backend,
+        &target.pane.pane_id,
+        &target.pane.window.session.endpoint.socket,
+        |pane| PaneKey::from_pane(backend.kind(), pane) == target.pane,
+    );
+    present(found, &target.pane)?;
     if fit {
         crate::interactive_child::capture_hangups();
     }
@@ -4084,9 +4046,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Answers {
         AtOnce,
-        /// Only to a look that waits longer.
+        /// Only to a look that waits longer, which the relay does not do.
         Slowly,
-        Never,
     }
 
     /// A tmux that takes text without confirming it when `confirms` is off.
@@ -4118,7 +4079,7 @@ mod tests {
             self.listing(self.answers == Answers::AtOnce)
         }
         fn observe_panes_patiently(&self) -> tend::backend::PaneObservation {
-            self.listing(self.answers != Answers::Never)
+            self.listing(true)
         }
         fn resolve_pane(&self, _: &str) -> Option<tend::tmux::PaneInfo> {
             None
@@ -4150,15 +4111,6 @@ mod tests {
         confirms: bool,
         gone: bool,
     ) -> (Result<RelayFrame>, Vec<String>) {
-        relay_to_slow_since(Instant::now(), answers, confirms, gone).await
-    }
-
-    async fn relay_to_slow_since(
-        received: Instant,
-        answers: Answers,
-        confirms: bool,
-        gone: bool,
-    ) -> (Result<RelayFrame>, Vec<String>) {
         let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
             "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
             "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
@@ -4176,8 +4128,7 @@ mod tests {
             typed: Mutex::default(),
         });
         let dir = tempfile::tempdir().unwrap();
-        let outcome = handle_request_since(
-            received,
+        let outcome = handle_request(
             RelayRequest::SendPrompt {
                 request_id: "one".into(),
                 pane,
@@ -4196,12 +4147,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_pane_listing_neither_loses_nor_repeats_a_relayed_prompt() {
-        let (sent, typed) = relay_to_slow(Answers::Slowly, true, false).await;
-        sent.expect("found on the second look");
-        assert_eq!(typed, ["hello", "\r"], "typed once");
+    async fn a_relayed_prompt_to_a_slow_tmux_is_not_told_that_its_pane_is_gone() {
+        let (sent, typed) = relay_to_slow(Answers::AtOnce, true, false).await;
+        sent.expect("listed at once");
+        assert_eq!(typed, ["hello", "\r"]);
 
-        let (refused, typed) = relay_to_slow(Answers::Never, true, false).await;
+        let (refused, typed) = relay_to_slow(Answers::Slowly, true, false).await;
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("could not check pane %7"), "{error}");
         assert!(typed.is_empty(), "{typed:?}");
@@ -4209,18 +4160,6 @@ mod tests {
         let (refused, typed) = relay_to_slow(Answers::AtOnce, true, true).await;
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("no longer exists"), "{error}");
-        assert!(typed.is_empty(), "{typed:?}");
-    }
-
-    /// Its sender was told that it timed out, and may have sent it again.
-    #[tokio::test]
-    async fn a_prompt_that_waited_too_long_for_its_turn_is_not_typed() {
-        let Some(received) = Instant::now().checked_sub(TYPE_WITHIN) else {
-            return;
-        };
-        let (refused, typed) = relay_to_slow_since(received, Answers::AtOnce, true, false).await;
-        let error = refused.unwrap_err().to_string();
-        assert!(error.contains("Nothing was sent"), "{error}");
         assert!(typed.is_empty(), "{typed:?}");
     }
 

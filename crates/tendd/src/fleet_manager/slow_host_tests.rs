@@ -124,6 +124,48 @@ async fn a_prompt_with_too_little_time_left_is_not_typed() {
     assert!(typed.is_empty(), "{typed:?}");
 }
 
+/// The time also runs out while the typing waits for a free thread.
+#[test]
+fn a_prompt_that_waits_too_long_for_a_thread_is_not_typed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let slow = Arc::new(SlowBackend {
+            answers: Answers::AtOnce,
+            typed: Mutex::default(),
+        });
+        let mailbox = tend::collaboration::CollaborationStore::in_memory(
+            tend::collaboration::CollaborationOptions::default(),
+        );
+        let guard = tend::prompt_delivery::lock_pane(&mailbox, "%1").await;
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1500)));
+        let refused = tend::prompt_delivery::deliver_prompt_by(
+            Some(Instant::now() + Duration::from_secs(1)),
+            guard,
+            &mailbox,
+            &tend::Store::shared(),
+            &[],
+            slow.clone(),
+            tend::prompt_delivery::PromptDelivery {
+                pane: "%1",
+                socket: None,
+                text: "hello",
+                submit: true,
+                origin: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(tend::prompt_delivery::DeliveryRefused::NotSent)
+        ));
+        assert!(slow.typed.lock().unwrap().is_empty());
+    });
+}
+
 #[tokio::test]
 async fn a_pane_missing_from_an_answer_is_gone() {
     let (refused, typed) = send(Answers::AtOnce, "%2").await;
