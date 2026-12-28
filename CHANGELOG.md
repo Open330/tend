@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.98] - 2026-12-29
+
 ### Changed
 - Tend for Windows uses wry 0.58, tao 0.38 and tray-icon 0.29. The lock file no longer has the old `rand` 0.7 and `glib` 0.18 that security notices name; `glib` was never part of a build. They bring fixes for an event loop that could freeze and for a tray icon that kept using the processor after the pointer had left it. Building the Windows app from source needs Rust 1.92.
 
