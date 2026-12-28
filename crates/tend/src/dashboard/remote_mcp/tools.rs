@@ -1391,6 +1391,50 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
     rows
 }
 
+/// Hold the folder for a new start, or say why not: the sessions already
+/// running there, or the work any device just started there. `missing`
+/// is the note for a client without `send_followup`, empty when this device
+/// cannot send follow-ups at all.
+async fn take_folder<'a>(
+    state: &'a AppState,
+    device: &str,
+    key: &str,
+    (host, project): (&str, &str),
+    missing: &str,
+) -> Result<devices::FolderHold<'a>, Value> {
+    let existing = running_in(state, host, project).await;
+    if !existing.is_empty() {
+        return Err(json!({
+            "error": "agent sessions already run in this folder; continue one instead of starting another",
+            "host": host,
+            "project": project,
+            "existing_sessions": existing,
+            "hint": format!("send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session{missing}"),
+        }));
+    }
+    state
+        .devices
+        .hold_folder(device, key, host, project)
+        .map_err(|recent| {
+            let continue_it = if missing.is_empty() {
+                ""
+            } else {
+                "; continue it there with send_followup"
+            };
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            json!({
+                "error": "work was just started in this folder; nothing more was started",
+                "host": host,
+                "project": project,
+                "recent_start": {
+                    "work": recent.work,
+                    "seconds_ago": (now - recent.at).max(0),
+                },
+                "hint": format!("if this is the same request, it is already under way: do not start it again. Its session shows in list_hosts soon{continue_it}. Retry start_work with new_session true only when the person wants a separate new session{missing}"),
+            })
+        })
+}
+
 /// `start_work`: `POST /api/device/work` as the phone sends it. Before a
 /// new start (not a retry of one already made with this key) it refuses
 /// the home folder without `confirm_home`, and, unless `new_session`,
@@ -1428,42 +1472,10 @@ async fn start(
             );
         }
         if !flag("new_session") {
-            let existing = running_in(state, host, project).await;
-            if !existing.is_empty() {
-                return (
-                    StatusCode::CONFLICT,
-                    json!({
-                        "error": "agent sessions already run in this folder; continue one instead of starting another",
-                        "host": host,
-                        "project": project,
-                        "existing_sessions": existing,
-                        "hint": format!("send the request to one of existing_sessions with send_followup (host, session_id); retry start_work with new_session true only when the person wants a separate new session{missing}"),
-                    }),
-                );
-            }
             let key = arg(args, "idempotency_key").unwrap_or_default();
-            match state.devices.hold_folder(&device.id, key, host, project) {
-                Ok(held) => hold = Some(held),
-                Err(recent) => {
-                    let continue_it = if missing.is_empty() {
-                        ""
-                    } else {
-                        "; continue it there with send_followup"
-                    };
-                    return (
-                        StatusCode::CONFLICT,
-                        json!({
-                            "error": "work was just started in this folder; nothing more was started",
-                            "host": host,
-                            "project": project,
-                            "recent_start": {
-                                "work": recent.work,
-                                "seconds_ago": (time::OffsetDateTime::now_utc().unix_timestamp() - recent.at).max(0),
-                            },
-                            "hint": format!("if this is the same request, it is already under way: do not start it again. Its session shows in list_hosts soon{continue_it}. Retry start_work with new_session true only when the person wants a separate new session{missing}"),
-                        }),
-                    );
-                }
+            match take_folder(state, &device.id, key, (host, project), &missing).await {
+                Ok(taken) => hold = Some(taken),
+                Err(refusal) => return (StatusCode::CONFLICT, refusal),
             }
         }
     }

@@ -1141,7 +1141,7 @@ impl Devices {
         key: &str,
         host: &str,
         project: &str,
-    ) -> Result<FolderHold<'_>, FolderStart> {
+    ) -> Result<FolderHold<'_>, Box<FolderStart>> {
         let project = folder_key(project);
         let mut starts = self.folder_start_list();
         let mine = |s: &FolderStart| s.device == device && s.key == key;
@@ -1150,7 +1150,7 @@ impl Devices {
             .rev()
             .find(|s| s.host == host && s.project == project && !mine(s))
         {
-            return Err(start.clone());
+            return Err(Box::new(start.clone()));
         }
         if !starts.iter().any(mine) {
             starts.push(FolderStart {

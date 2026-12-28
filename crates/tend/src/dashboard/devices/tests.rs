@@ -4189,11 +4189,16 @@ async fn a_folder_is_held_until_its_start_ends_without_running() {
     drop(hold);
     drop(devices.hold_folder("b", "k2", "mini", "/w/tend").unwrap());
 
-    let start = |key: &str| match devices.reserve_start("a", key, b"print", "w1").unwrap() {
+    let start = |key: &str| match devices
+        .reserve_start(OPERATOR_START_ID, key, b"print", "w1")
+        .unwrap()
+    {
         Reservation::New(start) => start,
         _ => panic!("a new start"),
     };
-    let hold = devices.hold_folder("a", "k3", "mini", "/w/tend").unwrap();
+    let hold = devices
+        .hold_folder(OPERATOR_START_ID, "k3", "mini", "/w/tend")
+        .unwrap();
     devices.note_folder_start(&start("k3"), "mini", "/w/tend");
     drop(hold);
     let found = devices
@@ -4201,10 +4206,10 @@ async fn a_folder_is_held_until_its_start_ends_without_running() {
         .err()
         .unwrap();
     assert_eq!(found.work.as_deref(), Some("w1"));
-    devices.forget_folder_start("a", "k3");
+    devices.forget_folder_start(OPERATOR_START_ID, "k3");
     drop(devices.hold_folder("b", "k4", "mini", "/w/tend").unwrap());
 
-    devices.finish_start("a", "k3", "started", None);
+    devices.finish_start(OPERATOR_START_ID, "k3", "started", None);
     devices.note_folder_start(&start("k5"), "mini", "/w/tend");
     devices.age_folder_starts(570);
     assert!(devices.hold_folder("b", "k6", "mini", "/w/tend").is_err());
