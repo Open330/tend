@@ -261,7 +261,7 @@ reached), a Home window, toasts, and start with Windows. Design and its
 security review: [proposals/WINDOWS_APP.md](proposals/WINDOWS_APP.md).
 
 `install-tend.ps1` (see *Install a release*) sets all of this up. From
-source:
+source (the app needs Rust 1.92, the rest of Tend 1.89):
 
 ```powershell
 tend init --component dashboard       # the app talks to the local dashboard

@@ -8,11 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- Tend for Windows uses wry 0.57. It no longer builds with the old `rand` 0.7 that a security notice names.
+- Tend for Windows uses wry 0.58, tao 0.38 and tray-icon 0.29. The lock file no longer has the old `rand` 0.7 and `glib` 0.18 that security notices name; `glib` was never part of a build. They bring fixes for an event loop that could freeze and for a tray icon that kept using the processor after the pointer had left it. Building the Windows app from source needs Rust 1.92.
 
 ### Fixed
 - Tend for Windows speaks Korean on a Korean Windows: the tray menu and tooltip, the notifications and the message that Home did not open were always English. Home's status bar shows `tendd` again in Korean, where it was blank.
 - A Claude Code started without hooks shows in Your turn, with its question, also when the question and its choices take more than 40 lines. It has to fit in the pane.
+- `tend_wait` with the id and the host of a request that this assistant sent to another computer waits for its reply. It refused and asked for a `pane_key`, although the id alone worked.
 
 ## [0.10.97] - 2026-12-29
 

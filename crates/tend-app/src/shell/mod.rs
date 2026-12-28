@@ -365,9 +365,9 @@ fn run(open: Option<Option<String>>, exe: &Path, app_id: String) -> ExitCode {
     let proxy_events = event_loop.create_proxy();
     {
         let events = proxy_events.clone();
-        MenuEvent::set_event_handler(Some(move |event| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
             let _ = events.send_event(UserEvent::Menu(event));
-        }));
+        })));
         let events = proxy_events.clone();
         TrayIconEvent::set_event_handler(Some(move |event| {
             let _ = events.send_event(UserEvent::Tray(event));
