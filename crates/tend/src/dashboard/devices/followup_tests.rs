@@ -2400,6 +2400,64 @@ async fn work_confirmed_absence_after_resend_window_slows_readback() {
 }
 
 #[tokio::test]
+async fn expired_absent_legacy_send_keeps_alert_and_final_read_without_resending() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, receipt) = rig.send(&key(), "s1", "check").await;
+    let id = receipt["id"].as_str().unwrap();
+    let day = 24 * 3600;
+    rig.state.devices.age_followups(day - 60);
+    rig.reconcile_due().await;
+    let row = || rig.state.devices.followup(id).unwrap();
+    assert_eq!(row().next_check_at, Some(row().updated_at + day));
+    rig.state.devices.age_followups(120);
+    rig.reconcile_due().await;
+    assert!(row().outcome.alert.is_some());
+    assert!(!row().outcome.final_read);
+    assert_eq!(row().next_check_at, Some(row().updated_at + 6 * day));
+    rig.state.devices.age_followups(5 * day);
+    rig.reconcile_due().await;
+    assert!(row().outcome.final_read);
+    assert_eq!(stored(&rig, &receipt["id"])["state"], "unknown");
+    assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn assigned_or_unreachable_followups_keep_intermediate_checks() {
+    for assigned in [true, false] {
+        let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+        rig.host.lock().unwrap().fail_send = true;
+        let request = if assigned {
+            instruction(&key(), "s1", 1, 1)
+        } else {
+            body(&key(), "s1", "check")
+        };
+        let (_, receipt) = call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(&rig.token),
+            Some(request),
+        )
+        .await;
+        rig.state.devices.age_followups(15 * 60);
+        rig.reconcile_due().await;
+        rig.host.lock().unwrap().get_fails = !assigned;
+        rig.state.devices.age_followups(24 * 3600);
+        rig.reconcile_due().await;
+        let row = rig
+            .state
+            .devices
+            .followup(receipt["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(row.work.is_some(), assigned);
+        assert!(row.next_check_at.unwrap() < row.updated_at + 2 * 24 * 3600);
+        assert!(!row.outcome.final_read);
+        assert_eq!(rig.attempts(), 1);
+    }
+}
+
+#[tokio::test]
 async fn work_issue_prefix_deduplicates_reworded_commands_but_not_mentions() {
     let rig = rig(json!([
         agent("s1", "%3", "idle"),
