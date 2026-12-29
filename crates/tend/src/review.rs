@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
+use tokio::sync::watch;
+
+mod live;
 
 /// Advertised by daemons that serve the `review_*` requests.
 pub const REVIEW_CAPABILITY: &str = "review_items_v1";
@@ -631,7 +634,9 @@ fn nanos(at: OffsetDateTime) -> i64 {
 /// Durable review queue owned by tendd.
 #[derive(Clone)]
 pub struct ReviewStore {
-    inner: Result<Arc<Mutex<Connection>>, String>,
+    inner: Result<Arc<Mutex<live::Locked>>, String>,
+    /// Counts committed writes, for [`Self::subscribe`].
+    writes: Arc<watch::Sender<u64>>,
     works: Option<crate::dashboard::work_store::SharedWorkStore>,
     /// The daemon's agent rows, whose stored text a filed summary is
     /// classified against ([`Self::summary_external`]).
@@ -694,6 +699,7 @@ impl ReviewStore {
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             inner: Err(reason.into()),
+            writes: Arc::new(watch::Sender::new(0)),
             works: None,
             agents: None,
             fleet: Arc::default(),
@@ -719,7 +725,8 @@ impl ReviewStore {
             secure_sidecars(path)?;
         }
         Ok(Self {
-            inner: Ok(Arc::new(Mutex::new(connection))),
+            inner: Ok(Arc::new(Mutex::new(live::Locked::new(connection)))),
+            writes: Arc::new(watch::Sender::new(0)),
             works: None,
             agents: None,
             fleet: Arc::default(),
@@ -741,8 +748,10 @@ impl ReviewStore {
             .iter()
             .flat_map(|id| *id.as_bytes())
             .collect();
+        // Made while reading the queue, and no review changes: no wake.
         let stored = self
-            .with(move |connection| {
+            .locked(false, move |state| {
+                let connection = &state.connection;
                 connection.execute(
                     "INSERT OR IGNORE INTO install_keys (name, value) VALUES ('card_key', ?1)",
                     [&fresh],
@@ -799,16 +808,49 @@ impl ReviewStore {
         .unwrap();
     }
 
+    /// Wakes after every committed write made through this store or a clone
+    /// of it, before the writer is answered and even if the writer stopped
+    /// waiting. The value only counts wakes: read the store for what
+    /// changed. Reads, replays and refused or rolled back writes never wake,
+    /// nor does another process writing the same file.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.writes.subscribe()
+    }
+
+    /// Run `work` on the connection. A write it commits wakes
+    /// [`Self::subscribe`]rs, so `work` must not commit and then fail.
     async fn with<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T, ReviewError> + Send + 'static,
     ) -> Result<T, ReviewError> {
-        let connection = self.inner.clone().map_err(ReviewError::Unavailable)?;
+        self.locked(true, move |state| work(&mut state.connection))
+            .await
+    }
+
+    async fn locked<T: Send + 'static>(
+        &self,
+        wakes: bool,
+        work: impl FnOnce(&mut live::Locked) -> Result<T, ReviewError> + Send + 'static,
+    ) -> Result<T, ReviewError> {
+        let state = self.inner.clone().map_err(ReviewError::Unavailable)?;
+        let writes = Arc::clone(&self.writes);
         tokio::task::spawn_blocking(move || {
-            let mut guard = connection
+            let mut guard = state
                 .lock()
                 .map_err(|_| ReviewError::Storage("review store lock poisoned".into()))?;
-            work(&mut guard)
+            let before = guard.connection.total_changes();
+            let result = work(&mut guard);
+            // `total_changes` also counts rows a rollback took back; those
+            // end in an error.
+            let wrote = result.is_ok() && guard.connection.total_changes() != before;
+            drop(guard);
+            // Here, not after the await: a dropped caller does not stop this
+            // closure, and its commit must still wake.
+            if wakes && wrote {
+                writes.send_modify(|count| *count = count.wrapping_add(1));
+            }
+            result
         })
         .await
         .map_err(|error| ReviewError::Storage(error.to_string()))?
@@ -1125,30 +1167,14 @@ impl ReviewStore {
 
     /// One bounded page. `open_only` hides disposed items; `has_more` says
     /// whether another page follows at `offset + items.len()`.
-    pub async fn list(&self, query: ReviewQuery) -> Result<ReviewPage, ReviewError> {
-        let limit = query.limit.clamp(1, MAX_LIST_LIMIT);
-        self.with(move |connection| {
-            let filter = if query.open_only {
-                "WHERE disposed_at_ns IS NULL"
+    pub async fn list(&self, mut query: ReviewQuery) -> Result<ReviewPage, ReviewError> {
+        query.limit = query.limit.clamp(1, MAX_LIST_LIMIT);
+        self.locked(false, move |state| {
+            if live::QueuePages::covers(query) {
+                state.queue.read(&state.connection, query)
             } else {
-                ""
-            };
-            let order = if query.oldest_first { "ASC" } else { "DESC" };
-            let sql = format!(
-                "SELECT body FROM review_items {filter}
-                 ORDER BY requested_at_ns {order}, rowid {order} LIMIT ?1 OFFSET ?2"
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
-            let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
-            let rows =
-                statement.query_map(params![fetch, offset], |row| row.get::<_, String>(0))?;
-            let mut items = rows
-                .map(|body| Ok(serde_json::from_str(&body?)?))
-                .collect::<Result<Vec<ReviewItem>, ReviewError>>()?;
-            let has_more = items.len() > limit;
-            items.truncate(limit);
-            Ok(ReviewPage { items, has_more })
+                live::read_page(&state.connection, query).map(|(page, _)| page)
+            }
         })
         .await
     }

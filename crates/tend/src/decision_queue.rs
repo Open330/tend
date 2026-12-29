@@ -1002,14 +1002,8 @@ async fn read_pending_views(
     // card keys attached to what was kept (neither enters its size). A
     // device's items are finished as it gets them (approvals, keys), then
     // bounded on what the device reads.
-    let candidates = |reviews: Vec<ReviewItem>, device_order: bool| {
-        queue_candidates(
-            &human.requests,
-            agents,
-            reviews,
-            &human.folded,
-            device_order,
-        )
+    let candidates = |reviews: Vec<ReviewItem>, waits: Vec<(usize, AgentWaitingEntry)>| {
+        queue_candidates(&human.requests, waits, reviews, &human.folded)
     };
     let finish = |items: &mut Vec<PendingItem>| {
         if operator {
@@ -1025,34 +1019,26 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    let owner_page = |reviews: Vec<ReviewItem>| {
+    if !device {
         let (mut items, cut) = bounded_by(
-            candidates(reviews, false).into_iter(),
+            candidates(reviews, ordered_waits(agents, false)).into_iter(),
             limit,
             budget,
             main_len,
         );
         finish(&mut items);
-        page(items, cut)
-    };
-    if !device {
         return QueueViews {
-            owner: owner_page(reviews),
+            owner: page(items, cut),
             ..QueueViews::default()
         };
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
-    let device_candidates = |reviews: Vec<ReviewItem>| {
-        let mut items = candidates(reviews, true);
-        finish(&mut items);
-        items
-    };
     if view != PendingView::OwnerAndDevice {
+        let mut items = candidates(reviews, ordered_waits(agents, true));
+        finish(&mut items);
         // Only what the device reads is kept: no stored counterpart.
         let (items, cut) = bounded_by(
-            device_candidates(reviews)
-                .into_iter()
-                .map(|item| shown(&item)),
+            items.into_iter().map(|item| shown(&item)),
             limit,
             budget,
             device_len,
@@ -1062,22 +1048,54 @@ async fn read_pending_views(
             ..QueueViews::default()
         };
     }
-    let owner = owner_page(reviews.clone());
-    let owner_shown = owner.items.iter().map(shown).collect();
-    let (pairs, cut) = bounded_by(
-        device_candidates(reviews).into_iter().map(|item| {
-            let seen = shown(&item);
-            (item, seen)
-        }),
+    // Both pages come from one list in the operator's order, so an item on
+    // both is keyed and rewritten once. A device's order differs only among
+    // the waits, which are one run of the list.
+    let waits = ordered_waits(agents, false);
+    let mut wait_places = vec![0; agents.len()];
+    for (place, (agent, _)) in waits.iter().enumerate() {
+        wait_places[*agent] = place;
+    }
+    let mut items = candidates(reviews, waits);
+    let first_wait = items
+        .iter()
+        .position(|item| matches!(item, PendingItem::AgentWaiting(_)))
+        .unwrap_or(items.len());
+    let mut device_order: Vec<usize> = (0..items.len()).collect();
+    for (offset, (agent, _)) in ordered_waits(agents, true).iter().enumerate() {
+        device_order[first_wait + offset] = first_wait + wait_places[*agent];
+    }
+    // The operator's page, the list's first items, is sized before approvals
+    // and keys are attached.
+    let (kept, owner_cut) = bounded_by(items.iter(), limit, budget, |item| main_len(*item));
+    let owner_len = kept.len();
+    finish(&mut items);
+    let (device_page, device_cut) = bounded_by(
+        device_order.into_iter().map(|at| (at, shown(&items[at]))),
         limit,
         budget,
         |(_, seen)| device_len(seen),
     );
-    let (device_stored, device_items): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let mut reused: Vec<Option<PendingItem>> = vec![None; owner_len];
+    for (at, seen) in &device_page {
+        if let Some(slot) = reused.get_mut(*at) {
+            *slot = Some(seen.clone());
+        }
+    }
+    let owner_shown = reused
+        .into_iter()
+        .zip(&items)
+        .map(|(seen, item)| seen.unwrap_or_else(|| shown(item)))
+        .collect();
+    let (device_stored, device_items) = device_page
+        .into_iter()
+        .map(|(at, seen)| (items[at].clone(), seen))
+        .unzip();
+    items.truncate(owner_len);
     QueueViews {
-        owner,
+        owner: page(items, owner_cut),
         owner_shown,
-        device: Some(page(device_items, cut)),
+        device: Some(page(device_items, device_cut)),
         device_stored,
     }
 }
@@ -1505,7 +1523,7 @@ fn assemble_queue_for(
         }
     };
     let (items, truncated) = bounded_by(
-        queue_candidates(human, agents, reviews, folded, device).into_iter(),
+        queue_candidates(human, ordered_waits(agents, device), reviews, folded).into_iter(),
         limit,
         budget,
         size,
@@ -1519,15 +1537,44 @@ fn assemble_queue_for(
     }
 }
 
-/// Every item of the queue in its reader's order, before any bound: for a
-/// paired device (`device`) the waits ordered by the moment the device
-/// reads ([`device_since`]). Each entry keeps its stored form.
+/// The agents waiting on the person in their reader's order, each as its
+/// place in `agents` and its entry in stored form: for a paired device
+/// (`device`) ordered by the moment the device reads ([`device_since`]).
+fn ordered_waits(agents: &[Agent], device: bool) -> Vec<(usize, AgentWaitingEntry)> {
+    let mut waiting: Vec<(u8, OffsetDateTime, usize, AgentWaitingEntry)> = agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent_needs_person(agent))
+        .map(|(at, agent)| {
+            let entry = agent_entry(agent);
+            let since = if device {
+                device_since(agent, &entry)
+            } else {
+                entry.since
+            };
+            (blocking_rank(agent.state).unwrap_or(3), since, at, entry)
+        })
+        .collect();
+    waiting.sort_by(|(rank_a, since_a, _, a), (rank_b, since_b, _, b)| {
+        rank_a
+            .cmp(rank_b)
+            .then(since_a.cmp(since_b))
+            .then(a.session_id.cmp(&b.session_id))
+    });
+    waiting
+        .into_iter()
+        .map(|(_, _, at, entry)| (at, entry))
+        .collect()
+}
+
+/// Every item of the queue in its reader's order, before any bound, with
+/// `waits` as [`ordered_waits`] ordered them. Each entry keeps its stored
+/// form.
 fn queue_candidates(
     human: &[CollaborationRequest],
-    agents: &[Agent],
+    waits: Vec<(usize, AgentWaitingEntry)>,
     reviews: Vec<ReviewItem>,
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
-    device: bool,
 ) -> Vec<PendingItem> {
     #[cfg(test)]
     tests::count_work(|work| work.candidate_lists += 1);
@@ -1561,25 +1608,6 @@ fn queue_candidates(
     let (system, human): (Vec<_>, Vec<_>) = human
         .into_iter()
         .partition(|request| crate::collaboration::system_asks::system_ask_kind(request).is_some());
-    let mut waiting: Vec<(u8, OffsetDateTime, AgentWaitingEntry)> = agents
-        .iter()
-        .filter(|a| agent_needs_person(a))
-        .map(|agent| {
-            let entry = agent_entry(agent);
-            let since = if device {
-                device_since(agent, &entry)
-            } else {
-                entry.since
-            };
-            (blocking_rank(agent.state).unwrap_or(3), since, entry)
-        })
-        .collect();
-    waiting.sort_by(|(rank_a, since_a, a), (rank_b, since_b, b)| {
-        rank_a
-            .cmp(rank_b)
-            .then(since_a.cmp(since_b))
-            .then(a.session_id.cmp(&b.session_id))
-    });
     let mut reviews: Vec<ReviewItem> = reviews.into_iter().filter(ReviewItem::is_open).collect();
     reviews.sort_by(|a, b| a.requested_at.cmp(&b.requested_at).then(a.id.cmp(&b.id)));
 
@@ -1587,9 +1615,9 @@ fn queue_candidates(
         .into_iter()
         .map(|request| PendingItem::HumanRequest(HumanRequestEntry::from_request(request)))
         .chain(
-            waiting
+            waits
                 .into_iter()
-                .map(|(_, _, entry)| PendingItem::AgentWaiting(entry)),
+                .map(|(_, entry)| PendingItem::AgentWaiting(entry)),
         )
         .chain(
             reviews
@@ -2816,8 +2844,8 @@ mod tests {
         pub(super) projections: usize,
         /// Items given card keys.
         pub(super) keyed: usize,
-        /// Bytes of the widest row a page was collected in: a pair is
-        /// wider than an item.
+        /// Bytes of the widest row a page was collected in: an item beside
+        /// its place is wider than an item.
         pub(super) widest_row: usize,
     }
 
@@ -2987,11 +3015,104 @@ mod tests {
             .contains("xreq_0123456789abcdef"));
     }
 
-    /// A device's read used to build both pages and drop the operator's: as
-    /// much work as [`read_pending_both`]. Alone it orders the candidates
-    /// once, never sizes for the operator, redacts and keys each item
-    /// once, and collects bare items, never pairs with a stored
-    /// counterpart. An operator's read redacts nothing.
+    /// Reading both pages at once changes neither: the operator's is the one
+    /// read alone ([`ExternalCards::Ordinary`]), a device's the one read
+    /// alone, and each counterpart is its own item's. At every limit and at
+    /// budgets that cut the pages at different cards, with a hidden wait the
+    /// two order differently, two waits of one session at one moment, and an
+    /// approval the operator's page is not sized with.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn both_pages_read_together_equal_each_read_alone() {
+        let (reviews, collaboration, mut agents) = mixed_sources().await;
+        // Sessions no other test registers an approval for.
+        for agent in &mut agents {
+            agent.session_id = agent.session_id.replace("single", "together");
+        }
+        let mut twin = agents[1].clone();
+        twin.pane = Some("%twin".into());
+        twin.last_notification = Some("Can I use xreq_0123456789abcdef?".into());
+        agents.push(twin);
+        let _lease = crate::provider_approval::register(
+            crate::event::AgentId {
+                kind: crate::AgentKind::Codex,
+                session_id: "together-plain".into(),
+                surface: None,
+                pane: Some("%single-plain".into()),
+                tmux_socket: None,
+                cwd: None,
+            },
+            "Bash".into(),
+            "d".repeat(1024),
+        )
+        .unwrap();
+        let open = collaboration
+            .open_human_requests_folded_for(10, ExternalCards::Hide)
+            .await
+            .unwrap();
+        let text = |queue: &PendingQueue| serde_json::to_string(queue).unwrap();
+        let shown = |items: &[PendingItem]| -> Vec<PendingItem> {
+            items
+                .iter()
+                .map(|item| device_item(item, &agents, &open.requests))
+                .collect()
+        };
+        let (mut pages_differed, mut approval_shown) = (false, false);
+        for limit in 1..=8 {
+            for budget in (1..8000).step_by(400).chain([MAX_QUEUE_BYTES]) {
+                let read = |view: PendingView| {
+                    let read = PendingRead {
+                        view,
+                        operator: true,
+                        limit,
+                        budget,
+                    };
+                    read_pending_views(&reviews, &collaboration, &agents, read)
+                };
+                let case = format!("{limit} {budget}");
+                let both = read(PendingView::OwnerAndDevice).await;
+                let owner = read(PendingView::One(ExternalCards::Ordinary)).await.owner;
+                let device = read(PendingView::One(ExternalCards::Hide)).await.device;
+                let (device, both_device) = (device.unwrap(), both.device.unwrap());
+                assert_eq!(text(&both.owner), text(&owner), "{case}");
+                assert_eq!(text(&both_device), text(&device), "{case}");
+                assert_eq!(both.owner_shown, shown(&both.owner.items), "{case}");
+                assert_eq!(both_device.items, shown(&both.device_stored), "{case}");
+                pages_differed |= both.owner_shown != both_device.items;
+                approval_shown |= text(&both.owner).contains(&"d".repeat(1024));
+            }
+        }
+        assert!(pages_differed && approval_shown);
+    }
+
+    /// A page of three holds a different wait for each reader: only that one
+    /// item (and the first past a device's page) is rewritten beyond the
+    /// device's own, and nothing is keyed twice.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn pages_cut_at_different_cards_share_the_rest() {
+        let (reviews, collaboration, agents) = mixed_sources().await;
+        READ_WORK.take();
+        let views = read_pending_both(&reviews, &collaboration, &agents, 3).await;
+        let work = READ_WORK.take();
+        let wait = |items: &[PendingItem]| match &items[2] {
+            PendingItem::AgentWaiting(entry) => entry.session_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(wait(&views.owner.items), "single-plain");
+        assert_eq!(wait(&views.owner_shown), "single-plain");
+        assert_eq!(wait(&views.device.unwrap().items), "single-woken");
+        assert_eq!(wait(&views.device_stored), "single-woken");
+        assert_eq!((work.candidate_lists, work.keyed), (1, 6));
+        // Three for the device, the one past its page, the operator's wait.
+        assert_eq!(work.projections, 5);
+    }
+
+    /// Each read does its own pages' work once. Both pages together order
+    /// the candidates, key and redact each item once (it was twice, once per
+    /// page), and collect a device's items beside their places, never beside
+    /// a stored copy. A device's page alone never sizes for the operator and
+    /// collects bare items. An operator's read redacts nothing.
     #[cfg(feature = "dashboard")]
     #[tokio::test]
     async fn a_single_view_read_builds_only_that_view() {
@@ -3006,11 +3127,11 @@ mod tests {
         assert_eq!(
             both_work,
             ReadWork {
-                candidate_lists: 2,
+                candidate_lists: 1,
                 operator_sizes: 6,
-                projections: 12,
-                keyed: 12,
-                widest_row: std::mem::size_of::<(PendingItem, PendingItem)>(),
+                projections: 6,
+                keyed: 6,
+                widest_row: std::mem::size_of::<(usize, PendingItem)>(),
             }
         );
         for (external, expected) in [
