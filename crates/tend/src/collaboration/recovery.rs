@@ -619,11 +619,13 @@ impl CollaborationStore {
                     .as_ref()
                     .is_some_and(|i| i.reason == "wake_undelivered")
                     && (parent.notified_at.is_some() || parent.claimed_at.is_some()))
+                // The exact session is back, in whatever live state: one still
+                // `Stopped` has a current reason and never gets here. It may
+                // wait at a dialog for days, and "gone" is already untrue.
                 || (agent.is_some()
-                    && parent
-                        .interruption
-                        .as_ref()
-                        .is_some_and(|i| i.reason == "binding_unavailable"))
+                    && parent.interruption.as_ref().is_some_and(|i| {
+                        matches!(i.reason.as_str(), "binding_unavailable" | "stopped")
+                    }))
                 // Claimed, rebound or otherwise moved on from the closed launch.
                 || parent
                     .interruption
@@ -1449,6 +1451,91 @@ mod tests {
                 .lock()
                 .await
                 .contains_key(&request.id));
+        }
+    }
+
+    /// A stopped recipient resumed straight into a dialog (or seen only then,
+    /// after a daemon restart) is live: its undelivered request is no longer
+    /// held as sent to a dead session. A missing row, or another session in
+    /// its pane, is no such evidence.
+    #[tokio::test]
+    async fn a_stopped_episode_ends_when_its_exact_session_is_live_in_any_state() {
+        for live in [
+            AgentState::WaitingInput,
+            AgentState::WaitingChoice,
+            AgentState::Starting,
+        ] {
+            let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+            let (sender, mut coordinator) = actor("%1", "sender").await;
+            let (recipient, mut peer) = actor("%2", "peer").await;
+            let (_, mut stranger) = actor("%2", "stranger").await;
+            stranger.state = live;
+            let sent = mailbox
+                .create(
+                    sender,
+                    recipient,
+                    NewRequest {
+                        body: "never delivered".into(),
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            // The coordinator cannot act, so the person is asked at once.
+            coordinator.state = AgentState::Stopped;
+            peer.state = AgentState::Stopped;
+            let stopped = [coordinator.clone(), peer.clone()];
+            mailbox
+                .reconcile_peer_interruptions(&stopped)
+                .await
+                .unwrap();
+            let item = mailbox.pending_human_notifications().await.remove(0);
+
+            for agents in [
+                vec![coordinator.clone()],
+                vec![coordinator.clone(), stranger],
+            ] {
+                mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+                let rows = mailbox.requests.read().await;
+                assert!(rows[&sent.id].peer_interrupted(), "{live}: not back");
+                assert!(rows[&item.id].needs_human_response(), "{live}");
+            }
+
+            peer.state = live;
+            let returned = [coordinator, peer];
+            mailbox
+                .reconcile_peer_interruptions(&returned)
+                .await
+                .unwrap();
+            {
+                let rows = mailbox.requests.read().await;
+                let parent = &rows[&sent.id];
+                assert!(!parent.peer_interrupted(), "{live}: its session is back");
+                assert_eq!(parent.status, RequestStatus::Queued, "{live}");
+                assert_eq!(parent.to, sent.to, "{live}: not rebound");
+                assert!(parent.notified_at.is_none(), "{live}: nothing was sent");
+                assert!(parent.wake_delivery.is_none(), "{live}");
+                let closed = &rows[&item.id];
+                assert_eq!(closed.status, RequestStatus::Cancelled, "{live}");
+                assert!(closed.reply.is_none(), "{live}: not an answer");
+            }
+            let changes = mailbox.subscribe();
+            mailbox
+                .reconcile_peer_interruptions(&returned)
+                .await
+                .unwrap();
+            assert!(!changes.has_changed().unwrap(), "{live}: settled");
+
+            // Stopped again: a new episode asks once, not once per pass.
+            for _pass in 0..2 {
+                mailbox
+                    .reconcile_peer_interruptions(&stopped)
+                    .await
+                    .unwrap();
+            }
+            let open = mailbox.pending_human_notifications().await;
+            assert_eq!(open.len(), 1, "{live}");
+            assert_ne!(open[0].id, item.id, "{live}");
         }
     }
 

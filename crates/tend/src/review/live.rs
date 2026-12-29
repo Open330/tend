@@ -1,14 +1,12 @@
 //! What [`super::ReviewStore`] keeps beside its connection, under the same
-//! lock: the queue's first pages, so a poll that finds nothing changed
+//! lock: the queue's first page, so a poll that finds nothing changed
 //! decodes nothing.
 
 use super::{ReviewError, ReviewItem, ReviewPage, ReviewQuery};
 use rusqlite::{params, Connection};
 
-/// Distinct page sizes held at once.
-const MAX_PAGES: usize = 4;
-/// Stored bytes of the items held, over every page. A larger page is read
-/// from the database each time.
+/// Stored bytes decoded for the page held. A larger page is read from the
+/// database each time.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The connection and what was read through it.
@@ -47,17 +45,32 @@ impl Stamp {
 
 struct HeldPage {
     limit: usize,
-    bytes: usize,
     page: ReviewPage,
 }
 
+impl HeldPage {
+    /// The page of `limit` items, when this one was read that far or holds
+    /// the whole queue. Copies only the items it returns.
+    fn first(&self, limit: usize) -> Option<ReviewPage> {
+        if self.limit < limit && self.page.has_more {
+            return None;
+        }
+        let items = &self.page.items;
+        Some(ReviewPage {
+            items: items[..items.len().min(limit)].to_vec(),
+            has_more: items.len() > limit || self.page.has_more,
+        })
+    }
+}
+
 /// Open items, oldest first, from the start: the pages the decision queue
-/// polls. Everything held was read at `stamp`.
+/// polls. All of them are prefixes of one order, so one page answers every
+/// size up to its own, and any size once it holds the whole queue.
 #[derive(Default)]
 pub(super) struct QueuePages {
+    /// When `held` was read.
     stamp: Option<Stamp>,
-    /// Oldest read first.
-    pages: Vec<HeldPage>,
+    held: Option<HeldPage>,
     /// Pages read and decoded from the database.
     #[cfg(test)]
     loads: usize,
@@ -79,37 +92,26 @@ impl QueuePages {
         // order would keep an older page as current.
         let stamp = Stamp::read(connection)?;
         if self.stamp != Some(stamp) {
-            self.pages.clear();
+            self.held = None;
             self.stamp = Some(stamp);
         }
-        if let Some(held) = self.pages.iter().find(|held| held.limit == query.limit) {
-            return Ok(held.page.clone());
+        if let Some(page) = self.held.as_ref().and_then(|held| held.first(query.limit)) {
+            return Ok(page);
         }
         #[cfg(test)]
         {
             self.loads += 1;
         }
         let (page, bytes) = read_page(connection, query)?;
+        // Read because the held page is shorter, so this one replaces it. One
+        // too large to hold leaves the shorter one answering its own sizes.
         if bytes <= MAX_BYTES {
-            self.hold(HeldPage {
+            self.held = Some(HeldPage {
                 limit: query.limit,
-                bytes,
                 page: page.clone(),
             });
         }
         Ok(page)
-    }
-
-    fn hold(&mut self, new: HeldPage) {
-        while self.pages.len() >= MAX_PAGES
-            || self.pages.iter().map(|held| held.bytes).sum::<usize>() + new.bytes > MAX_BYTES
-        {
-            if self.pages.is_empty() {
-                return;
-            }
-            self.pages.remove(0);
-        }
-        self.pages.push(new);
     }
 }
 
@@ -304,10 +306,11 @@ mod tests {
             assert_eq!(ids(&store.clone(), queue(10)).await, [&*a, &*b]);
         }
         assert_eq!(loads(&store), 1);
-        // Another size is its own page, with its own `has_more`.
+        // Another size is cut from it, with its own `has_more`.
         let short = store.list(queue(1)).await.unwrap();
-        assert_eq!((short.items.len(), short.has_more), (1, true));
-        assert_eq!(loads(&store), 2);
+        assert_eq!((&*short.items[0].id, short.items.len()), (&*a, 1));
+        assert!(short.has_more);
+        assert_eq!(loads(&store), 1);
 
         // This connection's own write is seen at once.
         store
@@ -315,7 +318,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&store, queue(10)).await, [b]);
-        assert_eq!(loads(&store), 3);
+        assert_eq!(loads(&store), 2);
     }
 
     #[tokio::test]
@@ -338,7 +341,21 @@ mod tests {
         ] {
             store.list(query).await.unwrap();
         }
-        assert_eq!(inspect(&store, |queue| queue.pages.len()), 0);
+        assert!(inspect(&store, |queue| queue.held.is_none()));
+
+        // Nor does a held page, though it is the whole queue, answer them.
+        let id = store.create(claim("b", None)).await.unwrap().id;
+        store.list(queue(10)).await.unwrap();
+        let newest = ReviewQuery {
+            oldest_first: false,
+            ..queue(1)
+        };
+        assert_eq!(ids(&store, newest).await, std::slice::from_ref(&id));
+        let second = ReviewQuery {
+            offset: 1,
+            ..queue(10)
+        };
+        assert_eq!(ids(&store, second).await, [id]);
     }
 
     #[tokio::test]
@@ -376,7 +393,7 @@ mod tests {
         assert!(store.list(queue(10)).await.is_err());
         assert!(store.list(queue(10)).await.is_err());
         assert_eq!(loads(&store), 2);
-        assert_eq!(inspect(&store, |queue| queue.pages.len()), 0);
+        assert!(inspect(&store, |queue| queue.held.is_none()));
         store
             .with(|db| {
                 db.execute("UPDATE review_items SET body = substr(body, 2)", [])?;
@@ -387,33 +404,186 @@ mod tests {
         assert_eq!(ids(&store, queue(10)).await.len(), 1);
     }
 
-    #[tokio::test]
-    async fn held_pages_are_bounded_by_count() {
-        let store = ReviewStore::in_memory();
-        for limit in 1..=MAX_PAGES + 2 {
-            store.list(queue(limit)).await.unwrap();
-        }
-        let limits: Vec<usize> = inspect(&store, |queue| {
-            queue.pages.iter().map(|held| held.limit).collect()
-        });
-        assert_eq!(limits, (3..=MAX_PAGES + 2).collect::<Vec<_>>());
+    /// `count` open items, in one transaction. They share timestamps in
+    /// pairs, so `rowid` decides part of the order.
+    async fn seed(store: &ReviewStore, count: u32) {
+        let first = store.create(claim("seed", None)).await.unwrap();
+        store
+            .with(move |db| {
+                let tx = db.transaction()?;
+                for n in 1..count {
+                    let mut item = first.clone();
+                    item.id = format!("{}-{n}", first.id);
+                    item.summary = format!("item {n}");
+                    tx.execute(
+                        "INSERT INTO review_items
+                           (id, target_key, generation, requested_at_ns, body)
+                         SELECT ?1, target_key, ?2 + 1, requested_at_ns + ?2 / 2, ?3
+                         FROM review_items WHERE id = ?4",
+                        params![item.id, n, serde_json::to_string(&item)?, first.id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn held_pages_are_bounded_by_bytes() {
-        let held = |limit, bytes| HeldPage {
-            limit,
-            bytes,
-            page: ReviewPage::default(),
-        };
-        let mut queue = QueuePages::default();
-        queue.hold(held(1, MAX_BYTES / 2));
-        queue.hold(held(2, MAX_BYTES / 2));
-        assert_eq!(queue.pages.len(), 2);
-        queue.hold(held(3, MAX_BYTES));
-        assert_eq!(queue.pages.len(), 1);
-        assert_eq!(queue.pages[0].limit, 3);
-        queue.hold(held(4, MAX_BYTES + 1));
-        assert!(queue.pages.is_empty());
+    /// Poll each size: every page is exactly what the database answers.
+    /// Returns the pages decoded to serve them.
+    async fn poll(store: &ReviewStore, limits: &[usize]) -> usize {
+        let before = loads(store);
+        for &limit in limits {
+            let page = store.list(queue(limit)).await.unwrap();
+            let stored = store
+                .with(move |db| read_page(db, queue(limit)))
+                .await
+                .unwrap()
+                .0;
+            assert!(page == stored, "the page of {limit} differs");
+        }
+        loads(store) - before
+    }
+
+    #[tokio::test]
+    async fn mixed_page_sizes_share_one_load() {
+        // Open items, and the loads when the smallest size comes first: one
+        // more only after a truncated page. Largest first is always one.
+        for (open, growing) in [
+            (1, 1),
+            (99, 1),
+            (100, 1),
+            (101, 2),
+            (200, 2),
+            (201, 2),
+            (202, 3),
+            (500, 3),
+            (501, 3),
+        ] {
+            for (limits, budget) in [([100, 201, 500], growing), ([500, 201, 100], 1)] {
+                let store = ReviewStore::in_memory();
+                seed(&store, open).await;
+                assert_eq!(poll(&store, &limits).await, budget, "{open} open");
+                // Whatever the order, an unchanged queue is not read again.
+                let again = poll(&store, &[201, 100, 500]).await;
+                assert_eq!(again, 0, "{open} open");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_invalidates_every_page_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviews.sqlite3");
+        let store = ReviewStore::open(&path).unwrap();
+        let other = ReviewStore::open(&path).unwrap();
+        seed(&store, 502).await;
+        assert_eq!(poll(&store, &[500, 201, 100]).await, 1);
+
+        // Whichever connection decides the oldest item, every size moves on
+        // by one, and the smallest poll is the first to see it.
+        for (writer, more) in [(&store, true), (&other, false)] {
+            let oldest = ids(&store, queue(1)).await.remove(0);
+            writer
+                .dispose(oldest.clone(), DispositionKind::Accepted, user(), None)
+                .await
+                .unwrap();
+            assert_eq!(poll(&store, &[100, 201, 500]).await, 3);
+            assert_eq!(poll(&store, &[100, 201, 500]).await, 0);
+            for limit in [100, 201, 500] {
+                let page = store.list(queue(limit)).await.unwrap();
+                assert_eq!(page.items.len(), limit);
+                assert!(page.items.iter().all(|item| item.id != oldest));
+                assert_eq!(page.has_more, limit < 500 || more);
+            }
+        }
+
+        // A filing after the last item held still moves `has_more`.
+        other.create(claim("late", None)).await.unwrap();
+        assert!(store.list(queue(500)).await.unwrap().has_more);
+        assert_eq!(poll(&store, &[500, 201, 100]).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_largest_page_is_held() {
+        let store = ReviewStore::in_memory();
+        seed(&store, 10).await;
+        for limit in [1, 3, 2, 6, 4] {
+            store.list(queue(limit)).await.unwrap();
+        }
+        assert_eq!(loads(&store), 3);
+        let held = inspect(&store, |queue| {
+            let held = queue.held.as_ref().unwrap();
+            (held.limit, held.page.items.len())
+        });
+        assert_eq!(held, (6, 6));
+    }
+
+    #[tokio::test]
+    async fn the_held_page_is_bounded_by_bytes() {
+        let store = ReviewStore::in_memory();
+        seed(&store, 3).await;
+        // Trailing spaces decode to the same item: bring the three bodies to
+        // exactly the bound.
+        store
+            .with(|db| {
+                let stored: i64 = db.query_row(
+                    "SELECT SUM(LENGTH(CAST(body AS BLOB))) FROM review_items",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let stored = usize::try_from(stored).unwrap();
+                db.execute(
+                    "UPDATE review_items SET body = body || ?1
+                     WHERE rowid = (SELECT MAX(rowid) FROM review_items)",
+                    [" ".repeat(MAX_BYTES - stored)],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll(&store, &[10, 10, 1]).await, 1);
+
+        store
+            .with(|db| {
+                db.execute(
+                    "UPDATE review_items SET body = body || ' '
+                     WHERE rowid = (SELECT MAX(rowid) FROM review_items)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // One byte over is read each time, and leaves the shorter page held.
+        assert_eq!(poll(&store, &[1]).await, 1);
+        assert_eq!(poll(&store, &[10, 10]).await, 2);
+        let held = inspect(&store, |queue| queue.held.as_ref().unwrap().limit);
+        assert_eq!(held, 1);
+        assert_eq!(poll(&store, &[1]).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_larger_page_leaves_the_shorter_one_answering() {
+        let store = ReviewStore::in_memory();
+        seed(&store, 5).await;
+        store
+            .with(|db| {
+                db.execute(
+                    "UPDATE review_items SET body = '{' || body
+                     WHERE rowid = (SELECT MAX(rowid) FROM review_items)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll(&store, &[2]).await, 1);
+        // The item after a page's last is decoded too, for `has_more`.
+        assert!(store.list(queue(4)).await.is_err());
+        assert!(store.list(queue(5)).await.is_err());
+        assert_eq!(loads(&store), 3);
+        assert_eq!(poll(&store, &[2, 1]).await, 0);
     }
 }
