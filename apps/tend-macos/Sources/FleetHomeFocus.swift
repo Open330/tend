@@ -12,6 +12,12 @@ enum FleetScreenQuestion {
         "\(hosted.id)|\(hosted.agent.agentSessionID)|\(hosted.agent.stateEnteredAt ?? "")|\(hosted.agent.lastNotification ?? "")"
     }
 
+    /// The wait a typed answer is for. Without the notice: a reminder about
+    /// the same question must not take the focus from the answer field.
+    static func wait(_ hosted: TendHostedAgent) -> String {
+        "\(hosted.id)|\(hosted.agent.agentSessionID)|\(hosted.agent.stateEnteredAt ?? "")|\(hosted.agent.awaitingReply?.question ?? "")"
+    }
+
     /// The notice names no question: "waiting on AskUserQuestion",
     /// "codex permission: shell".
     static func isMissing(_ hosted: TendHostedAgent) -> Bool {
@@ -101,6 +107,9 @@ struct FleetSettles<ID: Equatable & Sendable>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .disabled(settled != id)
+            // Forgotten at once, so going back to `id` within the moment
+            // waits again.
+            .onChange(of: id) { _ in settled = nil }
             .task(id: id) {
                 try? await Task.sleep(for: .milliseconds(700))
                 if !Task.isCancelled { settled = id }
@@ -237,7 +246,10 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear { lastIDs = ids }
+        .onAppear {
+            lastIDs = ids
+            if selectedID == nil { selectedID = ids.first }
+        }
         // While the person types, the list may change under them; what comes
         // next is decided when they stop.
         .onChange(of: ids) { ids in
@@ -248,7 +260,12 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
         }
         .onChange(of: selectedID) { id in
             if let target = attachment.target, target.work.id != id { attachment.stop(model: model) }
+            // Closing the details goes back to that item's question.
+            if id == nil { selectedID = detailsFor ?? ids.first }
             detailsFor = nil
+        }
+        .onChange(of: attachment.target?.work.id) { id in
+            if let id, selectedID != id { selectedID = id }
         }
         .onDisappear { attachment.stop(model: model) }
         .task(id: waitingAgents.map(FleetScreenQuestion.key)) {
@@ -546,7 +563,7 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
             Divider()
             FleetFocusAnswer(
                 model: model, attachment: attachment, work: work, hosted: hosted,
-                question: questions.line(for: hosted) ?? work.headline, open: open,
+                question: questions.line(for: hosted) ?? work.headline, screenLine: questions.line(for: hosted), open: open,
                 showDetails: { detailsFor = work.id }, reply: { reply(work) }
             )
         }
@@ -560,10 +577,15 @@ private struct FleetFocusAnswer<Reply: View>: View {
     let work: FleetWork
     let hosted: TendHostedAgent
     let question: String
+    /// The question last read off the screen: a new one reads its choices.
+    let screenLine: String?
     let open: (TendHostedAgent) -> Void
     let showDetails: () -> Void
     @ViewBuilder let reply: () -> Reply
     @Environment(\.colorScheme) private var colorScheme
+
+    /// The attached session, once the model has listed it.
+    @State private var listedSession: String?
 
     private var isAttached: Bool { attachment.target != nil }
 
@@ -586,7 +608,7 @@ private struct FleetFocusAnswer<Reply: View>: View {
                 }
                 .frame(maxHeight: 340)
                 .fixedSize(horizontal: false, vertical: true)
-                .modifier(FleetSettles(id: FleetScreenQuestion.key(hosted)))
+                .modifier(FleetSettles(id: FleetScreenQuestion.wait(hosted)))
                 Divider()
             } else if model.hostedAgent(id: hosted.id)?.agent.status.needsAttention == false {
                 Label("Answered. This agent is no longer waiting for you.", systemImage: "checkmark.circle.fill")
@@ -604,8 +626,14 @@ private struct FleetFocusAnswer<Reply: View>: View {
             }
         }
         // A refresh can see the end before the terminal does.
-        .task(id: session?.exited) {
-            if session?.exited == true { attachment.exited(model: model) }
+        .task(id: [attachment.sessionID, session.map { "\($0.exited)" }, "\(model.isConnected)"]) {
+            if let session {
+                listedSession = session.id
+                if session.exited { attachment.exited(model: model) }
+            } else if let id = attachment.sessionID, listedSession == id, model.isConnected {
+                // tendd restarted: it no longer has the session.
+                attachment.exited(model: model)
+            }
         }
     }
 
@@ -617,7 +645,7 @@ private struct FleetFocusAnswer<Reply: View>: View {
             // A choice read off the screen says its own question.
             if provider || !picks { questionText }
             if picks {
-                FleetChoicePanel(model: model, hosted: hosted) {
+                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine) {
                     VStack(alignment: .leading, spacing: 10) {
                         questionText
                         reply()

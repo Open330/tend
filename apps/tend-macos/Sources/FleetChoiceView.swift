@@ -10,6 +10,9 @@ import SwiftUI
 struct FleetChoicePanel<Fallback: View>: View {
     @ObservedObject var model: AppModel
     let hosted: TendHostedAgent
+    /// What someone else read as the question on that screen; the panel
+    /// reads its dialog again when it changes.
+    let screenLine: String?
     @ViewBuilder var fallback: () -> Fallback
 
     @State private var dialog: FleetChoiceDialog?
@@ -48,9 +51,10 @@ struct FleetChoicePanel<Fallback: View>: View {
         !ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ownWordsFor != fingerprint
     }
 
-    init(model: AppModel, hosted: TendHostedAgent, @ViewBuilder fallback: @escaping () -> Fallback) {
+    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, @ViewBuilder fallback: @escaping () -> Fallback) {
         self.model = model
         self.hosted = hosted
+        self.screenLine = screenLine
         self.fallback = fallback
     }
 
@@ -88,7 +92,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                 fallback()
             }
         }
-        .task(id: [hosted.agent.stateEnteredAt, hosted.agent.lastNotification]) { await load() }
+        .task(id: [hosted.agent.stateEnteredAt, hosted.agent.lastNotification, screenLine]) { await load() }
     }
 
     private var choiceBody: some View {
@@ -170,6 +174,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                         Button("Send selections") { performChoice(option: nil, words: nil, selection: multiSelection) }
                             .buttonStyle(.tendPrimary)
                             .disabled(sending || loading || multiSelection.isEmpty || selectionFor != fingerprint)
+                            .modifier(FleetSettles(id: fingerprint))
                     }
                 }
                 if !dialog.isMultipleSelection, let typed = dialog.options.first(where: \.takesText) {
