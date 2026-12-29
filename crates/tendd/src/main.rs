@@ -2095,6 +2095,62 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
     store.hydrate(initial).await;
 }
 
+/// A tmux pane kept for its scrollback can outlive its process. History
+/// alone must never recreate a live worker there after registry cleanup.
+/// Other backends may omit PIDs on ordinary live panes.
+fn history_can_seed(pane_id: &str, pid: u32) -> bool {
+    pid != 0 || tend::backend::pane_id_host_kind(pane_id) != Some(tend::backend::HostKind::Tmux)
+}
+
+#[test]
+fn history_skips_processless_tmux_panes_only() {
+    assert!(!history_can_seed("%281", 0));
+    assert!(history_can_seed("%281", 123));
+    assert!(history_can_seed("rmux:%281", 0));
+    assert!(history_can_seed("zellij:281", 0));
+}
+
+/// rmux can retain a dead pane's old PID, and a live shell can outlast
+/// its worker. A previous prompt cannot identify either as a running Claude.
+/// Only a pane read whole says that no Claude is there: when it could not be
+/// read and shows no other session, a root process that is `alive` keeps the
+/// row.
+fn claude_history_matches(
+    session: &str,
+    identity: Option<&tend::process_tree::PaneIdentities>,
+    alive: impl FnOnce() -> bool,
+) -> bool {
+    let shown = identity.is_some_and(|seen| {
+        seen.resumed.iter().any(|id| id == session)
+            || (seen.resumed.is_empty()
+                && seen
+                    .unnamed
+                    .iter()
+                    .any(|(_, kind)| *kind == tend::AgentKind::ClaudeCode))
+    });
+    shown || (identity.is_none_or(|seen| !seen.whole && seen.resumed.is_empty()) && alive())
+}
+
+#[test]
+fn history_rejects_dead_rmux_shells_and_replaced_sessions() {
+    let mut seen = tend::process_tree::PaneIdentities::default();
+    // Not read (`ps` failed, a limit): the root process decides.
+    assert!(!claude_history_matches("old", None, || false));
+    assert!(claude_history_matches("old", None, || true));
+    assert!(!claude_history_matches("old", Some(&seen), || false));
+    assert!(claude_history_matches("old", Some(&seen), || true));
+    seen.resumed.push("new".into());
+    assert!(!claude_history_matches("old", Some(&seen), || true));
+    seen.resumed.clear();
+    seen.whole = true;
+    assert!(!claude_history_matches("old", Some(&seen), || true));
+    seen.unnamed.push((12, tend::AgentKind::ClaudeCode));
+    assert!(claude_history_matches("old", Some(&seen), || true));
+    seen.resumed.push("new".into());
+    assert!(!claude_history_matches("old", Some(&seen), || true));
+    assert!(claude_history_matches("new", Some(&seen), || true));
+}
+
 /// An idle row for `pane`, rebuilt from its newest prompt in the history.
 fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
     tend::Agent {
@@ -2200,21 +2256,23 @@ async fn enrich_from_history(
     // resurrects a closed thread onto a stranger's pane. Seed a Codex entry
     // only where a live `codex resume <id>` proves it; the thread's next hook
     // re-registers it otherwise.
-    let codex_resumes: HashSet<(String, String)> = {
+    let scan = {
         let scanned = panes.clone();
         tokio::task::spawn_blocking(move || tend::process_tree::scan_codex_panes(&scanned))
             .await
-            .map(|scan| {
-                scan.resume_bindings
-                    .into_iter()
-                    .map(|binding| (binding.session_id, binding.pane.pane_id))
-                    .collect()
-            })
             .unwrap_or_default()
     };
+    let codex_resumes: HashSet<(String, String)> = scan
+        .resume_bindings
+        .into_iter()
+        .map(|binding| (binding.session_id, binding.pane.pane_id))
+        .collect();
 
     let mut candidates: Vec<tend::Agent> = Vec::new();
     for pane in &panes {
+        if !history_can_seed(&pane.pane_id, pane.pane_pid) {
+            continue;
+        }
         let has_real = snapshot.iter().any(|a| {
             a.pane.as_deref() == Some(pane.pane_id.as_str())
                 && !a
@@ -2231,6 +2289,19 @@ async fn enrich_from_history(
         };
         if entry.kind == tend::AgentKind::Codex
             && !codex_resumes.contains(&(entry.session_id.clone(), pane.pane_id.clone()))
+        {
+            continue;
+        }
+        if entry.kind == tend::AgentKind::ClaudeCode
+            && matches!(
+                tend::backend::pane_id_host_kind(&pane.pane_id),
+                Some(tend::backend::HostKind::Rmux | tend::backend::HostKind::Tmux)
+            )
+            && !claude_history_matches(
+                &entry.session_id,
+                scan.identities.get(&tend::process_tree::PaneKey::of(pane)),
+                || pane.pane_pid != 0 && tend::pane_process::is_alive(pane.pane_pid),
+            )
         {
             continue;
         }

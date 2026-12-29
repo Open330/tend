@@ -1173,14 +1173,20 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         .find(|prefix| id.starts_with(*prefix))
         .unwrap()
         .len();
+    // The real UUID may itself start with 000 or end in 99999999.
+    let alternate = |part: &str| if part.starts_with('0') { "1" } else { "0" };
     let cuts = [
         (
             id[..prefix + 3].to_owned(),
-            format!("{}{}", &id[..prefix], "0".repeat(3)),
+            format!("{}{}", &id[..prefix], alternate(&id[prefix..]).repeat(3)),
         ),
         (
             id[id.len() - 10..].to_owned(),
-            format!("{}{}", "9".repeat(8), &id[id.len() - 2..]),
+            format!(
+                "{}{}",
+                alternate(&id[id.len() - 10..]).repeat(8),
+                &id[id.len() - 2..]
+            ),
         ),
     ];
     for (cut, random) in cuts {

@@ -250,7 +250,7 @@ agent's open execute request holds files the session's folder covers. That
 refusal is definite and typed (not read from its wording), so the follow-up
 does not fail: it stays `accepted` with phase `waiting_on_conflict` and
 `conflict` (`waiting_since`, `attempts`, `next_retry_at`), and Tend offers
-it again by itself after a wait that doubles from 30 seconds to 10 minutes,
+it again by itself after a wait that doubles from 30 seconds to 1 hour,
 with jitter, until its original `expires_at` (then `failed`, `expired`).
 Each offer is the same follow-up: same id, dispatch id, key, text, session
 and machine (if the host name now reaches another machine: `failed`,
@@ -296,6 +296,57 @@ that was not found when it was sent is only a fingerprint), and the
 `device_followup_accepted` and `_handoff` lines are written before anything
 is sent; if they cannot be, nothing is (a follow-up still `reserving` when
 tendd restarts fails as `audit_unavailable`).
+
+### Continue one task across devices
+
+Devices paired to one hub can share a UUID in the optional `work` object
+of `send_followup` or `POST /api/device/followup`. For example, add
+`"work": {"id":"7418cc47-c6c2-4830-9ea2-23089e33248e","revision":1,"owner_epoch":1}`
+to the first instruction.
+
+- For a retry from the original device keep every field unchanged. For a
+  new instruction use a new key and increment the revision by one.
+- Increment the epoch by one only when handing off to another host or
+  session. All previous requests must have ended. Unknown delivery and
+  unanswered messages block handoff. A stale revision or unsafe transfer
+  returns 409 without sending anything and says the current revision, the
+  epoch and whether the work is still open. A session that is only missing
+  does not end the work: its host may still deliver the request to it. The
+  follow-up is then `unknown` with reason `session_ended` or
+  `session_replaced`. Close the request on that host to free the work.
+- `get_home.followup_work` shows up to 20 groups from this device's own
+  receipts. Pending counts exclude other devices. After automatic tracking
+  ends, `get_followup` can still verify a terminal record on the original
+  host. Finish before unpairing, as removing a device with an outstanding
+  delivery may leave no way to verify the end of that work. Continue it
+  under a new work UUID then.
+- Without `work`, a duplicate within 60 seconds from this device to a
+  different session in the same folder on the same host returns 409 while
+  the first instruction is outstanding. Matching instructions have identical
+  text (16+ characters) or both start with the same single issue key (such as `ABC-123`).
+  For independent tasks use separate
+  work UUIDs. Independent hubs and direct terminal input are outside this check.
+- Supported terminal prompt hooks give the later agent an advisory when another
+  session in the same local directory is working on the same prompt (16+
+  characters) or mentions the same single issue key within ten minutes.
+  Mailbox offers take priority. The hint carries no session ID or prompt
+  content and leaves the terminal input intact.
+- `list_hosts.version_status` compares connected hosts with the hub.
+  Run `python3 scripts/check-fleet-versions.py` on the hub for a read-only
+  check against the published release using gh and SSH. Add other SSH aliases
+  as arguments. A mismatch or unavailable host gives a nonzero exit code.
+  Add `--audit` to preview holds inactive for at least a minute, sessions
+  with multiple holds, orphaned read-only requests, idle workers and IPC
+  traffic. REVIEW indicates candidates for inspection. CHECK means a version
+  mismatch or incomplete data and exits nonzero. On that host inspect
+  `tend msg hold --older-than 1m`, `tend msg close-orphans` and
+  `tend workers prune`. These commands do not release holds or stop workers.
+  Use `--save PATH` to atomically replace a private, timestamped report in an existing directory. If release or inventory lookup fails, the scan reports CHECK and still checks reachable hosts. Pass required SSH aliases explicitly to cover inventory outages.
+  On Unix with Python 3, `--hub ALIAS` counts uncertain deliveries under
+  observation, past their last lookup, eligible for retry or overdue for a
+  check. A final lookup does not establish delivery. `--hashes FILE` compares
+  PATH binaries against SHA-256 values keyed by SSH alias or `local`, e.g.
+  `{"local":{"tend":"SHA256","tendd":"SHA256"}}`.
 
 ## Turning it on
 

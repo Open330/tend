@@ -138,3 +138,59 @@ async fn check_protected_notice(
         collaboration::RequestStatus::Queued
     );
 }
+
+#[tokio::test]
+async fn parallel_prompt_over_ipc_is_an_anonymous_hint_for_only_the_later_turn() {
+    use collaboration::turn_offer::TurnBoundaryEvent;
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("prompt.sock");
+    let store = Store::shared();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    for (pane, session, prompt) in [
+        ("%1", "earlier", "ABC-123 investigate private data"),
+        ("%2", "later", "ABC-123 fix it"),
+    ] {
+        add_collaboration_agent(&store, pane, session, AgentKind::Codex).await;
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: AgentId {
+                    kind: AgentKind::Codex,
+                    session_id: session.into(),
+                    surface: None,
+                    pane: Some(pane.into()),
+                    tmux_socket: Some("default".into()),
+                    cwd: Some(crate::test_paths::abs("/repo")),
+                },
+                prompt: prompt.into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+    }
+    let (shutdown, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let client = Client::new(socket);
+    for session in ["earlier", "later"] {
+        let hook = CollaborationOrigin {
+            exact_session: true,
+            pane: String::new(),
+            socket: None,
+            console: false,
+            agent_session_id: Some(session.into()),
+        };
+        let offers = client
+            .collaboration_turn_boundary_offer(&hook, TurnBoundaryEvent::PromptSubmit)
+            .await
+            .unwrap();
+        if session == "later" {
+            assert_eq!(offers, vec![serde_json::json!({"offer":"parallel_prompt"})]);
+        } else {
+            assert!(offers.is_empty());
+        }
+        assert!(client
+            .collaboration_turn_boundary_offer(&hook, TurnBoundaryEvent::Stop)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    let _ = shutdown.send(());
+    serving.await.unwrap();
+}

@@ -7,10 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Paired devices and external apps can continue one task across agents. A follow-up may carry a `work` id with a revision and an owner number, and Tend refuses one that is out of date or that would hand the work to another agent before the last one ended. Home lists the work a device sent.
+- When you give two agents in one folder the same prompt or the same issue key within ten minutes, the later one is told that another agent is already working on it. Your prompt is not blocked.
+- `scripts/check-fleet-versions.py` compares the Tend installed and running on your hosts with the published release. It changes nothing.
+
 ### Changed
+- A follow-up that names no `work` is refused when this device sent the same text, or one starting with the same issue key, to another agent in the same folder in the last minute and it is still open. A short text such as "continue" counts as the same only by its issue key.
+- A follow-up that waits for files another agent holds asks again at most once an hour, where it was every ten minutes, and at once when a follow-up it was waiting behind ends.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
 ### Fixed
+- An agent that has ended no longer comes back as idle when tendd restarts and its tmux or rmux pane is still open.
 - An answered question no longer stays on the agent's line in `tend watch`, the Mac app's Explore, the web and iPhone while it works on or is idle. A desktop notification that an agent finished does not repeat it either.
 - `tend status`, Home and notifications show what a Claude Code with Tend's hooks asks, instead of "Claude approval required".
 - A question from a Claude that Tend started is listed under Questions. It was an approval card whose Allow could not carry an answer.

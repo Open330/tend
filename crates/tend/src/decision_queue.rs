@@ -894,6 +894,28 @@ pub async fn read_pending_both(
     read_pending_views(reviews, collaboration, agents, read).await
 }
 
+/// A validated relay batch can ask for both non-external pages. Share
+/// source reads, without building the dashboard's counterpart lists.
+pub(crate) async fn relay_pages(
+    reviews: &crate::review::ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    agents: &[Agent],
+    limit: usize,
+) -> QueueViews {
+    read_pending_views(
+        reviews,
+        collaboration,
+        agents,
+        PendingRead {
+            view: PendingView::RelayPair,
+            operator: true,
+            limit,
+            budget: MAX_QUEUE_BYTES,
+        },
+    )
+    .await
+}
+
 /// Which pages one read builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingView {
@@ -902,6 +924,7 @@ enum PendingView {
     One(ExternalCards),
     /// Without external cards, both pages and each one's counterpart items.
     OwnerAndDevice,
+    RelayPair,
 }
 
 /// What one read of the queue asks for.
@@ -933,7 +956,7 @@ async fn read_pending_views(
     } = read;
     let external = match view {
         PendingView::One(external) => external,
-        PendingView::OwnerAndDevice => ExternalCards::Hide,
+        PendingView::OwnerAndDevice | PendingView::RelayPair => ExternalCards::Hide,
     };
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
@@ -1019,7 +1042,7 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    if !device {
+    let owner_page = |reviews: Vec<ReviewItem>| {
         let (mut items, cut) = bounded_by(
             candidates(reviews, ordered_waits(agents, false)).into_iter(),
             limit,
@@ -1027,13 +1050,23 @@ async fn read_pending_views(
             main_len,
         );
         finish(&mut items);
+        page(items, cut)
+    };
+    if !device {
         return QueueViews {
-            owner: page(items, cut),
+            owner: owner_page(reviews),
             ..QueueViews::default()
         };
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
     if view != PendingView::OwnerAndDevice {
+        // The relay needs the ordinary page separately, never as a
+        // fallback for a missing device page.
+        let owner = if view == PendingView::RelayPair {
+            owner_page(reviews.clone())
+        } else {
+            PendingQueue::default()
+        };
         let mut items = candidates(reviews, ordered_waits(agents, true));
         finish(&mut items);
         // Only what the device reads is kept: no stored counterpart.
@@ -1044,6 +1077,7 @@ async fn read_pending_views(
             device_len,
         );
         return QueueViews {
+            owner,
             device: Some(page(items, cut)),
             ..QueueViews::default()
         };

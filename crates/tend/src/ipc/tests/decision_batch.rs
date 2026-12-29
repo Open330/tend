@@ -177,6 +177,32 @@ async fn each_batch_read_serves_what_its_single_read_does() {
 }
 
 #[tokio::test]
+async fn every_filter_pair_matches_single_reads_in_either_order() {
+    let daemon = Daemon::start(waiting_store().await, CollaborationOptions::default()).await;
+    daemon.ask("sess-a", "Merge xreq_0123456789abcdef?").await;
+    daemon.ask("external:p1:e1", "External only?").await;
+    for omitted in 0..3 {
+        let mut request = batch([None; 3]);
+        request["reads"].as_array_mut().unwrap().remove(omitted);
+        for _ in 0..2 {
+            request["reads"].as_array_mut().unwrap().reverse();
+            let (reply, ..) = daemon.call(&request).await;
+            let results = reply["decision_queues"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            for (i, result) in results.iter().enumerate() {
+                let name = request["reads"][i]["external"].as_str().unwrap();
+                assert_eq!(result["external"], name);
+                assert_eq!(
+                    result["result"]["Ok"]["decision_queue"],
+                    daemon.single(name).await["decision_queue"]
+                );
+            }
+        }
+    }
+    daemon.finish().await;
+}
+
+#[tokio::test]
 async fn mixed_tokens_keep_their_own_outcomes_and_ledger_lines() {
     let daemon = Daemon::start(Store::shared(), CollaborationOptions::default()).await;
     // No external card: the `only` queue is empty, smaller than its token.

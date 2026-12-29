@@ -199,6 +199,17 @@ pub(super) fn summary(snapshot: &Value) -> Value {
                 .filter_map(Value::as_object)
                 .map(|host| {
                     let mut out = pick(host, SUMMARY_FIELDS);
+                    // A disconnected host may carry yesterday's version.
+                    let version = match (
+                        host.get("state").and_then(Value::as_str),
+                        host.get("tend_version").and_then(Value::as_str),
+                    ) {
+                        (Some("online"), Some(env!("CARGO_PKG_VERSION"))) => "matches_hub",
+                        (Some("online"), Some(v)) if !v.is_empty() => "differs_from_hub",
+                        _ => "unverified",
+                    };
+                    out.insert("version_status".into(), json!(version));
+                    out.insert("hub_version".into(), json!(env!("CARGO_PKG_VERSION")));
                     let agents = host
                         .get("remote")
                         .and_then(|remote| remote.get("agents"))
@@ -1762,6 +1773,7 @@ pub(super) async fn home(
     // Every host's cards and history combined: projected here, never read
     // back by the redactor (whose read-back limit would refuse a large one).
     let mut projected = device_board(&board, Some(&history));
+    projected["followup_work"] = state.devices.work_board(&device.id);
     projected["remote_approvals"] = json!(crate::dashboard::decisions::remote_approvals(
         &state,
         Some(&device)
