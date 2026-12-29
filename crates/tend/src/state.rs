@@ -966,7 +966,7 @@ pub enum PromptOrigin {
 }
 
 fn parallel_work(current: &Agent, other: &Agent, now: OffsetDateTime) -> bool {
-    use crate::collaboration::turn_offer::issue_key;
+    use crate::collaboration::turn_offer::{issue_key, SAME_TEXT_LEAST};
     let (Some(at), Some(previous), Some(dir), Some(a), Some(b)) = (
         current.last_prompt_at,
         other.last_prompt_at,
@@ -992,7 +992,7 @@ fn parallel_work(current: &Agent, other: &Agent, now: OffsetDateTime) -> bool {
     {
         return false;
     }
-    (a.trim().chars().count() >= 16 && a.split_whitespace().eq(b.split_whitespace()))
+    (a.trim().chars().count() >= SAME_TEXT_LEAST && a.split_whitespace().eq(b.split_whitespace()))
         || issue_key(a).is_some_and(|id| issue_key(b) == Some(id))
 }
 
@@ -4766,6 +4766,9 @@ mod tests {
         assert!(parallel_work(&b, &a, now));
         assert!(!parallel_work(&a, &b, now));
         b.last_prompt = Some("ABC-123 ABC-456".into());
+        assert!(!parallel_work(&b, &a, now));
+        a.last_prompt = Some("UTF-8 parser".into());
+        b.last_prompt = Some("UTF-8 docs".into());
         assert!(!parallel_work(&b, &a, now));
         a.last_prompt = Some("fix this particular test failure".into());
         b.last_prompt = a.last_prompt.clone();

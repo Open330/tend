@@ -309,16 +309,19 @@ to the first instruction.
 - Increment the epoch by one only when handing off to another host or
   session. All previous requests must have ended. Unknown delivery and
   unanswered messages block handoff. A stale revision or unsafe transfer
-  returns 409 without sending anything.
+  returns 409 without sending anything and says the current revision, the
+  epoch and whether the work is still open. A session that is only missing
+  does not end the work: its host may still deliver the request to it.
 - `get_home.followup_work` shows up to 20 groups from this device's own
   receipts. Pending counts exclude other devices. After automatic tracking
   ends, `get_followup` can still verify a terminal record on the original
   host. Finish before unpairing, as removing a device with an outstanding
-  delivery may leave no way to verify the end of that work.
+  delivery may leave no way to verify the end of that work. Continue it
+  under a new work UUID then.
 - Without `work`, a duplicate within 60 seconds from this device to a
   different session in the same folder on the same host returns 409 while
   the first instruction is outstanding. Matching instructions have identical
-  text or both start with the same single issue key (such as `ABC-123`).
+  text (16+ characters) or both start with the same single issue key (such as `ABC-123`).
   For independent tasks use separate
   work UUIDs. Independent hubs and direct terminal input are outside this check.
 - Supported terminal prompt hooks give the later agent an advisory when another

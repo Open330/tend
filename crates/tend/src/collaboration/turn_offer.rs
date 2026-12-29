@@ -60,6 +60,14 @@ pub const PROTECTED_STOP: &str = "protected_pending_at_stop";
 /// Only opted-in prompt hooks understand this context-only signal.
 pub const PARALLEL_PROMPT: &str = "parallel_prompt";
 
+/// The shortest prompt whose repetition says it is the same work.
+pub(crate) const SAME_TEXT_LEAST: usize = 16;
+/// Names written like an issue key that are not one.
+const NOT_A_TRACKER: &[&str] = &[
+    "AES", "CP", "CVE", "GB", "GPT", "HTTP", "ISO", "MD", "RFC", "RSA", "SHA", "TLS", "UCS", "UTC",
+    "UTF",
+];
+
 /// A single, explicit issue reference. Lists and ambiguous instructions
 /// have no implicit task identity. Do not infer intent from prose similarity.
 pub(crate) fn issue_key(text: &str) -> Option<&str> {
@@ -70,6 +78,7 @@ pub(crate) fn issue_key(text: &str) -> Option<&str> {
         };
         if (2..=10).contains(&project.len())
             && project.bytes().all(|b| b.is_ascii_uppercase())
+            && !NOT_A_TRACKER.contains(&project)
             && (1..=10).contains(&number.len())
             && number.bytes().all(|b| b.is_ascii_digit())
             && !number.starts_with('0')

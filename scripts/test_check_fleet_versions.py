@@ -27,6 +27,17 @@ class FleetReportTests(unittest.TestCase):
             self.assertEqual(out.stat().st_mode & 0o077, 0)
             self.assertEqual(list(out.parent.iterdir()), [out])
 
+    def test_disabled_host_is_not_contacted(self):
+        inventory = ('[{"local":true},{"local":false,"state":"disabled","ssh_target":"off"},'
+                     '{"local":false,"state":"offline","ssh_target":"on"}]')
+        asked = []
+        with patch.object(fleet.sys, "argv", ["check"]), \
+                patch.object(fleet, "run", side_effect=["v1.2.3", inventory]), \
+                patch.object(fleet, "check", side_effect=lambda h, *_: (asked.append(h) or True, "")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fleet.main(), 0)
+        self.assertCountEqual(asked, [None, "on"])
+
     def test_release_outage_or_mismatch_keeps_audit_without_green_status(self):
         for expected in [None, "1.2.4"]:
             outputs = ["tend 1.2.3", "tendd 1.2.3", '{"running":true,"version":"1.2.3"}']

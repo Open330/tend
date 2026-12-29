@@ -4,6 +4,9 @@ use super::{refresh::RefreshState, ApprovedBy, Device, PushRow, Scope, MAX_DEVIC
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
+/// How many later revisions, of any work, a finished one is kept for.
+const WORK_KEPT: i64 = 10_000;
+
 /// `MXDV`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_4456;
 /// 1: phase 1 (every device may decide). 2: adds `scope`; a version 1
@@ -521,16 +524,25 @@ impl Storage {
     pub(super) fn followups(&self) -> io::Result<Vec<super::followup::Followup>> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT record, outcome FROM device_followups ORDER BY updated_at, id")
+            .prepare(
+                "SELECT record, outcome, work, revision, epoch FROM device_followups \
+                 LEFT JOIN work_revisions ON request = id ORDER BY updated_at, id",
+            )
             .map_err(io::Error::other)?;
         let rows = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<u32>>(3)?,
+                    row.get::<_, Option<u32>>(4)?,
+                ))
             })
             .map_err(io::Error::other)?;
         let mut out = Vec::new();
         for row in rows {
-            let (record, outcome) = row.map_err(io::Error::other)?;
+            let (record, outcome, work, revision, epoch) = row.map_err(io::Error::other)?;
             let mut followup = serde_json::from_str::<super::followup::Followup>(&record)
                 .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?;
             // Rewritten by an older tendd: its outcome is in its own column.
@@ -539,9 +551,37 @@ impl Storage {
                     followup.outcome = kept;
                 }
             }
+            // Its work, which that tendd dropped, is in the fence.
+            if let (None, Some(id), Some(revision), Some(owner_epoch)) = (
+                followup.work,
+                work.and_then(|id| uuid::Uuid::parse_str(&id).ok()),
+                revision,
+                epoch,
+            ) {
+                followup.work = Some(super::followup::Work {
+                    id,
+                    revision,
+                    owner_epoch,
+                });
+            }
             out.push(followup.loaded());
         }
         Ok(out)
+    }
+
+    /// Bring each loaded follow-up's fence to what its row says: an older
+    /// tendd moves the row and not the fence.
+    pub(super) fn sync_work(&self, followups: &[super::followup::Followup]) -> io::Result<()> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        for followup in followups.iter().filter(|f| f.work.is_some()) {
+            tx.execute(
+                "UPDATE work_revisions SET active = ?2 WHERE request = ?1 AND active != ?2",
+                params![followup.id, followup.holds_work()],
+            )
+            .map_err(io::Error::other)?;
+        }
+        tx.commit().map_err(io::Error::other)
     }
 
     /// A compact fence survives device removal and receipt expiry. It
@@ -583,6 +623,13 @@ impl Storage {
                 [id],
             )
             .map_err(io::Error::other)?;
+            // Finished work far in the past is forgotten; open work never.
+            tx.execute(
+                "DELETE FROM work_revisions WHERE active=0 AND rowid <
+                (SELECT MAX(rowid) FROM work_revisions) - ?1",
+                [WORK_KEPT],
+            )
+            .map_err(io::Error::other)?;
         }
         tx.execute(
             "INSERT INTO device_followups (id, device_id, key, record, updated_at, outcome) \
@@ -612,6 +659,7 @@ impl Storage {
         let mut record = serde_json::to_value(followup.stored()).map_err(io::Error::other)?;
         if let Some(fields) = record.as_object_mut() {
             fields.remove("outcome");
+            fields.remove("work");
         }
         self.connection()?
             .execute(

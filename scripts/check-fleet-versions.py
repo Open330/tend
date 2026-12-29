@@ -202,6 +202,9 @@ def main():
         if isinstance(inventory, list):
             inventory_ok = any(h.get("local") is True for h in inventory)
             for host in inventory:
+                # Switched off by its owner: only named explicitly.
+                if host.get("local") is False and host.get("state") == "disabled":
+                    continue
                 if host.get("local") is False and isinstance(host.get("ssh_target"), str):
                     aliases.add(host["ssh_target"])
                 elif host.get("local") is not True:

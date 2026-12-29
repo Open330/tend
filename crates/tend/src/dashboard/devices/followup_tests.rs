@@ -2354,14 +2354,26 @@ async fn work_legacy_duplicate_filter_has_a_short_window() {
         agent("s2", "%4", "idle")
     ]))
     .await;
-    let (_, first) = rig.send(&key(), "s1", "continue").await;
-    assert_eq!(
-        rig.send(&key(), "s2", "continue").await.0,
-        StatusCode::CONFLICT
-    );
+    let text = "fix the failing parser test";
+    let (_, first) = rig.send(&key(), "s1", text).await;
+    assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::CONFLICT);
     rig.state.devices.age_followups(61);
-    assert_eq!(rig.send(&key(), "s2", "continue").await.0, StatusCode::OK);
-    assert_eq!(rig.sends(), 2);
+    assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::OK);
+    // A short word is said to every agent, and `UTF-8` is no issue.
+    for text in ["continue", "UTF-8 output, please check"] {
+        for session in ["s1", "s2"] {
+            let text = format!(
+                "{text}{}",
+                if session == "s1" || text == "continue" {
+                    ""
+                } else {
+                    " again"
+                }
+            );
+            assert_eq!(rig.send(&key(), session, &text).await.0, StatusCode::OK);
+        }
+    }
+    assert_eq!(rig.sends(), 6);
     assert_eq!(first["state"], "delivered");
 }
 
@@ -2403,4 +2415,107 @@ async fn work_issue_prefix_deduplicates_reworded_commands_but_not_mentions() {
             .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn work_stays_owned_while_the_host_still_holds_an_unread_request() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    rig.host.lock().unwrap().deliver = false;
+    let work = key();
+    let send = |value| {
+        call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(&rig.token),
+            Some(value),
+        )
+    };
+    let (_, first) = send(instruction(&work, "s1", 1, 1)).await;
+    assert_eq!(first["phase"], "handed_off", "{first}");
+    // Its session is missing from one snapshot; the host would still
+    // deliver the request when it returns.
+    set_host(&rig.store, "online", json!([agent("s2", "%4", "idle")])).await;
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&first["id"]).await;
+    assert_eq!(now["state"], "unknown", "{now}");
+    let (status, refused) = send(instruction(&work, "s2", 2, 2)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(refused
+        .to_string()
+        .contains("revision 1, owner_epoch 1, still open"));
+    // The host closing it unread is an end.
+    for request in rig.host.lock().unwrap().requests.values_mut() {
+        request.status = crate::collaboration::RequestStatus::Cancelled;
+    }
+    rig.state.devices.followups_due();
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(rig.get(&first["id"]).await["holds_work"], false);
+    let (status, out) = send(instruction(&work, "s2", 2, 2)).await;
+    assert!(status.is_success(), "{out}");
+}
+
+#[tokio::test]
+async fn work_open_on_one_machine_is_not_continued_on_another_behind_the_same_name() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let work = key();
+    let send = |value| {
+        call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(&rig.token),
+            Some(value),
+        )
+    };
+    assert_eq!(send(instruction(&work, "s1", 1, 1)).await.0, StatusCode::OK);
+    rig.host.lock().unwrap().node = Some("node-other".into());
+    set_host_node(&rig.store, "node-other", json!([agent("s1", "%3", "idle")])).await;
+    let (_, out) = send(instruction(&work, "s1", 2, 1)).await;
+    assert_eq!(out["reason"], "host_refused", "{out}");
+    assert_eq!(rig.sends(), 1);
+}
+
+#[tokio::test]
+async fn work_survives_an_older_tendd_rewriting_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _, _) = fleet(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let work = key();
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime.clone(), None, Some(devices));
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (_, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(instruction(&work, "s1", 1, 1)),
+    )
+    .await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    // The older one drops `work`, ends the row and leaves the fence open.
+    let mut row = state.devices.followup(&id).unwrap();
+    row.state = super::followup::FollowupState::Failed;
+    let storage = state.devices.storage().unwrap().unwrap();
+    storage.put_followup_as_older(&row).unwrap();
+    let id = uuid::Uuid::parse_str(&work).unwrap();
+    assert!(storage.work_head(id).unwrap().unwrap().active);
+    drop((app, state));
+
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let storage = devices.storage().unwrap().unwrap();
+    assert!(!storage.work_head(id).unwrap().unwrap().active);
+    let state = app_state(config(true), runtime, None, Some(devices));
+    let row = state.devices.followup(out["id"].as_str().unwrap()).unwrap();
+    assert_eq!(super::followup::view(&row)["work"]["id"], work);
 }

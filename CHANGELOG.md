@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/check-fleet-versions.py` compares the Tend installed and running on your hosts with the published release. It changes nothing.
 
 ### Changed
-- A follow-up that names no `work` is refused when this device sent the same text, or one starting with the same issue key, to another agent in the same folder in the last minute and it is still open.
+- A follow-up that names no `work` is refused when this device sent the same text, or one starting with the same issue key, to another agent in the same folder in the last minute and it is still open. A text shorter than 16 characters, such as "continue", is never refused.
 - A follow-up that waits for files another agent holds asks again at most once an hour, where it was every ten minutes, and at once when a follow-up it was waiting behind ends.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
