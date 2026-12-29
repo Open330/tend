@@ -108,10 +108,10 @@ async fn a_change_racing_the_ack_is_delivered_from_either_store() {
         let reviews = ReviewStore::in_memory();
         let (mut server, mut client) = Stream::pair().await.unwrap();
         // Hold the ACK back: fill the daemon's send buffer, unread.
-        let filler = vec![b'\n'; 65536];
+        let chunk = vec![b'\n'; 65536];
         let mut filled = 0;
         while let Ok(written) =
-            tokio::time::timeout(Duration::from_millis(30), server.write(&filler)).await
+            tokio::time::timeout(Duration::from_millis(30), server.write(&chunk)).await
         {
             filled += written.unwrap();
         }

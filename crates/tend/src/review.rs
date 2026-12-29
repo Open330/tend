@@ -655,7 +655,7 @@ impl std::fmt::Debug for ReviewStore {
             .field("classifies_summaries", &self.agents.is_some())
             .field("reads_fleet", &self.fleet.get().is_some())
             .field("card_key_read", &self.card_key.get().is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

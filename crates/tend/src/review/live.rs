@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(loads(&store), 1);
 
         let id = other.create(claim("a", None)).await.unwrap().id;
-        assert_eq!(ids(&store, queue(10)).await, [id.clone()]);
+        assert_eq!(ids(&store, queue(10)).await, std::slice::from_ref(&id));
         other
             .dispose(id, DispositionKind::Accepted, user(), None)
             .await

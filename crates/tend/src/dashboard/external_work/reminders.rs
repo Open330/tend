@@ -114,7 +114,7 @@ async fn claim(
     now: i64,
 ) -> std::io::Result<bool> {
     Ok(relay.store.reminder_open(reminder, now)?
-        && unanswered(relay, &card.approval_request_id).await
+        && unanswered(relay, &card.approval_request).await
         && relay.store.claim_reminder(reminder, now)?)
 }
 

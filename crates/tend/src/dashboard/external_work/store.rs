@@ -1263,7 +1263,7 @@ impl Store {
                     participant_id: row.get(2)?,
                     workspace_id: row.get(3)?,
                     work_id: row.get(4)?,
-                    approval_request_id: row.get(5)?,
+                    approval_request: row.get(5)?,
                 })
             })
             .map_err(io::Error::other)?
@@ -1355,7 +1355,8 @@ pub(in crate::dashboard) struct AwaitingCard {
     pub participant_id: String,
     pub workspace_id: String,
     pub work_id: String,
-    pub approval_request_id: String,
+    /// The approval card's mailbox request id.
+    pub approval_request: String,
 }
 
 /// One expiry warning: a row, the deadline it is about, and how many seconds
