@@ -22,7 +22,11 @@ type Result<T> = std::result::Result<T, String>;
 const DEFAULT_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DISCOVERY_ENTRIES: usize = 250_000;
 const MAX_LINE: usize = 8 * 1024 * 1024;
-const CACHE_SCHEMA_VERSION: u32 = 4;
+const CACHE_SCHEMA_VERSION: u32 = 5;
+/// Rows migrated per transaction when version 4 drops its duplicate text.
+const MIGRATION_BATCH: i64 = 20_000;
+/// Migration time per open; a large cache finishes over several searches.
+const MIGRATION_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -274,7 +278,7 @@ impl RecordStore {
             if version > CACHE_SCHEMA_VERSION {
                 return Err("record cache was created by a newer Tend version".into());
             }
-            if version != CACHE_SCHEMA_VERSION {
+            if version < 4 {
                 tx.execute_batch("DROP TRIGGER IF EXISTS records_insert;DROP TRIGGER IF EXISTS records_delete;
                     DROP TABLE IF EXISTS records_fts;DROP TABLE IF EXISTS source_chunks;DROP TABLE IF EXISTS events;DROP TABLE IF EXISTS sources;
                     CREATE TABLE sources(path TEXT PRIMARY KEY,size INTEGER NOT NULL,modified TEXT NOT NULL,offset INTEGER NOT NULL,line INTEGER NOT NULL,context TEXT NOT NULL,
@@ -285,10 +289,29 @@ impl RecordStore {
                     CREATE VIRTUAL TABLE records_fts USING fts5(text,content='events',content_rowid='rowid');
                     CREATE TRIGGER records_insert AFTER INSERT ON events BEGIN INSERT INTO records_fts(rowid,text) VALUES(new.rowid,new.text);END;
                     CREATE TRIGGER records_delete AFTER DELETE ON events BEGIN INSERT INTO records_fts(records_fts,rowid,text) VALUES('delete',old.rowid,old.text);END;
-                    PRAGMA user_version=4;").map_err(|e|e.to_string())?;
+                    PRAGMA user_version=5;").map_err(|e|e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
-            sqlite_retry(|| conn.execute_batch("VACUUM;PRAGMA wal_checkpoint(TRUNCATE);"))?;
+            // Version 4 rows read correctly here too, so an unfinished
+            // migration leaves the cache usable and compacts it once done.
+            if version != 4 || migrate_v4(&mut conn, MIGRATION_BUDGET)? {
+                if version == 4 {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|e| e.to_string())?;
+                    let version: u32 = tx
+                        .query_row("PRAGMA user_version", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    if version == 4 {
+                        tx.execute_batch(
+                            "DROP TABLE IF EXISTS schema5_progress;PRAGMA user_version=5;",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
+                sqlite_retry(|| conn.execute_batch("VACUUM;PRAGMA wal_checkpoint(TRUNCATE);"))?;
+            }
         }
         conn.execute_batch("CREATE TEMP TABLE selected_sources(path TEXT PRIMARY KEY);")
             .map_err(|e| e.to_string())?;
@@ -387,9 +410,9 @@ impl RecordStore {
         let mut hits = Vec::new();
         for row in rows {
             let (metadata, search_text, rank) = row.map_err(|e| e.to_string())?;
-            let mut event: Event = serde_json::from_str(&metadata).map_err(|e| e.to_string())?;
-            let text = std::mem::take(&mut event.text);
             let lower = search_text.to_lowercase();
+            let mut event = stored_event(&metadata, search_text)?;
+            let text = std::mem::take(&mut event.text);
             let matched_terms: Vec<_> = plan
                 .terms
                 .iter()
@@ -749,10 +772,103 @@ fn sqlite_retry<T>(mut operation: impl FnMut() -> rusqlite::Result<T>) -> Result
 
 fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     let metadata: String = row.get(0)?;
-    let e: Event = serde_json::from_str(&metadata).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    Ok(e)
+    let text: String = row.get(1)?;
+    stored_event(&metadata, text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    })
+}
+
+#[derive(Serialize)]
+struct StoredRef<'a> {
+    #[serde(flatten)]
+    event: &'a Event,
+    text_len: usize,
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    event: Event,
+    /// Byte length of the displayed text, which prefixes the `text` column.
+    /// Absent in rows written before schema 5, whose metadata keeps the text.
+    #[serde(default)]
+    text_len: Option<usize>,
+}
+
+/// Event metadata without its text. The `text` column is the displayed text,
+/// optionally followed by a newline and an escape-normalized search view.
+fn stored_metadata(event: &mut Event) -> Result<String> {
+    let text = std::mem::take(&mut event.text);
+    let metadata = serde_json::to_string(&StoredRef {
+        event,
+        text_len: text.len(),
+    });
+    event.text = text;
+    metadata.map_err(|e| e.to_string())
+}
+
+fn stored_event(metadata: &str, mut text: String) -> Result<Event> {
+    let Stored {
+        mut event,
+        text_len,
+    } = serde_json::from_str(metadata).map_err(|e| e.to_string())?;
+    if let Some(len) = text_len {
+        if !(text.len() == len || text.as_bytes().get(len) == Some(&b'\n')) {
+            return Err(format!(
+                "cached text of {} does not match its length",
+                event.event_id
+            ));
+        }
+        text.truncate(len);
+        event.text = text;
+    }
+    Ok(event)
+}
+
+/// Schema 4 kept each event's text twice: in `text` and inside `metadata`.
+/// Drop the metadata copy in bounded transactions. Rows already rewritten, or
+/// whose text column does not start with that copy, are left as they are; both
+/// forms read correctly, so an interrupted or time-bounded migration resumes
+/// from its saved position on the next open. Only `metadata` changes, which no
+/// FTS trigger observes. Returns true when every row has been visited.
+fn migrate_v4(conn: &mut Connection, budget: Duration) -> Result<bool> {
+    let started = Instant::now();
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema5_progress(next INTEGER NOT NULL);")
+        .map_err(|e| e.to_string())?;
+    loop {
+        if started.elapsed() >= budget {
+            return Ok(false);
+        }
+        let done = sqlite_retry(|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let start: i64 = tx.query_row(
+                "SELECT coalesce((SELECT max(next) FROM schema5_progress),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            let last: i64 = tx.query_row("SELECT coalesce(max(rowid),0) FROM events", [], |r| {
+                r.get(0)
+            })?;
+            if start >= last {
+                return Ok(true);
+            }
+            let end = start + MIGRATION_BATCH;
+            tx.execute(
+                "UPDATE events SET metadata=json_set(metadata,'$.text','','$.text_len',octet_length(json_extract(metadata,'$.text')))
+                 WHERE rowid>?1 AND rowid<=?2 AND json_type(metadata,'$.text_len') IS NULL AND json_type(metadata,'$.text')='text'
+                 AND instr(json_extract(metadata,'$.text'),char(0))=0
+                 AND (text=json_extract(metadata,'$.text') OR substr(text,1,length(json_extract(metadata,'$.text'))+1)=json_extract(metadata,'$.text')||char(10))",
+                params![start, end],
+            )?;
+            tx.execute("DELETE FROM schema5_progress", [])?;
+            tx.execute("INSERT INTO schema5_progress VALUES(?)", [end])?;
+            tx.commit()?;
+            Ok(false)
+        })?;
+        if done {
+            return Ok(true);
+        }
+    }
 }
 
 fn filter_in(
