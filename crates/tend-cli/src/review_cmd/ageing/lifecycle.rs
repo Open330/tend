@@ -403,6 +403,14 @@ mod tests {
 
     const NOW: OffsetDateTime = datetime!(2026-12-29 12:00 UTC);
 
+    /// Two checkouts, absolute on the host: `/a` has no drive on Windows, so
+    /// evidence validation refuses it there.
+    const REPOS: [&str; 2] = if cfg!(windows) {
+        [r"C:\a", r"C:\b"]
+    } else {
+        ["/a", "/b"]
+    };
+
     /// One edit to a result.
     type Change = fn(&mut ReviewItem);
 
@@ -548,11 +556,16 @@ mod tests {
         let mut first = pointing(
             result("rv_1", 20, 1, work(None), "done"),
             &json!([
-                {"kind": "diff", "range": "main..HEAD", "repo": "/a"},
+                {"kind": "diff", "range": "main..HEAD", "repo": REPOS[0]},
                 {"kind": "test", "command": "cargo test", "passed": true},
             ]),
         );
         let decision = first.decision.as_mut().unwrap();
+        assert_eq!(
+            Evidence::parse("diff:main..HEAD", Some(REPOS[0])).as_ref(),
+            Ok(&decision.evidence[0]),
+            "the fixture is valid evidence on this host"
+        );
         decision.options = vec!["merge".into(), "hold".into()];
         decision.recommendation = Some("merge".into());
         first.verification = serde_json::from_value(json!({
@@ -579,7 +592,7 @@ mod tests {
             }),
             ("diff repo", |item| {
                 item.decision.as_mut().unwrap().evidence[0] =
-                    Evidence::parse("diff:main..HEAD", Some("/b")).unwrap();
+                    Evidence::parse("diff:main..HEAD", Some(REPOS[1])).unwrap();
             }),
             ("unknown diff repo", |item| {
                 item.decision.as_mut().unwrap().evidence[0] =
