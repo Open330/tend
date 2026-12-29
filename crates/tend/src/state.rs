@@ -6275,6 +6275,10 @@ mod tests {
                 "Claude asks: Which database?",
             ),
             (
+                "Claude approval required: Claude needs your input",
+                "Claude asks: Which database?",
+            ),
+            (
                 "Claude approval required: Claude needs your permission to use Bash",
                 "Claude approval required: Claude needs your permission to use Bash",
             ),

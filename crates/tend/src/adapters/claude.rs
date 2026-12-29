@@ -172,7 +172,7 @@ pub fn is_question(message: &str) -> bool {
 
 /// Whether `message` is Claude's own notice of the question the row already
 /// shows (`shown`). It comes seconds after the tool call, and says only that
-/// Claude needs permission.
+/// Claude needs permission or, in newer versions, input.
 pub(crate) fn repeats_question(shown: Option<&str>, message: &str) -> bool {
     shown.is_some_and(is_question)
         && message
@@ -182,6 +182,7 @@ pub(crate) fn repeats_question(shown: Option<&str>, message: &str) -> bool {
                     rest,
                     "Claude needs your permission"
                         | "Claude needs your permission to use AskUserQuestion"
+                        | "Claude needs your input"
                 )
             })
 }
