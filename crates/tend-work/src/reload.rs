@@ -2058,6 +2058,7 @@ fn relaunch_command_without_home(pane: &PaneShape) -> Option<String> {
                 ),
                 None => argv.to_vec(),
             };
+            tend::adapters::claude::restore_session_hooks(&words);
             match session.map(|agent| agent.kind.as_str()) {
                 Some("claude_code") if !words.iter().any(|w| w == "--resume") => {
                     words.extend(["--resume".to_owned(), session?.session_id.clone()]);

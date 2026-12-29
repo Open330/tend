@@ -1116,10 +1116,20 @@ fn has_settings_option(options: &[String]) -> bool {
 
 /// Whether a launch of `agent` with these options reports to Tend with no
 /// change to the person's own settings: Claude takes the hooks for one
-/// session. A settings option of the person's own is left alone.
+/// session, from a file that has to be there. A settings option of the
+/// person's own is left alone.
 #[must_use]
 pub fn carries_hooks(agent: AgentProgram, options: &[String]) -> bool {
-    agent == AgentProgram::Claude && !has_settings_option(options)
+    agent == AgentProgram::Claude
+        && !has_settings_option(options)
+        && session_hooks_dir().is_some_and(|directory| {
+            tend::adapters::claude::write_session_hooks(&directory, true).is_ok()
+        })
+}
+
+/// Where those files are kept.
+fn session_hooks_dir() -> Option<PathBuf> {
+    tend::paths::data_dir().map(|root| root.join("tend"))
 }
 
 /// Give a Claude the person starts through Tend its hooks for this session
@@ -1137,14 +1147,15 @@ fn configure_session_hooks(
 ) {
     if purpose != tend::collaboration::LaunchPurpose::Primary
         || installed
-        || !carries_hooks(agent, options)
+        || agent != AgentProgram::Claude
+        || has_settings_option(options)
     {
         return;
     }
     let Some(directory) = directory else {
         return;
     };
-    match write_session_hooks(directory, cards) {
+    match tend::adapters::claude::write_session_hooks(directory, cards) {
         // The value is one argument: the flag must not take the next one.
         Ok(path) => {
             options.splice(
@@ -1158,54 +1169,25 @@ fn configure_session_hooks(
     }
 }
 
-/// The settings file such sessions share, rewritten only when it differs.
-fn write_session_hooks(directory: &Path, cards: bool) -> std::io::Result<PathBuf> {
-    let mut settings = tend::adapters::claude::session_hook_settings();
-    let mut name = "claude-session-hooks.json";
-    if cards {
-        name = "claude-task-hooks.json";
-        if let Some(hooks) = settings["hooks"]["PermissionRequest"].as_array_mut() {
-            hooks.push(permission_card_hook());
-        }
-    }
-    let path = directory.join(name);
-    let mut text = serde_json::to_string_pretty(&settings)?;
-    text.push('\n');
-    if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
-        return Ok(path);
-    }
-    std::fs::create_dir_all(directory)?;
-    // Renamed into place: a Claude starting now never reads half of it.
-    let partial = directory.join(format!(".claude-session-hooks.{}", uuid::Uuid::new_v4()));
-    std::fs::write(&partial, text)?;
-    if let Err(error) = std::fs::rename(&partial, &path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
-    }
-    Ok(path)
-}
-
-/// Whether the settings the launched Claude reads already carry tend's
-/// hooks. A launch through a configured account names its own folder; what
-/// `aas` picks is not known here, and Claude runs a repeated hook once.
+/// Whether the settings the launched Claude reads are known to carry tend's
+/// hooks. An account's folder is known only when its launch names it; what
+/// `aas` or an env file picks is not, and counts as missing: Claude runs a
+/// hook named twice once.
 fn claude_hooks_installed(
     routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
 ) -> bool {
-    let home = routed
-        .and_then(|routed| routed.as_ref().ok())
-        .and_then(|routed| {
-            routed
-                .launcher
-                .iter()
-                .find_map(|word| word.strip_prefix("CLAUDE_CONFIG_DIR="))
-        })
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")));
+    let home = if let Some(Ok(routed)) = routed {
+        routed
+            .launcher
+            .iter()
+            .find_map(|word| word.strip_prefix("CLAUDE_CONFIG_DIR="))
+            .map(PathBuf::from)
+    } else {
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+    };
     home.and_then(|home| std::fs::read_to_string(home.join("settings.json")).ok())
         .is_some_and(|text| settings_have_hooks(&text))
 }
@@ -1724,9 +1706,7 @@ fn start_once(
         &mut request.options,
         claude_hooks_installed(routed.as_ref()),
         cards,
-        tend::paths::data_dir()
-            .map(|root| root.join("tend"))
-            .as_deref(),
+        session_hooks_dir().as_deref(),
     );
     // Given just now, with the card's hook in it.
     let has_cards = !own_settings && has_settings_option(&request.options);
@@ -2361,13 +2341,6 @@ fn permission_task_launch(
     launch.on_account(routed)
 }
 
-/// Holds a managed task's permission dialog until its card is answered.
-fn permission_card_hook() -> serde_json::Value {
-    serde_json::json!({"hooks": [{
-        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
-    }]})
-}
-
 /// Give a managed Claude task its hook for this invocation only.
 fn task_permission_options(agent: AgentProgram, options: &[String], enabled: bool) -> Vec<String> {
     if agent != AgentProgram::Claude || !enabled {
@@ -2377,7 +2350,7 @@ fn task_permission_options(agent: AgentProgram, options: &[String], enabled: boo
         eprintln!("tend: custom Claude settings are in use; answer in the agent if there is no permission card");
         return options.to_vec();
     }
-    let settings = serde_json::json!({"hooks": {"PermissionRequest": [permission_card_hook()]}});
+    let settings = serde_json::json!({"hooks": {"PermissionRequest": [tend::adapters::claude::permission_card_hook()]}});
     let mut args = vec!["--settings".into(), settings.to_string()];
     args.extend_from_slice(options);
     args
@@ -3345,6 +3318,27 @@ mod tests {
         let asked = settings["hooks"]["PermissionRequest"].to_string();
         assert!(asked.contains("--event permission_notice"), "{asked}");
         assert!(asked.contains("--event permission_request"), "{asked}");
+    }
+
+    #[test]
+    fn an_account_whose_folder_is_not_known_gets_the_hooks() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join("settings.json"),
+            tend::adapters::claude::session_hook_settings().to_string(),
+        )
+        .unwrap();
+        let aas = tend::swap_api::RoutedLaunch::via_aas("aas".into(), "a@claude".into());
+        assert!(!super::claude_hooks_installed(Some(&Ok(aas))));
+        let named = tend::swap_api::RoutedLaunch {
+            account: "a@claude".into(),
+            launcher: vec![
+                "env".into(),
+                format!("CLAUDE_CONFIG_DIR={}", folder.path().display()),
+                "claude".into(),
+            ],
+        };
+        assert!(super::claude_hooks_installed(Some(&Ok(named))));
     }
 
     #[test]

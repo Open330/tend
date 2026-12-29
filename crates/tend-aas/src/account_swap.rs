@@ -906,6 +906,7 @@ fn resume_suffix(kind: AgentKind, session_id: &str) -> Vec<String> {
 /// setting the user passed for either key stays theirs.
 fn relaunch_args(args: &[String], kind: AgentKind, start: Start<'_>) -> Vec<String> {
     let mut words = resume_free_args(args, kind);
+    tend::adapters::claude::restore_session_hooks(&words);
     words.extend(start_suffix(kind, start));
     if kind == AgentKind::Codex {
         words = tend::codex_launch::with_startup_overrides(&words);
