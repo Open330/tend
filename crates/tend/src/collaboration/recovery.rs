@@ -1002,6 +1002,10 @@ mod tests {
             assert!(!queue.items.iter().any(|item| matches!(item,
                 PendingItem::AgentWaiting(entry) if entry.session_id == id.session_id)));
         }
+    }
+
+    #[tokio::test]
+    async fn an_open_question_holds_the_request_as_input_and_an_open_dialog_as_approval() {
         // A card that outlived its hook leaves OPEN_AGENT on the row (and
         // Claude's own dialog open): still an approval.
         let mut expired = actor("%9", "expired").await.1;

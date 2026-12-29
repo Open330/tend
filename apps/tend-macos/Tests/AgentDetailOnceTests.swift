@@ -38,7 +38,7 @@ private func agent(_ fields: [String: Any]) throws -> TendAgent {
 /// An answered question stays in the row's last notification; only a state
 /// that waits or failed shows it.
 @Test func anAnsweredQuestionIsNoLongerWhatTheAgentSays() throws {
-    for state in ["working", "idle"] {
+    for state in ["working", "idle", "stopped"] {
         let answered = try agent(["state": state, "last_notification": "Claude asks: Which database?",
                                   "last_response": "Using Postgres."])
         #expect(answered.currentNotice == nil)

@@ -105,7 +105,7 @@ enum FleetFeed {
     }
 
     static func title(_ agent: WireAgent) -> String {
-        for candidate in [agent.aiTitle, agent.recap, agent.lastPrompt, ["working", "idle"].contains(agent.state) ? nil : agent.lastNotification] {
+        for candidate in [agent.aiTitle, agent.recap, agent.lastPrompt, ["working", "idle", "stopped"].contains(agent.state) ? nil : agent.lastNotification] {
             if let line = candidate?.firstLine { return String(line.prefix(80)) }
         }
         return agent.kind == "codex" ? "Codex" : "Claude"

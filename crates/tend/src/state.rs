@@ -819,12 +819,15 @@ fn is_native_surface_row(agent: &Agent) -> bool {
 impl Agent {
     /// What the agent says it needs, for a line about the agent now.
     /// `last_notification` outlives the wait it came with: an answered
-    /// question stays on the row while the agent works on or idles.
+    /// question stays on the row while the agent works on, idles or is gone.
     #[must_use]
     pub fn current_notice(&self) -> Option<&str> {
-        self.last_notification
-            .as_deref()
-            .filter(|_| !matches!(self.state, AgentState::Working | AgentState::Idle))
+        self.last_notification.as_deref().filter(|_| {
+            !matches!(
+                self.state,
+                AgentState::Working | AgentState::Idle | AgentState::Stopped
+            )
+        })
     }
 
     /// Prefer a captured response over sparse compaction/resume metadata.
@@ -6299,6 +6302,14 @@ mod tests {
         store.apply(&notice(bash)).await;
         let row = store.by_session("c").await.unwrap();
         assert_eq!(row.current_notice(), Some(bash));
+        // Nor does an agent that is gone wait on anyone.
+        store
+            .apply(&AgentEvent::SessionEnded {
+                id: id("c"),
+                at: now,
+            })
+            .await;
+        assert_eq!(store.by_session("c").await.unwrap().current_notice(), None);
     }
 
     #[tokio::test]

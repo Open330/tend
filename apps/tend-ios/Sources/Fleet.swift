@@ -158,7 +158,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var running: Bool { state == "working" || state == "starting" }
     /// What it says it needs now (tendd's `current_notice`): an answered
     /// question stays in `lastNotification` while it works on or idles.
-    var currentNotice: String? { ["working", "idle"].contains(state) ? nil : lastNotification }
+    var currentNotice: String? { ["working", "idle", "stopped"].contains(state) ? nil : lastNotification }
     var since: Date? { stateEnteredAt ?? lastActivityAt }
     /// Its last turn: the last prompt or response, whichever is later, else
     /// its start (tendd's `turn_time`). Not `stateEnteredAt`, which hooks

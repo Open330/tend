@@ -424,7 +424,7 @@ struct TendAwaitingReply: Decodable, Hashable, Sendable {
 extension TendAgent {
     /// What it says it needs now (tendd's `current_notice`): an answered
     /// question stays in `lastNotification` while it works on or idles.
-    var currentNotice: String? { ["working", "idle"].contains(state) ? nil : lastNotification }
+    var currentNotice: String? { ["working", "idle", "stopped"].contains(state) ? nil : lastNotification }
 }
 
 struct TendAgentWorkload: Decodable, Hashable, Sendable {

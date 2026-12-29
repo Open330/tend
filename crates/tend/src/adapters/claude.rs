@@ -196,9 +196,11 @@ pub fn question_notice(tool_input: Option<&serde_json::Value>) -> String {
         .and_then(serde_json::Value::as_array);
     let first = questions
         .and_then(|questions| questions.first()?.get("question")?.as_str())
+        // Judged whole and as written: a cut excerpt or a joined line can lose
+        // the mark that keeps an external participant's words off paired
+        // devices.
+        .filter(|question| !crate::collaboration::stale_external_text(question))
         .map(|question| question.split_whitespace().collect::<Vec<_>>().join(" "))
-        // Judged whole: a cut excerpt can lose the mark that keeps an external
-        // participant's words off paired devices.
         .filter(|question| {
             !question.is_empty() && !crate::collaboration::stale_external_text(question)
         });
@@ -887,15 +889,20 @@ mod tests {
                 assert_eq!(asked(event, odd), "waiting on AskUserQuestion");
             }
         }
-        // An external participant's words past the cut are not quoted.
-        let posted = format!("{} xreq_0123456789abcdef", "word ".repeat(60));
-        assert_eq!(
-            asked(
-                Event::PreToolUse,
-                serde_json::json!([{ "question": posted }])
-            ),
-            "waiting on AskUserQuestion"
-        );
+        // An external participant's words are not quoted: past the cut, or
+        // marked only by where their line starts.
+        for posted in [
+            format!("{} xreq_0123456789abcdef", "word ".repeat(60)),
+            "Proceed?\n1234abcd_x".into(),
+        ] {
+            assert_eq!(
+                asked(
+                    Event::PreToolUse,
+                    serde_json::json!([{ "question": posted }])
+                ),
+                "waiting on AskUserQuestion"
+            );
+        }
         // Another tool's own `questions` never fails the hook.
         let other = serde_json::json!({
             "session_id": "s", "tool_name": "Bash", "tool_input": {"questions": 4},
