@@ -461,6 +461,11 @@ private func pendingQueue(_ json: String) throws -> TendPendingQueue {
         // Opened again at once: it waits the least gap, then reads once.
         schedule.requestOnce(.local)
         #expect(schedule.due(.local) == start.addingTimeInterval(FleetDecisionSchedule.minimumGap))
+        // Another reader's queue read does not carry the count.
+        schedule.noteRead(.local, at: start.addingTimeInterval(1))
+        #expect(schedule.due(.local) == start.addingTimeInterval(1 + FleetDecisionSchedule.minimumGap))
+        schedule.cancelOnce()
+        #expect(schedule.due(.local) == nil, "closed before it began")
     }
 
     @Test func aPlainAcceptDropsTheOptionAndKeepsTheNote() {

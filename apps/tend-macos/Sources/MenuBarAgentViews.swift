@@ -144,6 +144,7 @@ struct TendMenuBarContent: View {
             .preferredColorScheme(TendAppearance(rawValue: appearance)?.colorScheme)
             // No window may be reading the count this shows.
             .onAppear { model.homeBoard.refreshDecisionsOnce() }
+            .onDisappear { model.homeBoard.cancelDecisionsOnce() }
         }
     }
 

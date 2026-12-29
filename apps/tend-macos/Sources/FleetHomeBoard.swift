@@ -127,6 +127,8 @@ final class FleetHomeBoard: ObservableObject, TendWindowVisibilityTracking {
         [FleetDecisionSchedule.Read.local, .remote].forEach { decisionPoller?.requestOnce($0) }
     }
 
+    func cancelDecisionsOnce() { decisionPoller?.cancelOnce() }
+
     /// One Home's window went on or off screen.
     func setVisible(_ visible: Bool, reader: ObjectIdentifier) {
         readers[reader] = visible
@@ -369,12 +371,15 @@ struct FleetDecisionSchedule: Equatable, Sendable {
     /// Read soon whatever the pace, and only once.
     mutating func requestOnce(_ read: Read) { once.insert(read) }
 
+    /// What asked for one read is gone before it began.
+    mutating func cancelOnce() { once.removeAll() }
+
     /// Another reader just read the same queue, so the next read can wait a
     /// period from now.
     mutating func noteRead(_ read: Read, at now: Date) {
         lastStart[read] = now
         requested.remove(read)
-        once.remove(read)
+        // `once` stays: that reader did not read Your turn's count.
     }
 }
 
@@ -406,6 +411,11 @@ final class FleetDecisionPoller {
 
     func requestOnce(_ read: FleetDecisionSchedule.Read) {
         schedule.requestOnce(read)
+        run()
+    }
+
+    func cancelOnce() {
+        schedule.cancelOnce()
         run()
     }
 
