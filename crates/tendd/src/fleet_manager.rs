@@ -1,6 +1,6 @@
 //! Persistent SSH connection manager for physical Tend Fleet hosts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::Stdio;
@@ -2119,6 +2119,17 @@ const DECISION_EVENTS_CAPABILITY: &str = "fleet_decision_events_v1";
 /// [`DECISION_QUEUE_REUSE`].
 const DECISION_SIGNAL_SILENCE: Duration = Duration::from_secs(15);
 
+/// How long a page with an agent's question must be found unchanged, its
+/// asker live at every read, before it is reused longer. The host looks at
+/// each asker every 30s, and only a look that finds it live restarts the 15
+/// minutes after which the question is unanswerable without a signal. Two
+/// looks fit in here.
+const QUESTION_SETTLE: Duration = Duration::from_secs(60);
+
+/// How long a snapshot shows that an asker is live: well within the 15
+/// minutes a gone one's question stays answerable.
+const LIVE_EVIDENCE: Duration = Duration::from_secs(5 * 60);
+
 /// One page of a host's decision queue: its limit and which external
 /// participants' cards it holds. A paired device's read (`hide`, `only`) is
 /// never answered with the operator's (`include`), or the other way round.
@@ -2143,8 +2154,17 @@ struct FreshDecisionQueue {
     at: Instant,
     /// [`DECISION_QUEUE_REUSE`], or longer once found stable.
     window: Duration,
+    /// Since when every read found this queue, and at each of them all its
+    /// changes were signalled. None when they were not at the last one.
+    settled_since: Option<Instant>,
     epoch: u64,
     queue: Arc<tend::decision_queue::PendingQueue>,
+}
+
+/// The host's sessions that had not stopped, from its latest snapshot.
+struct LiveSessions {
+    at: Instant,
+    ids: HashSet<String>,
 }
 
 /// How a `decision_queue` read is served.
@@ -2173,23 +2193,30 @@ struct DecisionQueueReuse {
     signalled: bool,
     /// When the relay last sent any frame.
     heard: Option<Instant>,
+    /// None until a snapshot that is not behind the relay is applied.
+    live: Option<LiveSessions>,
 }
 
-/// Whether every change to `queue` comes with a signal. A page cut short or
-/// missing a source does not show what changed. A question becomes
-/// unanswerable by the host's clock, a waiting agent's approval cards come
-/// and expire on their own, and assignments (`turn_people`) are not part of
-/// the mailbox: none of these sends one.
-fn changes_are_signalled(queue: &tend::decision_queue::PendingQueue) -> bool {
-    use tend::decision_queue::PendingItem;
-    !queue.truncated
-        && queue.unavailable.is_empty()
-        && queue.unanswerable_count == 0
-        && queue.turn_people.is_empty()
-        && queue
-            .items
-            .iter()
-            .all(|item| matches!(item, PendingItem::Review(_)))
+/// Whether nothing about `entry` changes by the host's clock alone, given
+/// whether its asker is `live`. An FYI never becomes unanswerable; a
+/// question does some time after its asker is gone. tendd's own items are
+/// about a participant the entry does not name, and an older host does not
+/// say which kind an entry is: unknown, so no.
+fn entry_changes_are_signalled(
+    entry: &tend::decision_queue::HumanRequestEntry,
+    live: impl FnOnce(&str) -> bool,
+) -> bool {
+    let timed = entry.waiting_on_you.is_some()
+        || entry
+            .decision
+            .as_ref()
+            .is_some_and(|decision| decision.deadline.is_some());
+    if timed || entry.unanswerable.is_some() {
+        return false;
+    }
+    entry.attention.is_some_and(|attention| {
+        attention.is_fyi() || (!entry.system && !entry.external && live(&entry.from_session_id))
+    })
 }
 
 impl DecisionQueueReuse {
@@ -2214,19 +2241,56 @@ impl DecisionQueueReuse {
         }
     }
 
-    /// The window of `queue`, just read for `page`: one step longer than the
-    /// last read's when that one, a full [`DECISION_QUEUE_REUSE`] ago or
-    /// more, found the same queue. Any signal in between dropped that read.
+    /// Whether the latest snapshot, if recent, has `session` not stopped.
+    fn is_live(&self, session: &str, now: Instant) -> bool {
+        self.live.as_ref().is_some_and(|live| {
+            now.saturating_duration_since(live.at) <= LIVE_EVIDENCE && live.ids.contains(session)
+        })
+    }
+
+    /// Whether every change to `queue` comes with a signal while it is
+    /// reused. A page cut short or missing a source does not show what
+    /// changed. A waiting agent's approval cards come and expire on their
+    /// own, and assignments (`turn_people`) are not part of the mailbox:
+    /// neither sends one. For questions, see [`entry_changes_are_signalled`].
+    fn changes_are_signalled(
+        &self,
+        queue: &tend::decision_queue::PendingQueue,
+        now: Instant,
+    ) -> bool {
+        use tend::decision_queue::PendingItem;
+        self.signalled
+            && !queue.truncated
+            && queue.unavailable.is_empty()
+            && queue.unanswerable_count == 0
+            && queue.turn_people.is_empty()
+            && queue.items.iter().all(|item| match item {
+                PendingItem::Review(_) => true,
+                PendingItem::HumanRequest(entry) => {
+                    entry_changes_are_signalled(entry, |session| self.is_live(session, now))
+                }
+                PendingItem::AgentWaiting(_) => false,
+            })
+    }
+
+    /// The window of `queue`, just read for `page`, and since when it is
+    /// settled ([`FreshDecisionQueue::settled_since`]). The window is one
+    /// step longer than the last read's when that one, a full
+    /// [`DECISION_QUEUE_REUSE`] ago or more, found the same queue; with an
+    /// agent's question, only once settled for [`QUESTION_SETTLE`]. Any
+    /// signal in between dropped that read.
     fn next_window(
         &self,
         page: DecisionPage,
         queue: &tend::decision_queue::PendingQueue,
         now: Instant,
-    ) -> Duration {
-        if !self.signalled || !changes_are_signalled(queue) {
-            return DECISION_QUEUE_REUSE;
+    ) -> (Duration, Option<Instant>) {
+        use tend::decision_queue::PendingItem;
+        if !self.changes_are_signalled(queue, now) {
+            return (DECISION_QUEUE_REUSE, None);
         }
-        self.fresh
+        let last = self
+            .fresh
             .iter()
             .filter(|(kept, fresh)| {
                 kept.external == page.external
@@ -2234,13 +2298,35 @@ impl DecisionQueueReuse {
             })
             .map(|(_, fresh)| fresh)
             .max_by_key(|fresh| fresh.at)
-            .filter(|fresh| {
-                now.saturating_duration_since(fresh.at) >= DECISION_QUEUE_REUSE
-                    && *fresh.queue == *queue
-            })
-            .map_or(DECISION_QUEUE_REUSE, |fresh| {
-                (fresh.window + DECISION_QUEUE_REUSE).min(DECISION_QUEUE_REUSE_MAX)
-            })
+            .filter(|fresh| *fresh.queue == *queue);
+        let Some((last, since)) = last.and_then(|last| Some((last, last.settled_since?))) else {
+            return (DECISION_QUEUE_REUSE, Some(now));
+        };
+        let asks = queue.items.iter().any(|item| {
+            matches!(item, PendingItem::HumanRequest(entry)
+                if !entry.attention.is_some_and(tend::collaboration::fyi::Attention::is_fyi))
+        });
+        let grows = now.saturating_duration_since(last.at) >= DECISION_QUEUE_REUSE
+            && (!asks || now.saturating_duration_since(since) >= QUESTION_SETTLE);
+        let window = if grows {
+            (last.window + DECISION_QUEUE_REUSE).min(DECISION_QUEUE_REUSE_MAX)
+        } else {
+            DECISION_QUEUE_REUSE
+        };
+        (window, Some(since))
+    }
+
+    /// The agents of a snapshot just applied; None when it is behind what
+    /// the relay has already announced.
+    fn observed(&mut self, live: Option<HashSet<String>>, now: Instant) {
+        self.live = live.map(|ids| LiveSessions { at: now, ids });
+    }
+
+    /// `session` stopped. It counts as live again only by a snapshot.
+    fn stopped(&mut self, session: &str) {
+        if let Some(live) = &mut self.live {
+            live.ids.remove(session);
+        }
     }
 
     fn invalidate(&mut self) {
@@ -2309,7 +2395,7 @@ impl DecisionQueueReuse {
         let Some(queue) = queue.filter(|_| epoch == self.epoch) else {
             return;
         };
-        let window = self.next_window(limit, queue, now);
+        let (window, settled_since) = self.next_window(limit, queue, now);
         if self.fresh.len() >= DECISION_QUEUE_CACHE_PAGES && !self.fresh.contains_key(&limit) {
             self.fresh.clear();
         }
@@ -2318,6 +2404,7 @@ impl DecisionQueueReuse {
             FreshDecisionQueue {
                 at: now,
                 window,
+                settled_since,
                 epoch,
                 queue: Arc::new(queue.clone()),
             },
@@ -3503,6 +3590,11 @@ impl HostTask {
                 transition,
             } => {
                 connected.decision_reuse.invalidate();
+                if transition.to == tend::AgentState::Stopped {
+                    connected
+                        .decision_reuse
+                        .stopped(&transition.agent.session_id);
+                }
                 self.store
                     .apply_transition(&self.alias, revision, transition)
                     .await;
@@ -3538,6 +3630,8 @@ impl HostTask {
                         .await;
                 }
                 if needs_resync {
+                    // The one missed may be an asker's end.
+                    connected.decision_reuse.observed(None, Instant::now());
                     self.store.mutate_host(&self.alias, |_| {}).await;
                     let scan = connected.auto_snapshot.ahead(revision, Instant::now());
                     send_auto_snapshot(connected, scan).await?;
@@ -3603,11 +3697,19 @@ impl HostTask {
             .and_then(|host| host.remote.as_ref())
             .map_or(revision, |remote| remote.revision.max(revision));
         let behind = connected.auto_snapshot.behind(held);
+        let mut live = None;
         let update = |host: &mut FleetHostSnapshot| {
             // Never regress a newer transition that raced a slow
             // full scan. Pane/session inventories are still fresh,
             // but agent state and revision remain monotonic.
             let snapshot = merge_remote_snapshot(host.remote.take(), snapshot);
+            live = (!behind).then(|| {
+                let agents = snapshot.agents.iter();
+                agents
+                    .filter(|agent| agent.state != tend::AgentState::Stopped)
+                    .map(|agent| agent.session_id.clone())
+                    .collect::<HashSet<_>>()
+            });
             host.remote = Some(snapshot);
             (host.state, host.error) = if behind {
                 (FleetHostState::Degraded, Some(REMOTE_AHEAD.into()))
@@ -3626,6 +3728,7 @@ impl HostTask {
         } else {
             self.store.mutate_host_silent(&self.alias, update).await;
         }
+        connected.decision_reuse.observed(live, Instant::now());
         if let Some(request) = pending.remove(&request_id) {
             match request.reply {
                 PendingReply::Refresh(reply) | PendingReply::Command(reply) => {
@@ -4380,6 +4483,10 @@ mod tests {
             if ms.is_multiple_of(10_000) {
                 reuse.heard = Some(start + Duration::from_millis(ms));
             }
+            // The periodic snapshot (`refresh_secs`), in which "s" is live.
+            if ms.is_multiple_of(15_000) {
+                see_live(&mut reuse, &["s"], start + Duration::from_millis(ms));
+            }
             if ms.is_multiple_of(2_300) {
                 pages.push(100);
             }
@@ -4755,6 +4862,281 @@ mod tests {
             assert!(!fresh(&reuse, 10), "{external:?}");
         }
         assert!(kept_after(&mut reuse, at, 29));
+    }
+
+    /// A snapshot applied at `now` in which exactly `sessions` are live.
+    fn see_live(reuse: &mut DecisionQueueReuse, sessions: &[&str], now: Instant) {
+        let live = sessions.iter().map(|&session| session.to_owned()).collect();
+        reuse.observed(Some(live), now);
+    }
+
+    /// A question or approval by session "s", with `fields` over it.
+    fn request_item(id: &str, fields: &serde_json::Value) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "kind": "human_request", "request_id": id, "body": "which?",
+            "from_session_id": "s", "from_pane": "%1",
+            "created_at": "2026-12-14T00:00:00Z", "attention": "decide",
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            item[key] = value.clone();
+        }
+        item
+    }
+
+    /// The review of [`review_queue`] with `items` before it.
+    fn mixed_queue(items: Vec<serde_json::Value>) -> tend::decision_queue::PendingQueue {
+        let mut queue = queue_of(serde_json::json!({ "items": items }));
+        queue.items.extend(review_queue("same").items);
+        queue
+    }
+
+    /// A question, an approval, an FYI and a review.
+    fn stable_mixed_queue() -> tend::decision_queue::PendingQueue {
+        mixed_queue(vec![
+            request_item("q", &serde_json::json!({})),
+            request_item("a", &serde_json::json!({"action": "approval"})),
+            request_item("f", &serde_json::json!({"attention": "fyi"})),
+        ])
+    }
+
+    /// Reads of `queue` every 10s for `secs`, "s" live in a snapshot before
+    /// each; when the last was answered.
+    fn settle_live(
+        reuse: &mut DecisionQueueReuse,
+        queue: &tend::decision_queue::PendingQueue,
+        secs: u64,
+    ) -> Instant {
+        let start = Instant::now();
+        let mut now = start;
+        for at in (0..=secs).step_by(10) {
+            now = start + Duration::from_secs(at);
+            see_live(reuse, &["s"], now);
+            answer_at(reuse, queue, now);
+        }
+        now
+    }
+
+    #[test]
+    fn a_stable_mixed_queue_is_read_half_as_often_while_its_askers_are_live() {
+        let total = |reuse, queue: &tend::decision_queue::PendingQueue| {
+            let (asks, reads) = observed_caller_mix(reuse, |_| queue.clone());
+            assert_eq!(asks, 131 + 20);
+            reads.values().sum::<usize>()
+        };
+        let mixed = stable_mixed_queue();
+        let legacy = total(DecisionQueueReuse::default(), &mixed);
+        assert!(legacy >= 27, "{legacy} host reads in five minutes");
+        // Seven short windows (0s to 66.7s), 87.4s, 119.6s, then one for
+        // each 30s from 150s.
+        assert_eq!(total(signalled_reuse(), &mixed), 14, "against {legacy}");
+
+        // An FYI needs no asker, so it settles as a review does.
+        let fyi = mixed_queue(vec![request_item(
+            "f",
+            &serde_json::json!({"attention": "fyi", "from_session_id": "gone"}),
+        )]);
+        assert_eq!(total(signalled_reuse(), &fyi), 11);
+
+        // An asker no snapshot shows live: no fewer reads than before.
+        let gone = mixed_queue(vec![request_item(
+            "q",
+            &serde_json::json!({"from_session_id": "gone"}),
+        )]);
+        assert_eq!(total(signalled_reuse(), &gone), legacy);
+    }
+
+    #[test]
+    fn a_question_is_reused_longer_only_once_settled() {
+        let queue = stable_mixed_queue();
+        for (secs, window) in [(50, 10), (60, 20), (70, 30), (120, 30)] {
+            let mut reuse = signalled_reuse();
+            let at = settle_live(&mut reuse, &queue, secs);
+            assert!(kept_after(&mut reuse, at, window - 1), "{secs}");
+            assert!(!kept_after(&mut reuse, at, window), "{secs}");
+        }
+
+        // One read without its asker live, or any signal, starts over.
+        let restarts: [fn(&mut DecisionQueueReuse, Instant); 2] = [
+            |reuse, now| {
+                see_live(reuse, &[], now);
+                answer_at(reuse, &stable_mixed_queue(), now);
+                see_live(reuse, &["s"], now);
+            },
+            |reuse, _| reuse.invalidate(),
+        ];
+        for restart in restarts {
+            let mut reuse = signalled_reuse();
+            let mut now = settle_live(&mut reuse, &queue, 120);
+            restart(&mut reuse, now);
+            for _ in 0..6 {
+                now += Duration::from_secs(10);
+                answer_at(&mut reuse, &queue, now);
+                assert!(!kept_after(&mut reuse, now, 10));
+            }
+            now += Duration::from_secs(10);
+            answer_at(&mut reuse, &queue, now);
+            assert!(kept_after(&mut reuse, now, 19), "settled again");
+        }
+    }
+
+    #[test]
+    fn a_question_that_may_change_by_the_clock_keeps_the_short_window() {
+        let at = "2026-12-14T00:00:00Z";
+        let mut pages = Vec::new();
+        for fields in [
+            serde_json::json!({"from_session_id": "gone"}),
+            serde_json::json!({"system": true}),
+            serde_json::json!({"external": true}),
+            serde_json::json!({"attention": null}),
+            serde_json::json!({"decision": {"deadline": at}}),
+            serde_json::json!({"attention": "fyi", "decision": {"deadline": at}}),
+            serde_json::json!({"waiting_on_you": {"recheck_at": at}}),
+            serde_json::json!({"unanswerable": {
+                "cause": "pane_gone", "episode": "e", "since": at,
+            }}),
+        ] {
+            let queue = mixed_queue(vec![request_item("q", &fields)]);
+            pages.push((fields.to_string(), queue));
+        }
+        let mut waiting = stable_mixed_queue();
+        let agent = queue_of(serde_json::json!({"items": [{
+            "kind": "agent_waiting", "session_id": "s", "agent_kind": "codex",
+            "state": "waiting_input", "since": at,
+        }]}));
+        waiting.items.extend(agent.items);
+        pages.push(("a waiting agent".into(), waiting));
+        let mut cut = stable_mixed_queue();
+        cut.truncated = true;
+        pages.push(("cut short".into(), cut));
+        let mut unread = stable_mixed_queue();
+        unread.unavailable.push("review items: closed".into());
+        pages.push(("a source unread".into(), unread));
+        let mut assigned = stable_mixed_queue();
+        let people = serde_json::json!({"items": [], "turn_people": {"unit:s": ["someone"]}});
+        assigned.turn_people = queue_of(people).turn_people;
+        pages.push(("assigned".into(), assigned));
+        for (name, queue) in pages {
+            let mut reuse = signalled_reuse();
+            let last = settle_live(&mut reuse, &queue, 120);
+            assert!(kept_after(&mut reuse, last, 9), "{name}");
+            assert!(!kept_after(&mut reuse, last, 10), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_settled_question_still_needs_signals_and_recent_evidence() {
+        let queue = stable_mixed_queue();
+        // A relay that does not signal every change.
+        let mut legacy = DecisionQueueReuse::default();
+        let at = settle_live(&mut legacy, &queue, 120);
+        assert!(!kept_after(&mut legacy, at, 10));
+
+        // A relay gone quiet.
+        let mut reuse = signalled_reuse();
+        let at = settle_live(&mut reuse, &queue, 120);
+        let quiet = at + DECISION_SIGNAL_SILENCE + Duration::from_secs(1);
+        assert!(matches!(
+            reuse.serve(100, &HashMap::new(), quiet),
+            DecisionQueueServe::Read
+        ));
+
+        // Another filter's page earns nothing from it.
+        let page = DecisionPage {
+            limit: 100,
+            external: tend::collaboration::ExternalCards::Hide,
+        };
+        reuse.answered(page, "f", reuse.epoch, Some(&queue), at);
+        reuse.heard = Some(at + DECISION_QUEUE_REUSE);
+        assert!(matches!(
+            reuse.serve(page, &HashMap::new(), at + DECISION_QUEUE_REUSE),
+            DecisionQueueServe::Read
+        ));
+
+        // No snapshot for longer than one is trusted.
+        let last = at + LIVE_EVIDENCE;
+        answer_at(&mut reuse, &queue, last);
+        assert!(kept_after(&mut reuse, last, 29));
+        let stale = last + Duration::from_secs(30);
+        answer_at(&mut reuse, &queue, stale);
+        assert!(!kept_after(&mut reuse, stale, 10));
+    }
+
+    /// Which sessions are live comes from snapshots; a stop or a missed
+    /// transition takes it back until the next one.
+    #[tokio::test]
+    async fn askers_are_live_as_the_relay_last_showed_them() {
+        let task = host_task(HostAccessMode::Observe);
+        task.store
+            .upsert_host(base_host("dev", &task.config, true))
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut connected = recorded_connection(&dir.path().join("requests"));
+        let mut pending = HashMap::new();
+        let live = |connected: &Connected| {
+            ["one", "two"].map(|id| connected.decision_reuse.is_live(id, Instant::now()))
+        };
+        let snapshot = |revision, two: tend::AgentState| {
+            let mut remote = remote_at(revision);
+            remote.agents = vec![agent_saying("one", "same"), agent_saying("two", "same")];
+            remote.agents[1].state = two;
+            RelayFrame::Snapshot {
+                request_id: format!("s{revision}"),
+                snapshot: remote,
+                trusted_hubs: None,
+                token: None,
+            }
+        };
+        assert_eq!(live(&connected), [false, false], "nothing seen yet");
+
+        let mut stopped = agent_saying("one", "same");
+        stopped.state = tend::AgentState::Stopped;
+        let stop = RelayFrame::Transition {
+            revision: 2,
+            transition: tend::Transition {
+                from: tend::AgentState::Working,
+                to: tend::AgentState::Stopped,
+                agent: Arc::new(stopped),
+            },
+        };
+        let ahead = RelayFrame::Keepalive {
+            revision: 9,
+            observed_at: OffsetDateTime::now_utc(),
+            mailbox_revision: None,
+        };
+        for (name, frame, expected) in [
+            (
+                "a stopped row is not live",
+                snapshot(1, tend::AgentState::Stopped),
+                [true, false],
+            ),
+            ("a stop ends it", stop, [false, false]),
+            (
+                "a scan from before the stop does not undo it",
+                snapshot(1, tend::AgentState::Working),
+                [false, false],
+            ),
+            (
+                "a newer snapshot shows both",
+                snapshot(3, tend::AgentState::Idle),
+                [true, true],
+            ),
+            ("a missed transition", ahead, [false, false]),
+            (
+                "a snapshot still behind the relay",
+                snapshot(4, tend::AgentState::Idle),
+                [false, false],
+            ),
+            (
+                "one that caught up",
+                snapshot(9, tend::AgentState::Idle),
+                [true, true],
+            ),
+        ] {
+            task.handle_frame(frame, &mut connected, &mut pending)
+                .await
+                .unwrap();
+            assert_eq!(live(&connected), expected, "{name}");
+        }
     }
 
     /// Every signal ends a grown window at once, drops a read already in
