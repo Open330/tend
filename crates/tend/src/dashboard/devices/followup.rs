@@ -94,7 +94,7 @@ const UNKNOWN_HOLDS_ORDER: i64 = 10 * 60;
 /// The wait after the first path-overlap refusal, in seconds; it doubles
 /// with each refusal up to [`CONFLICT_MOST`].
 const CONFLICT_FIRST: i64 = 30;
-const CONFLICT_MOST: i64 = 10 * 60;
+const CONFLICT_MOST: i64 = 60 * 60;
 /// Read-backs of a follow-up on its host: the first one at once, then
 /// waits doubling from the first value to the second, in seconds.
 const HANDED_OFF_CHECKS: (i64, i64) = (3, 60);
@@ -153,6 +153,49 @@ pub(in crate::dashboard) enum Provenance {
     Unverified,
 }
 
+/// A caller shares this identity across devices on one hub. Revision counts
+/// instructions, epoch counts owners. Neither a timestamp nor a delivery
+/// acknowledgement is evidence that the previous owner has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Work {
+    pub id: uuid::Uuid,
+    pub revision: u32,
+    pub owner_epoch: u32,
+}
+
+pub(super) struct Head {
+    pub revision: u32,
+    pub owner_epoch: u32,
+    pub owner: String,
+    pub active: bool,
+}
+
+impl Work {
+    fn check(self, owner: &str, head: Option<&Head>) -> Result<(), &'static str> {
+        let Some(head) = head else {
+            return if self.revision == 1 && self.owner_epoch == 1 {
+                Ok(())
+            } else {
+                Err("new work starts at revision 1 and owner_epoch 1")
+            };
+        };
+        if head.revision.checked_add(1) != Some(self.revision) {
+            return Err("work revision conflict: read the current work before revising it");
+        }
+        let changing = head.owner != owner;
+        if changing && head.active {
+            return Err(
+                "work already has an owner: wait for all its requests to finish before handoff",
+            );
+        }
+        if head.owner_epoch.checked_add(u32::from(changing)) != Some(self.owner_epoch) {
+            return Err("owner_epoch conflict: increment only on a confirmed handoff");
+        }
+        Ok(())
+    }
+}
+
 /// One follow-up. `Debug` leaves the text out.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(in crate::dashboard) struct Followup {
@@ -165,6 +208,10 @@ pub(in crate::dashboard) struct Followup {
     /// SHA-256 of host, session and text: the same key with another
     /// request is a conflict.
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) work: Option<Work>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text_digest: Option<String>,
     pub host: String,
     pub session_id: String,
     /// The session's pane when it was accepted, to tell a replacement.
@@ -258,6 +305,20 @@ impl std::fmt::Debug for Followup {
 }
 
 impl Followup {
+    pub(super) fn owner(&self) -> String {
+        fingerprint(&self.host, &self.session_id, "")
+    }
+
+    pub(super) fn holds_work(&self) -> bool {
+        match self.state {
+            FollowupState::Accepted | FollowupState::Unknown => true,
+            FollowupState::Failed => false,
+            FollowupState::Delivered => {
+                self.outcome.reply.is_none() && self.outcome.closed.is_none()
+            }
+        }
+    }
+
     /// The host mailbox request this follow-up is (or will be).
     fn request_id(&self) -> String {
         format!("dispatch-{}", self.id)
@@ -389,6 +450,7 @@ pub(in crate::dashboard) enum Reserved {
     Replay(Followup),
     /// This key already has a follow-up for another request.
     Conflict,
+    WorkConflict(&'static str),
 }
 
 pub(super) fn now_unix() -> i64 {
@@ -449,6 +511,7 @@ impl Devices {
                     // Never one whose reply is still read back or whose
                     // alert is still owed.
                     f.settled()
+                        && !(f.work.is_some() && f.holds_work())
                         && at - f.updated_at >= SETTLED_KEPT
                         && !f.open(at)
                         && !outcome::owes_alert(f, at)
@@ -464,14 +527,52 @@ impl Devices {
                 .iter()
                 .find(|f| f.device == followup.device && f.key == followup.key)
             {
-                return Ok(if found.fingerprint == followup.fingerprint {
-                    Reserved::Replay(found.clone())
-                } else {
-                    Reserved::Conflict
-                });
+                return Ok(
+                    if found.fingerprint == followup.fingerprint && found.work == followup.work {
+                        Reserved::Replay(found.clone())
+                    } else {
+                        Reserved::Conflict
+                    },
+                );
             }
             old.into_iter().map(|f| f.id).collect()
         };
+        // The transition guard spans both the check and the durable insert.
+        // Never redirect the caller's text to another session or disclose a
+        // different device's messages, even when the work id is shared.
+        if let Some(work) = followup.work {
+            let head = if let Some(storage) = self.storage()? {
+                storage.work_head(work.id)?
+            } else {
+                let list = self.followup_list();
+                let rows = list
+                    .iter()
+                    .filter_map(|f| f.work.filter(|w| w.id == work.id).map(|w| (w, f)));
+                let active = rows.clone().any(|(_, f)| f.holds_work());
+                rows.max_by_key(|(w, _)| w.revision).map(|(w, f)| Head {
+                    revision: w.revision,
+                    owner_epoch: w.owner_epoch,
+                    owner: f.owner(),
+                    active,
+                })
+            };
+            if let Err(reason) = work.check(&followup.owner(), head.as_ref()) {
+                return Ok(Reserved::WorkConflict(reason));
+            }
+        } else if followup.project.is_some()
+            && followup.text_digest.is_some()
+            && self.followup_list().iter().any(|f| {
+                f.device == followup.device
+                    && f.host == followup.host
+                    && f.session_id != followup.session_id
+                    && f.project == followup.project
+                    && at.saturating_sub(f.created_at) < 60
+                    && f.text_digest == followup.text_digest
+                    && f.holds_work()
+            })
+        {
+            return Ok(Reserved::WorkConflict("identical instruction pending in another session of this project; follow that session or use a distinct work id for independent work"));
+        }
         // The same text to the same session under another key is new work
         // that repeats an earlier follow-up: counted, and the first named.
         let mut followup = followup;
@@ -513,7 +614,7 @@ impl Devices {
     /// Record a follow-up as it is now. One whose device was removed
     /// meanwhile stays removed. A store that cannot be written keeps its
     /// last durable state (a hand-off is idempotent on the host).
-    fn put_followup(&self, followup: &Followup) {
+    pub(super) fn put_followup(&self, followup: &Followup) {
         self.record_followup(followup);
     }
 
@@ -541,8 +642,55 @@ impl Devices {
             Ok(None) => true,
             Err(_) => false,
         };
+        let released = stored
+            && slot.holds_work()
+            && !followup.holds_work()
+            && slot.project.is_some()
+            && (slot.handed_off() || slot.state == FollowupState::Delivered);
         *slot = followup;
+        let released_project = released.then(|| (slot.host.clone(), slot.project.clone()));
+        // A confirmed end is a reason to recheck matching instructions
+        // promptly. The host still checks the actual paths on every send.
+        if let Some((followup_host, followup_project)) = released_project {
+            for next in list.iter_mut().filter(|f| {
+                f.host == followup_host
+                    && f.project == followup_project
+                    && f.before_handoff()
+                    && f.conflict.is_some()
+            }) {
+                if let Some(wait) = next.conflict.as_mut() {
+                    wait.retry_at = now_unix();
+                }
+            }
+        }
         stored
+    }
+
+    /// Only the current device's receipts belong on its board. The most
+    /// recent revision need not be the last one still awaiting a reply.
+    pub(super) fn work_board(&self, device: &str) -> Value {
+        let list = self.followup_list();
+        let mut groups = std::collections::BTreeMap::new();
+        for row in list.iter().filter(|f| f.device == device) {
+            let Some(work) = row.work else { continue };
+            let (latest_row, revision, pending) =
+                groups
+                    .entry(work.id)
+                    .or_insert((row, work.revision, 0usize));
+            if work.revision > *revision {
+                *latest_row = row;
+                *revision = work.revision;
+            }
+            *pending += usize::from(row.holds_work());
+        }
+        let mut rows: Vec<_> = groups.into_values().collect();
+        rows.sort_by_key(|(row, _, pending)| std::cmp::Reverse((*pending > 0, row.accepted_ns)));
+        let total = rows.len();
+        let items: Vec<_> = rows.into_iter().take(20).map(|(row, _, pending)| json!({
+            "work":row.work, "followup_id":row.id, "host":row.host, "session_id":row.session_id,
+            "state":row.state, "pending":pending,
+        })).collect();
+        json!({"total":total,"items":items})
     }
 
     /// Count a send repeated with a follow-up's own key, durably.
@@ -1229,6 +1377,10 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
         "accepted_at": rfc3339(followup.created_at),
         "updated_at": rfc3339(followup.updated_at),
     });
+    if let Some(work) = followup.work {
+        out["work"] = json!(work);
+        out["holds_work"] = json!(followup.holds_work());
+    }
     if let Some(phase) = followup.phase {
         out["phase"] = json!(phase);
     }
@@ -1423,6 +1575,7 @@ pub(super) struct FollowupBody {
     session_id: String,
     text: String,
     idempotency_key: String,
+    work: Option<Work>,
 }
 
 pub(super) async fn send(
@@ -1490,7 +1643,7 @@ async fn accept(
     let text = clean_text(&body.text).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let print = fingerprint(&body.host, &body.session_id, &text);
     if let Some(found) = existing {
-        return if found.fingerprint == print {
+        return if found.fingerprint == print && found.work == body.work {
             state.devices.note_resend(&found.id);
             let found = state.devices.followup(&found.id).unwrap_or(found);
             Ok(advance(state, &found.id, None).await.unwrap_or(found))
@@ -1522,6 +1675,7 @@ async fn accept(
             state.devices.note_resend(&found.id);
             return Ok(state.devices.followup(&found.id).unwrap_or(found));
         }
+        Ok(Reserved::WorkConflict(reason)) => return Err((StatusCode::CONFLICT, reason.into())),
         Ok(Reserved::Conflict) => {
             return Err((
                 StatusCode::CONFLICT,
@@ -1624,6 +1778,8 @@ fn new_followup(
         device: device.id.clone(),
         key,
         fingerprint,
+        work: body.work,
+        text_digest: Some(self::fingerprint(&device.id, "", &text)),
         host: body.host.clone(),
         session_id: body.session_id.clone(),
         pane: None,
@@ -1728,6 +1884,16 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         let (said, absent) = follow(fleet, &mut after, hub_node(state).as_ref()).await;
         read = Some(said);
         schedule_check(&before, &mut after);
+        // Once the resend window has shut, repeated authoritative misses
+        // need sparse reconciliation only. Preserve the late reply window.
+        if absent
+            && after.state == FollowupState::Unknown
+            && after.next_check_at.is_some()
+            && now - after.updated_at >= UNKNOWN_HOLDS_ORDER
+        {
+            let last = after.updated_at + outcome::LATE_REPLY_KEPT;
+            after.next_check_at = Some((now + backoff(1, (6 * 3600, 6 * 3600))).min(last));
+        }
         let schedule = (after.checks, after.next_check_at);
         let sent = before.updated_at;
         if let Some(authorized) = offer_again(state, fleet, &mut after, absent).await {
@@ -2682,6 +2848,26 @@ pub(super) async fn get(
     let Some(found) = mine else {
         return refuse(StatusCode::NOT_FOUND, "no follow-up with that id");
     };
+    // A person may have closed the exact mailbox request after automatic
+    // tracking stopped. Recheck the pinned host on this explicit read.
+    // An absent record is not evidence of a stop. Never resend here.
+    if found.work.is_some() && found.holds_work() && found.settled() && !found.open(now_unix()) {
+        if let (Some(fleet), Some(_guard)) = (&state.fleet, busy(&state.devices, &id)) {
+            if let Some(mut row) = state.devices.followup(&id).filter(Followup::holds_work) {
+                if let Lookup::Found(request) = lookup(fleet, &row).await {
+                    if request.to.agent_session_id == row.session_id && request.status.is_terminal()
+                    {
+                        read_back(&mut row, &request, hub_node(&state).as_ref());
+                        if !row.holds_work() {
+                            row.updated_at = now_unix();
+                            state.devices.put_followup(&row);
+                        }
+                    }
+                }
+            }
+        }
+        return Json(shown(&state, &state.devices.followup(&id).unwrap_or(found))).into_response();
+    }
     let now = advance(&state, &found.id, None).await.unwrap_or(found);
     Json(shown(&state, &now)).into_response()
 }

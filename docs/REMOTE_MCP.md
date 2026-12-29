@@ -250,7 +250,7 @@ agent's open execute request holds files the session's folder covers. That
 refusal is definite and typed (not read from its wording), so the follow-up
 does not fail: it stays `accepted` with phase `waiting_on_conflict` and
 `conflict` (`waiting_since`, `attempts`, `next_retry_at`), and Tend offers
-it again by itself after a wait that doubles from 30 seconds to 10 minutes,
+it again by itself after a wait that doubles from 30 seconds to 1 hour,
 with jitter, until its original `expires_at` (then `failed`, `expired`).
 Each offer is the same follow-up: same id, dispatch id, key, text, session
 and machine (if the host name now reaches another machine: `failed`,
@@ -296,6 +296,33 @@ that was not found when it was sent is only a fingerprint), and the
 `device_followup_accepted` and `_handoff` lines are written before anything
 is sent; if they cannot be, nothing is (a follow-up still `reserving` when
 tendd restarts fails as `audit_unavailable`).
+
+### Continue one task across devices
+
+Devices paired to one hub can share a UUID in the optional `work` object
+of `send_followup` or `POST /api/device/followup`. For example, add
+`"work": {"id":"7418cc47-c6c2-4830-9ea2-23089e33248e","revision":1,"owner_epoch":1}`
+to the first instruction.
+
+- For a retry from the original device keep every field unchanged. For a
+  new instruction use a new key and increment the revision by one.
+- Increment the epoch by one only when handing off to another host or
+  session. All previous requests must have ended. Unknown delivery and
+  unanswered messages block handoff. A stale revision or unsafe transfer
+  returns 409 without sending anything.
+- `get_home.followup_work` shows up to 20 groups from this device's own
+  receipts. Pending counts exclude other devices. After automatic tracking
+  ends, `get_followup` can still verify a terminal record on the original
+  host. Finish before unpairing, as removing a device with an outstanding
+  delivery may leave no way to verify the end of that work.
+- Without `work`, a duplicate within 60 seconds from this device to a
+  different session in the same folder on the same host returns 409 while
+  the first instruction is outstanding. For independent tasks use separate
+  work UUIDs. Independent hubs and direct terminal input are outside this check.
+- `list_hosts.version_status` compares connected hosts with the hub.
+  Run `python3 scripts/check-fleet-versions.py` on the hub for a read-only
+  check against the published release using gh and SSH. Add other SSH aliases
+  as arguments. A mismatch or unavailable host gives a nonzero exit code.
 
 ## Turning it on
 

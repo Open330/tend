@@ -4181,7 +4181,10 @@ async fn the_device_fleet_hands_out_missed_answers_after_a_cursor() {
 /// nothing, and free again once its agents had time to show.
 #[tokio::test]
 async fn a_folder_is_held_until_its_start_ends_without_running() {
-    let devices = Devices::open(None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let devices = Devices::open(Some(dir.path().join("devices.sqlite3")))
+        .await
+        .unwrap();
     let hold = devices.hold_folder("a", "k1", "mini", "/w/tend/").unwrap();
     assert!(devices.hold_folder("b", "k2", "mini", "/w/tend").is_err());
     assert!(devices.hold_folder("b", "k2", "mini", "/w/other").is_ok());
@@ -4218,4 +4221,19 @@ async fn a_folder_is_held_until_its_start_ends_without_running() {
     assert!(devices.hold_folder("b", "k6", "mini", "/w/tend").is_err());
     devices.age_folder_starts(30);
     assert!(devices.hold_folder("b", "k6", "mini", "/w/tend").is_ok());
+}
+
+#[test]
+fn version_status_uses_live_versions_only() {
+    let summary = super::operate::summary(&json!({"hosts":[
+        {"state":"online","tend_version":env!("CARGO_PKG_VERSION")},
+        {"state":"offline","tend_version":env!("CARGO_PKG_VERSION")},
+        {"state":"online","tend_version":"0.0.1"},
+        {"state":"online"}
+    ]}));
+    let hosts = &summary["hosts"];
+    assert_eq!(hosts[0]["version_status"], "matches_hub");
+    assert_eq!(hosts[1]["version_status"], "unverified");
+    assert_eq!(hosts[2]["version_status"], "differs_from_hub");
+    assert_eq!(hosts[3]["version_status"], "unverified");
 }

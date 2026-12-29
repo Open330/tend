@@ -3122,6 +3122,24 @@ async fn follow_ups_need_operate_and_the_operators_switch() {
 }
 
 #[tokio::test]
+async fn work_revision_round_trips_through_mcp_and_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = followup_state(true, dir.path().join("audit.ndjson")).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let work = json!({"id":uuid::Uuid::new_v4().to_string(),"revision":1,"owner_epoch":1});
+    let args = json!({"idempotency_key":uuid::Uuid::new_v4().to_string(), "host":"mini",
+        "session_id":"s1","text":"check work","work":work});
+    let sent = tool(&app, &token, "send_followup", args).await;
+    assert_eq!(sent["structuredContent"]["work"], work, "{sent}");
+    let board = tool(&app, &token, "get_home", json!({})).await;
+    assert_eq!(
+        board["structuredContent"]["followup_work"]["items"][0]["work"], work,
+        "{board}"
+    );
+}
+
+#[tokio::test]
 async fn a_follow_up_through_mcp_reaches_the_idle_session_once() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.ndjson");

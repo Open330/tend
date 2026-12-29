@@ -2123,3 +2123,260 @@ async fn a_device_limited_while_its_attested_followup_waits_sends_nothing() {
     assert!(rig.host.lock().unwrap().attested.is_empty());
     assert_eq!(rig.sends(), 0);
 }
+
+fn instruction(work: &str, session: &str, revision: u32, epoch: u32) -> Value {
+    let mut request = body(&key(), session, "check this change");
+    request["work"] = json!({"id":work,"revision":revision,"owner_epoch":epoch});
+    request
+}
+
+#[tokio::test]
+async fn work_claim_is_atomic_across_devices_and_never_redirects() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let (other, _) = pair_with(&rig.app, "tablet", Some("operate"), Some("operate")).await;
+    let work = key();
+    let a = instruction(&work, "s1", 1, 1);
+    let b = instruction(&work, "s2", 1, 1);
+    let send = |token, value| {
+        call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(token),
+            Some(value),
+        )
+    };
+    let (left, right) = tokio::join!(send(&rig.token, a.clone()), send(&other, b.clone()));
+    let (winner, loser, token, original, target) = if left.0.is_success() {
+        (left, right, &rig.token, a, "s2")
+    } else {
+        (right, left, &other, b, "s1")
+    };
+    assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
+    assert_eq!(winner.1["work"], original["work"]);
+    assert_eq!(loser.0, StatusCode::CONFLICT);
+    assert!(!loser
+        .1
+        .to_string()
+        .contains(winner.1["id"].as_str().unwrap()));
+    assert_eq!(
+        send(token, instruction(&work, target, 2, 2)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(send(token, original.clone()).await.1["id"], winner.1["id"]);
+    let mut changed = original;
+    changed["work"]["id"] = json!(key());
+    assert_eq!(send(token, changed).await.0, StatusCode::CONFLICT);
+    assert_eq!(rig.sends(), 1);
+    assert_eq!(
+        send(token, instruction(&key(), target, 1, 1)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn work_handoff_waits_for_earlier_revisions_too() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let work = key();
+    let send = |value| {
+        call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(&rig.token),
+            Some(value),
+        )
+    };
+    let (_, first) = send(instruction(&work, "s1", 1, 1)).await;
+    let (_, second) = send(instruction(&work, "s1", 2, 1)).await;
+    let close = |receipt: &Value| {
+        let mut row = rig
+            .state
+            .devices
+            .followup(receipt["id"].as_str().unwrap())
+            .unwrap();
+        row.outcome.closed = Some(crate::collaboration::RequestStatus::Cancelled);
+        rig.state.devices.put_followup(&row);
+    };
+    close(&second);
+    let next = instruction(&work, "s2", 3, 2);
+    assert_eq!(send(next.clone()).await.0, StatusCode::CONFLICT);
+    close(&first);
+    assert_eq!(send(next).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn work_epoch_changes_only_after_confirmed_end_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, store, host) = fleet(json!([
+        agent("s1", "%3", "working"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let work = key();
+    let first = instruction(&work, "s1", 1, 1);
+    let (token, id) = {
+        let devices = Devices::open(Some(path.clone())).await.unwrap();
+        let app = router(app_state(
+            config(true),
+            runtime.clone(),
+            None,
+            Some(devices),
+        ));
+        let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+        let (status, out) = call(
+            &app,
+            "POST",
+            "/api/device/followup",
+            Some(&token),
+            Some(first.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+        (token, out["id"].clone())
+    };
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    let app = router(state.clone());
+    let send = |value| {
+        call(
+            &app,
+            "POST",
+            "/api/device/followup",
+            Some(&token),
+            Some(value),
+        )
+    };
+    let next = instruction(&work, "s2", 2, 2);
+    assert_eq!(send(next.clone()).await.0, StatusCode::CONFLICT);
+    set_host(&store, "online", json!([agent("s2", "%4", "idle")])).await;
+    super::followup::reconcile(&state).await;
+    assert_eq!(
+        send(instruction(&work, "s2", 2, 1)).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, out) = send(next).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(send(first).await.1["id"], id);
+    assert_eq!(
+        send(instruction(&work, "s1", 3, 1)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(instruction(&work, "s2", 2, 2)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(host.lock().unwrap().sends.len(), 1);
+}
+
+#[tokio::test]
+async fn work_unknown_prevents_transfer_and_legacy_duplicate_stays_unsent() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    rig.host.lock().unwrap().drop_reply = true;
+    let work = key();
+    let send = |value| {
+        call(
+            &rig.app,
+            "POST",
+            "/api/device/followup",
+            Some(&rig.token),
+            Some(value),
+        )
+    };
+    assert_eq!(
+        send(instruction(&work, "s1", 1, 1)).await.1["state"],
+        "unknown"
+    );
+    assert_eq!(
+        send(instruction(&work, "s2", 2, 2)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        rig.send(&key(), "s2", "check this change").await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn work_release_rechecks_conflicts_and_board_only_shows_own_receipts() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let work = key();
+    let (_, receipt) = call(
+        &rig.app,
+        "POST",
+        "/api/device/followup",
+        Some(&rig.token),
+        Some(instruction(&work, "s2", 1, 1)),
+    )
+    .await;
+    let mine = device_id(&rig);
+    let board = rig.state.devices.work_board(&mine);
+    assert_eq!(board["items"][0]["pending"], 1);
+    assert_eq!(board["items"][0]["work"]["id"], work);
+    assert!(!board.to_string().contains("check this change"));
+    assert_eq!(rig.state.devices.work_board("other")["total"], 0);
+    let waiting = rig.waiting(&key(), "another change").await;
+    rig.refuse(None);
+    let id = receipt["id"].as_str().unwrap();
+    let mut row = rig.state.devices.followup(id).unwrap();
+    row.outcome.closed = Some(crate::collaboration::RequestStatus::Cancelled);
+    rig.state.devices.put_followup(&row);
+    assert_eq!(
+        rig.state.devices.work_board(&mine)["items"][0]["pending"],
+        0
+    );
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(stored(&rig, &waiting["id"])["state"], "delivered");
+}
+
+#[tokio::test]
+async fn work_legacy_duplicate_filter_has_a_short_window() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    let (_, first) = rig.send(&key(), "s1", "continue").await;
+    assert_eq!(
+        rig.send(&key(), "s2", "continue").await.0,
+        StatusCode::CONFLICT
+    );
+    rig.state.devices.age_followups(61);
+    assert_eq!(rig.send(&key(), "s2", "continue").await.0, StatusCode::OK);
+    assert_eq!(rig.sends(), 2);
+    assert_eq!(first["state"], "delivered");
+}
+
+#[tokio::test]
+async fn work_confirmed_absence_after_resend_window_slows_readback() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, receipt) = rig.send(&key(), "s1", "check").await;
+    rig.state.devices.age_followups(15 * 60);
+    rig.reconcile_due().await;
+    let row = rig
+        .state
+        .devices
+        .followup(receipt["id"].as_str().unwrap())
+        .unwrap();
+    assert!(row.next_check_at.unwrap() >= super::followup::now_unix() + 3 * 3600 - 2);
+    assert_eq!(rig.attempts(), 1);
+}

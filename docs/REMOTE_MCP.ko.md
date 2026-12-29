@@ -100,7 +100,7 @@ allow_session_followup = true   # 기본값 false
   다른 agent의 열린 execute 요청이 그 session 폴더의 파일을 잡고 있으면 host mailbox가
   아무것도 저장하기 전에 거절합니다. 이 거절은 문구가 아니라 종류로 구분하므로 실패로
   끝내지 않고 `accepted`, `waiting_on_conflict`로 두고 `conflict`(`waiting_since`,
-  `attempts`, `next_retry_at`)를 붙입니다. 30초에서 10분까지 두 배씩 늘어나는 간격(지터
+  `attempts`, `next_retry_at`)를 붙입니다. 30초에서 1시간까지 두 배씩 늘어나는 간격(지터
   포함)으로 원래 `expires_at`까지 Tend가 알아서 다시 넘깁니다. 같은 id·dispatch id·키·
   본문·session·기기로만 다시 넘기고(host 이름이 다른 기기를 가리키면 `host_refused`),
   넘길 때마다 권한·설정·session·idle을 다시 확인합니다. 다른 agent의 점유를 무시하지
@@ -126,6 +126,26 @@ allow_session_followup = true   # 기본값 false
   Access에서 앱을 지우거나 권한을 낮추면 아직 넘기지 않은 후속 지시는 보내지 않습니다.
   넘기기 직전, 감사 기록을 쓴 뒤 앱을 지우는 것과 같은 잠금 안에서 권한을 다시
   확인하고 `dispatching`으로 저장한 다음에야 보냅니다.
+
+### 한 작업을 여러 기기에서 이어가기
+
+같은 허브를 쓰는 기기들은 `send_followup`에 다음과 같이 `work`를 넣어 같은 작업을 지정할 수 있습니다.
+
+```json
+{
+  "host": "mini",
+  "session_id": "session-1",
+  "text": "테스트를 추가해 주세요",
+  "idempotency_key": "d7261ee9-56d2-4809-b3a6-384ad1a9a0b7",
+  "work": {"id": "7418cc47-c6c2-4830-9ea2-23089e33248e", "revision": 1, "owner_epoch": 1}
+}
+```
+
+- 기기에서 같은 지시를 재시도할 때는 모든 값을 그대로 보냅니다. 추가 지시에는 새 키를 쓰고 `revision`을 1 올립니다.
+- 담당 host나 session을 변경할 때만 `owner_epoch`도 1 올립니다. 이전 요청이 모두 끝나야 합니다. 전달 여부가 불확실하거나 답이 없으면 담당자를 바꿀 수 없습니다. 순서가 틀리거나 인계할 수 없으면 409를 반환하고 지시를 보내지 않습니다.
+- `get_home.followup_work`에는 이 기기가 보낸 작업 중 최대 20개가 표시됩니다. 다른 기기의 요청은 포함되지 않습니다. 자동 조회가 끝난 뒤에도 `get_followup`으로 원래 호스트의 종료 기록을 확인할 수 있습니다. 실행 중인 기기를 등록 해제하면 종료 확인이 불가능해질 수 있으므로 먼저 작업을 마치세요.
+- `work`를 생략하면 같은 기기에서 같은 호스트와 폴더의 다른 세션에 60초 이내 보낸 동일 문구가 아직 처리 중일 때 409를 반환합니다. 독립적인 작업은 각자 새 작업 UUID를 씁니다. 별도 허브와 터미널에 직접 입력한 지시는 이 검사에 포함되지 않습니다.
+- `list_hosts`의 `version_status`는 연결된 호스트와 허브를 비교합니다. 정식 배포판과 각 호스트의 설치본 및 실행 중인 데몬을 비교하려면 허브에서 `python3 scripts/check-fleet-versions.py`를 실행합니다. 다른 허브에 등록된 SSH 별칭도 인자로 추가할 수 있습니다.
 
 ## 1. 켜기
 

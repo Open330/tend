@@ -825,6 +825,8 @@ pub(super) fn hosts(summary: &Value) -> Vec<Value> {
                 "local",
                 "state",
                 "tend_version",
+                "version_status",
+                "hub_version",
                 "agent_count",
                 "agents_by_state",
             ] {

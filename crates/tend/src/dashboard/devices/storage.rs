@@ -1,7 +1,7 @@
 //! Durable paired devices. Each row holds the SHA-256 of the device token,
 //! never the token, plus what the access dialog lists.
 use super::{refresh::RefreshState, ApprovedBy, Device, PushRow, Scope, MAX_DEVICES};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `MXDV`: refuses to adopt a database written by anything else.
@@ -92,6 +92,9 @@ impl Storage {
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
                  generation INTEGER NOT NULL, updated_at INTEGER NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS work_revisions (work TEXT NOT NULL, \
+                 revision INTEGER NOT NULL, epoch INTEGER NOT NULL, owner TEXT NOT NULL, \
+                 request TEXT NOT NULL UNIQUE, active INTEGER NOT NULL, PRIMARY KEY(work,revision)); \
                  CREATE TABLE IF NOT EXISTS device_followups (id TEXT PRIMARY KEY, \
                  device_id TEXT NOT NULL, key TEXT NOT NULL, record TEXT NOT NULL, \
                  updated_at INTEGER NOT NULL, UNIQUE (device_id, key));",
@@ -290,7 +293,10 @@ impl Storage {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute_batch(
-            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; \
+            "UPDATE work_revisions SET active=0 WHERE request IN
+                (SELECT id FROM device_followups WHERE json_extract(record,'$.state')='accepted'
+                AND json_extract(record,'$.phase') IN ('reserving','queued_until_idle','host_unreachable'));
+             DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; \
              DELETE FROM device_followups; DELETE FROM devices;",
         )
         .map_err(io::Error::other)?;
@@ -307,6 +313,12 @@ impl Storage {
         tx.execute("DELETE FROM device_starts WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_push WHERE device_id = ?1", [id])
+            .map_err(io::Error::other)?;
+        // A queued instruction is removed before it can be authorized.
+        // Dispatching, handed-off and unknown requests remain fenced.
+        tx.execute("UPDATE work_revisions SET active=0 WHERE request IN
+            (SELECT id FROM device_followups WHERE device_id=?1 AND json_extract(record,'$.state')='accepted'
+             AND json_extract(record,'$.phase') IN ('reserving','queued_until_idle','host_unreachable'))", [id])
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_followups WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
@@ -532,6 +544,19 @@ impl Storage {
         Ok(out)
     }
 
+    /// A compact fence survives device removal and receipt expiry. It
+    /// contains no prompt, device identity, session name or reply. Removing
+    /// a device does not prove the worker it reached has stopped.
+    pub(super) fn work_head(&self, id: uuid::Uuid) -> io::Result<Option<super::followup::Head>> {
+        self.connection()?.query_row(
+            "SELECT revision, epoch, owner, EXISTS(SELECT 1 FROM work_revisions WHERE work=?1 AND active=1)
+             FROM work_revisions WHERE work=?1 ORDER BY revision DESC LIMIT 1",
+            [id.to_string()], |row| Ok(super::followup::Head {
+                revision: row.get(0)?, owner_epoch: row.get(1)?, owner: row.get(2)?, active: row.get(3)?,
+            })
+        ).optional().map_err(io::Error::other)
+    }
+
     /// Write one follow-up as it is now (insert or replace). A new one with
     /// a (device, key) already stored fails.
     pub(super) fn put_followup(&self, followup: &super::followup::Followup) -> io::Result<()> {
@@ -542,23 +567,39 @@ impl Storage {
             .then(|| serde_json::to_string(&followup.outcome))
             .transpose()
             .map_err(io::Error::other)?;
-        self.connection()?
-            .execute(
-                "INSERT INTO device_followups (id, device_id, key, record, updated_at, outcome) \
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(io::Error::other)?;
+        if let Some(work) = followup.work {
+            let id = work.id.to_string();
+            tx.execute(
+                "INSERT INTO work_revisions(work,revision,epoch,owner,request,active)
+                 VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(request) DO UPDATE SET active=excluded.active",
+                params![id, work.revision, work.owner_epoch, followup.owner(), followup.id, followup.holds_work()]
+            ).map_err(io::Error::other)?;
+            // Keep the latest revision and every unresolved predecessor.
+            tx.execute(
+                "DELETE FROM work_revisions WHERE work=?1 AND active=0 AND revision <
+                (SELECT MAX(revision) FROM work_revisions WHERE work=?1)",
+                [id],
+            )
+            .map_err(io::Error::other)?;
+        }
+        tx.execute(
+            "INSERT INTO device_followups (id, device_id, key, record, updated_at, outcome) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET \
                  record = excluded.record, updated_at = excluded.updated_at, \
                  outcome = excluded.outcome",
-                params![
-                    followup.id,
-                    followup.device,
-                    followup.key,
-                    record,
-                    followup.updated_at,
-                    outcome
-                ],
-            )
-            .map(drop)
-            .map_err(io::Error::other)
+            params![
+                followup.id,
+                followup.device,
+                followup.key,
+                record,
+                followup.updated_at,
+                outcome
+            ],
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Test-only: write a follow-up as a tendd that predates outcomes
