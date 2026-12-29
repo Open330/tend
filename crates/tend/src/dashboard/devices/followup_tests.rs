@@ -2518,7 +2518,7 @@ async fn work_survives_an_older_tendd_rewriting_its_receipt() {
     storage.put_followup_as_older(&row).unwrap();
     let id = uuid::Uuid::parse_str(&work).unwrap();
     assert!(storage.work_head(id).unwrap().unwrap().active);
-    drop((app, state));
+    drop((app, state, storage));
 
     let devices = Devices::open(Some(path)).await.unwrap();
     let storage = devices.storage().unwrap().unwrap();
@@ -2553,7 +2553,7 @@ async fn work_is_not_released_by_an_older_tendd_that_only_missed_the_session() {
     row.reason = Some(super::followup::Reason::SessionEnded);
     let storage = state.devices.storage().unwrap().unwrap();
     storage.put_followup_as_older(&row).unwrap();
-    drop((app, state));
+    drop((app, state, storage));
 
     let devices = Devices::open(Some(path)).await.unwrap();
     let storage = devices.storage().unwrap().unwrap();
