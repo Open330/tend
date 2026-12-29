@@ -203,6 +203,7 @@ async fn shutdown_cancels_all_subscription_kinds_without_drain_timeout() {
         "subscribe_agent_changes",
         "fleet_subscribe",
         "collaboration_subscribe",
+        "decision_subscribe",
         "ask_subscribe",
         "pipeline_subscribe",
     ] {
@@ -405,21 +406,21 @@ async fn shutdown_drains_in_flight_handlers_before_returning() {
     assert_eq!(snap[0].session_id, "drain-test");
 }
 
-#[tokio::test]
-async fn client_disconnect_before_response_is_clean_handler_exit() {
-    let (server_stream, mut client_stream) = Stream::pair().await.unwrap();
-    let store = Store::shared();
-    let (_stopping_tx, stopping_rx) = watch::channel(false);
-    let ctx = crate::ipc::dispatch::ServerCtx {
+/// In-memory daemon state for driving one `handle` without a `Server`.
+pub(super) fn handler_context(
+    collaboration: Arc<CollaborationStore>,
+    reviews: crate::review::ReviewStore,
+) -> crate::ipc::dispatch::ServerCtx {
+    crate::ipc::dispatch::ServerCtx {
         #[cfg(feature = "dashboard")]
         home_state: None,
         started_at: time::OffsetDateTime::now_utc(),
         hook_spool: None,
-        store,
+        store: Store::shared(),
         backend: default_backend(),
         backends: vec![default_backend()],
         sessions: PtySessionBackend::shared(),
-        collaboration: CollaborationStore::in_memory(CollaborationOptions::default()),
+        collaboration,
         collaboration_audit: CollaborationAuditLog::in_memory(),
         ask: crate::ask::AskStore::in_memory(crate::ask::AskOptions::default()),
         agent_directory: Arc::default(),
@@ -428,7 +429,7 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
         restart: None,
         fleet: None,
         pipeline_runs: PipelineRunStore::in_memory(),
-        reviews: crate::review::ReviewStore::in_memory(),
+        reviews,
         work_store: Arc::new(tokio::sync::Mutex::new(
             crate::dashboard::work_store::WorkStore::memory(),
         )),
@@ -448,7 +449,17 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
         spent_attestations: Arc::new(crate::owner_attestation::person::SpentIds::new(
             time::OffsetDateTime::now_utc(),
         )),
-    };
+    }
+}
+
+#[tokio::test]
+async fn client_disconnect_before_response_is_clean_handler_exit() {
+    let (server_stream, mut client_stream) = Stream::pair().await.unwrap();
+    let (_stopping_tx, stopping_rx) = watch::channel(false);
+    let ctx = handler_context(
+        CollaborationStore::in_memory(CollaborationOptions::default()),
+        crate::review::ReviewStore::in_memory(),
+    );
     let handle = tokio::spawn(handle(server_stream, ctx, stopping_rx));
 
     let req = serde_json::json!({
@@ -1211,6 +1222,7 @@ async fn hello_returns_capabilities_and_negotiated_protocol() {
     assert!(caps.contains(&"session_attachment_identity_v1"));
     assert!(caps.contains(&"session_wait_v1"));
     assert!(caps.contains(&"collaboration_subscribe"));
+    assert!(caps.contains(&"decision_subscribe_v1"));
     assert!(caps.contains(&"pipeline_subscribe"));
     assert!(caps.contains(&"ask_subscribe"));
     assert!(caps.contains(&"ask_one_turn_credential_v1"));

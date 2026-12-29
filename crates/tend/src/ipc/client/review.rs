@@ -1,4 +1,7 @@
-use super::{Client, RuntimeError, DECISION_QUEUE_BATCH_CAPABILITY, PROTOCOL_VERSION};
+use super::{
+    Client, CollaborationUpdateStream, RuntimeError, CLIENT_CALL_TIMEOUT,
+    DECISION_QUEUE_BATCH_CAPABILITY, PROTOCOL_VERSION,
+};
 use crate::fleet::{DecisionQueueBatchRead, DecisionQueueBatchResult};
 use crate::review::{
     DispositionKind, NewReview, ReviewActor, ReviewItem, ReviewPage, ReviewQuery, ReviewSummary,
@@ -809,6 +812,21 @@ impl Client {
 }
 
 impl Client {
+    /// Subscribe to content-free decision-queue invalidations: every
+    /// [`Self::collaboration_subscribe`] signal plus review changes. The
+    /// revision is meaningful on this stream only. Requires
+    /// `decision_subscribe_v1`; an older daemon refuses the subscription.
+    pub async fn decision_subscribe(&self) -> Result<CollaborationUpdateStream, RuntimeError> {
+        tokio::time::timeout(
+            CLIENT_CALL_TIMEOUT,
+            self.revision_subscribe_inner(
+                &serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "decision_subscribe"}),
+            ),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
+    }
+
     /// Everything pending on the person, in one ordered list. Requires
     /// `decision_queue_v1`.
     /// Human requests come back only for a console `origin`.

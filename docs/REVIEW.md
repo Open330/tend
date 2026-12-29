@@ -33,6 +33,7 @@ tend review list --all      # include disposed items
 tend review list --offset 50   # next page; a page that has more says so
 tend review show rv_…
 tend review queue           # everything waiting on you, in one list
+tend review aging           # what has waited a week or more, by age and next step
 tend review history         # what was decided: dispositions, answers, tend's closures
 tend review cleanup         # what of tend's own items would close now (--apply closes it)
 tend review decline rq_… [--note "…"]   # what it would decline (--yes declines it)
@@ -164,6 +165,28 @@ ledger as `decision_queue` or `decision_history`; an agent's origin gets
 reviews and waiting agents only. A controller that polls these reads leaves
 one ledger line per caller and read shape every 5 minutes, with
 `coalesced_reads` and summed byte counts, rather than one line per read.
+
+### What has waited too long
+
+`tend review aging [--days N] [--json]` groups what has waited at least `N`
+days (default 7) on this host, by age and by what moves it: approvals,
+questions, blocked agents, results, FYIs and so on. Each group names its oldest
+item and the next command, which only reads or previews.
+
+- **Read-only.** It reads the queue once at the maximum limit (500) and asks
+  tendd for a cleanup dry run. It answers, closes and marks nothing; the queue
+  read is audited like any other.
+- **Age closes nothing.** An item is a cleanup candidate or unanswerable only
+  when tendd's own rules say so, however old it is.
+- **Partial reads say so.** When the queue was cut or a source could not be
+  read, counts are minimums ("at least"). `--json` has `complete`, `truncated`
+  and `unavailable`, and lists ids without question text.
+
+Plain `tend review queue` (no `--filter` or `--json`) ends with a short hint
+when something on the page it just printed has waited 7 days or more. The hint
+uses only that page and never reads the queue again. On a cut page its counts
+are minimums, and older results may lie past the cut, so no hint does not mean
+nothing is old. Run `tend review aging` for the wider check.
 
 ### tend's own items close themselves
 

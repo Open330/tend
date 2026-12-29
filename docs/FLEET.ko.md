@@ -280,6 +280,24 @@ central cache에는 agent/topology metadata만 저장합니다. terminal capture
 payload도 제한됩니다. prompt는 remote shell command에 삽입하지 않고 stdin frame으로만
 보내며 manager audit log에 body를 남기지 않습니다.
 
+원격 host의 decision queue 조회는 같은 연결에서 읽은 page를 10초 동안 재사용합니다.
+다시 읽어도 queue가 그대로면 20초, 최대 30초까지 늘어나며, 다음 조건을 모두 만족할
+때만 그렇습니다.
+
+- relay의 `hello`에 `mailbox_watch`와 `fleet_decision_events_v1`이 모두 있습니다. 뒤의
+  capability가 있으면 review 변경도 mailbox revision으로 전달됩니다.
+- page가 잘리거나 빠진 source 없이 완전하고 review만 들어 있습니다. 질문, 대기 중인
+  agent, 답할 수 없는 항목, 담당자 지정은 신호 없이 바뀔 수 있어서 하나라도 있으면
+  10초를 유지합니다.
+- 최근 15초 안에 relay에서 frame을 받았습니다. 그렇지 않으면 다시 받을 때까지 10초
+  제한을 적용합니다.
+
+mailbox revision, agent transition, 바뀐 snapshot, 그 host에 대한 쓰기 명령이 있으면
+재사용을 바로 끝내고 10초부터 다시 시작합니다. 버전을 맞출 필요는 없습니다. relay는
+daemon의 `decision_subscribe` stream을 열어 둔 동안에만 `fleet_decision_events_v1`을
+알리고, 예전 relay나 daemon에서는 10초를 유지합니다. stream이 끊기면 relay가 resync를
+요청하고 controller는 새 연결에서 다시 협상합니다.
+
 mutation은 자동 retry하지 않습니다. 결과는 text delivery와 Enter submit 여부를 따로
 알려 partial acknowledgement 뒤 prompt를 중복 전송하지 않게 합니다.
 
