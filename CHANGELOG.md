@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
+
 ### Fixed
 - An answered question no longer stays on the agent's line in `tend watch`, the Mac app's Explore, the web and iPhone while it works on or is idle. A desktop notification that an agent finished does not repeat it either.
 - `tend status`, Home and notifications show what a Claude Code with Tend's hooks asks, instead of "Claude approval required".

@@ -761,13 +761,22 @@ private struct FleetPaneWorkspace: View {
         // attached at once, and the terminal takes the keyboard.
         // Waits for the one attach slot when another attach is in flight;
         // a failed attach stays failed until Try Again on the bar.
-        .task(id: "\(model.dialogHandoffPane.map { "\($0)" } ?? "")|\(model.isAttachingPane)|\(handoffAttachFailed)") {
+        .task(id: "\(model.dialogHandoffPane.map { "\($0)" } ?? "")|\(opensTyping)|\(model.isAttachingPane)|\(handoffAttachFailed)") {
             if model.dialogHandoffPane != pane.id { handoffAttachFailed = false }
             if TendDialogHandoff.shouldAttach(
                 handoffPane: model.dialogHandoffPane, pane: pane.id, attached: attachedSessionID != nil,
                 inFlight: attachTask != nil, slotBusy: model.isAttachingPane, failed: handoffAttachFailed
             ) {
                 attachInPanel()
+            } else if opensTyping, TendDialogHandoff.shouldAttach(
+                handoffPane: model.typingPane, pane: pane.id, attached: attachedSessionID != nil,
+                inFlight: attachTask != nil, slotBusy: model.isAttachingPane, failed: false
+            ) {
+                // Once: a failed attach shows its error and is not retried.
+                model.typingPane = nil
+                attachInPanel()
+            } else if opensTyping, attachedSessionID != nil {
+                model.typingPane = nil
             }
         }
         .onDisappear(perform: stopPanelAttach)
@@ -861,6 +870,12 @@ private struct FleetPaneWorkspace: View {
         .background(Color.orange.opacity(0.08))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tend.dialogHandoff.bar")
+    }
+
+    /// The person chose to answer this pane's agent and its own tab is in
+    /// front. Watch or another window showing the same pane leaves it alone.
+    private var opensTyping: Bool {
+        model.typingPane == pane.id && model.sidebarSelection == .pane(pane.id)
     }
 
     private func attachInPanel() {

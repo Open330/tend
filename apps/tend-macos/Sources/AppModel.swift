@@ -119,6 +119,10 @@ final class AppModel: ObservableObject {
     /// `hostedAgents` by id, and by host and agent session, built with them
     /// off the main thread; lookups on every redraw use these, not a scan.
     private(set) var hostedAgentIndex = TendHostedAgentIndex()
+    /// The agents of this connection were read and published at least once,
+    /// also when there are none; until then `hostedAgents` is empty or from
+    /// an earlier connection.
+    @Published private(set) var hasLoadedAgents = false
     /// Bumped whenever `hostedAgents` or `operatorMessages` is published, so
     /// a projection of them can tell it is current without comparing.
     private(set) var hostedAgentsRevision: UInt64 = 0
@@ -138,6 +142,8 @@ final class AppModel: ObservableObject {
             // Coming back to Home folds the lists away again.
             if Self.isHome(sidebarSelection), !Self.isHome(oldValue) { showsListOverHome = false }
             if dialogHandoff != nil { dialogHandoffNavigated() }
+            // Left before it attached: coming back later does not type.
+            if let typingPane, oldValue == .pane(typingPane), sidebarSelection != oldValue { self.typingPane = nil }
         }
     }
     @Published var sidebarMode: TendSidebarMode = .watch
@@ -262,6 +268,9 @@ final class AppModel: ObservableObject {
     /// The pane a provider-dialog handoff attaches and focuses
     /// (`answerProviderDialog`, a task's Start).
     @Published var dialogHandoffPane: TendWatchPaneIdentity?
+    /// The pane to attach once when its page comes up, for an agent whose
+    /// question the person chose to answer (`openWaitingAgent`).
+    @Published var typingPane: TendWatchPaneIdentity?
     /// The handoff being followed; read every few hundred ms, so not
     /// published.
     var dialogHandoff: TendDialogHandoff?
@@ -463,6 +472,7 @@ final class AppModel: ObservableObject {
         pendingInboxHosts.removeAll()
         inboxReadTokens.removeAll()
         connectionGeneration &+= 1
+        if hasLoadedAgents { hasLoadedAgents = false }
         let generation = connectionGeneration
         _ = fleetStreamOpened() // no stream of the old connection counts as live
         connectionState = .connecting
@@ -719,6 +729,7 @@ final class AppModel: ObservableObject {
                 await rebuildWorkspaceProjections()
             }
             if let generation, connectionGeneration != generation { return }
+            if listedExecution != nil, !hasLoadedAgents { hasLoadedAgents = true }
             // Checked here, after the awaits above, where it is applied.
             let askCurrent = askToken.map { askFence.adopt($0) } ?? false
             if askCurrent, askRead, !askRefreshPending, askEventRefreshTask == nil { askDirty = false }

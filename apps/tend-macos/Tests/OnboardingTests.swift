@@ -96,15 +96,6 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
 }
 
 @Test func firstAgentDefaultsToTheInstalledDefaultAgentAndWorkFolder() {
-    let detected = [
-        InstalledTool(name: "tmux", path: "/opt/homebrew/bin/tmux", version: nil),
-        InstalledTool(name: "opencode", path: "/opt/homebrew/bin/opencode", version: nil),
-        InstalledTool(name: "codex", path: "/opt/homebrew/bin/codex", version: nil),
-    ]
-    let installed = OnboardingFirstAgent.installedPrograms(in: detected)
-    #expect(installed == [.codex, .opencode])
-    #expect(OnboardingFirstAgent.installedPrograms(in: nil) == nil)
-
     #expect(OnboardingFirstAgent.defaultProgram(preferred: .opencode, installed: [.codex, .opencode]) == .opencode)
     #expect(OnboardingFirstAgent.defaultProgram(preferred: .claude, installed: [.codex, .opencode]) == .codex)
     #expect(OnboardingFirstAgent.defaultProgram(preferred: nil, installed: []) == nil)
@@ -112,23 +103,43 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
     #expect(OnboardingFirstAgent.defaultFolder(workDirectory: " /code/app ", recent: ["/r"], home: "/h") == "/code/app")
     #expect(OnboardingFirstAgent.defaultFolder(workDirectory: "", recent: ["/r"], home: "/h") == "/r")
     #expect(OnboardingFirstAgent.defaultFolder(workDirectory: "", recent: [], home: "/h") == "/h")
-
-    #expect(OnboardingFirstAgent.placement(remembered: nil, tmuxInstalled: true) == .newSession)
-    #expect(OnboardingFirstAgent.placement(remembered: .splitPane, tmuxInstalled: true) == .newSession)
-    #expect(OnboardingFirstAgent.placement(remembered: .native, tmuxInstalled: true) == .native)
-    #expect(OnboardingFirstAgent.placement(remembered: .newWindow, tmuxInstalled: false) == .native)
 }
 
-// MARK: - Shortcuts card
+// MARK: - Who is waiting
 
-@Test func onboardingShortcutsComeFromTheCatalog() {
-    let highlights = OnboardingShortcuts.highlights()
-    // All of them still exist in the ⌘/ catalog; a renamed key fails here.
-    #expect(highlights.map(\.keys) == OnboardingShortcuts.highlightedKeys)
-    let catalog = TendShortcutCatalog.sections.flatMap(\.entries)
-    for entry in highlights {
-        #expect(catalog.contains { $0.keys == entry.keys && $0.title == entry.title })
+@Test func theGuideShowsTheAgentsThatWaitAndPutsThisMacFirst() throws {
+    func hosted(_ id: String, state: String, local: Bool = true) throws -> TendHostedAgent {
+        let agent = try JSONDecoder().decode(TendAgent.self, from: Data(
+            #"{"agent_session_id":"\#(id)","kind":"claude","state":"\#(state)","pane":"%1"}"#.utf8
+        ))
+        let pane = try JSONDecoder().decode(TendPaneInfo.self, from: Data("""
+        {"pane_id":"%1","session_id":"$1","session":"s","window_id":"@1","window_name":"w",
+         "window_index":"0","pane_index":"0","current_command":"claude","title":"","current_path":"/tmp"}
+        """.utf8))
+        let host = TendFleetHostIdentity(alias: local ? "local" : "mini", local: local, state: "online", mode: "control")
+        return TendHostedAgent(host: host, agent: agent, pane: pane)
     }
+
+    let here = { (hosted: TendHostedAgent) in hosted.host.local }
+
+    let none = OnboardingAgents([], canAnswer: here)
+    #expect(none.running == 0 && none.waiting.isEmpty)
+
+    let quiet = OnboardingAgents([try hosted("a", state: "working"), try hosted("b", state: "stopped")], canAnswer: here)
+    #expect(quiet.running == 1 && quiet.waiting.isEmpty)
+
+    let busy = OnboardingAgents([
+        try hosted("remote", state: "waiting_input", local: false),
+        try hosted("a", state: "waiting_input"),
+        try hosted("b", state: "waiting_input"),
+        try hosted("c", state: "waiting_input"),
+        try hosted("d", state: "working"),
+        // A failed agent asks nothing.
+        try hosted("e", state: "error"),
+    ], canAnswer: here)
+    #expect(busy.running == 6)
+    #expect(busy.waiting.map(\.agent.agentSessionID) == ["a", "b", "c", "remote"])
+    #expect(busy.shown.map(\.agent.agentSessionID) == ["a", "b", "c"])
 }
 
 // MARK: - Mac Usage Guide

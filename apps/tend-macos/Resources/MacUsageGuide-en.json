@@ -9,7 +9,7 @@
         {
           "title": "Choose a starting point",
           "paragraphs": [
-            "Open **Explore** to follow an agent that is already running. Choose **Start task** for a task you want to track on Home. For a local agent without tmux, follow the separate native terminal path below. The **Welcome Guide** links here. Its separate first-agent launch can use tmux and may bypass provider approvals. Use the tracked or native exercise below to check approval settings before launching.",
+            "Open **Explore** to follow an agent that is already running. Choose **Start task** for a task you want to track on Home. For a local agent without tmux, follow the separate native terminal path below. The **Welcome Guide** links here. Use the tracked or native exercise below to check approval settings before launching.",
             "A project groups tasks. A task keeps the same identity across runs. A run is one execution attempt, with its own host and terminal. CLI means command-line tool, tendd is Tend's background service, and a checkout is the folder Git uses for a version of the project."
           ]
         },

@@ -720,7 +720,7 @@ private struct TendGeneralSettingsView: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 .buttonStyle(.link)
-                .help("The first-launch tour of Work, Explore, Inbox, and Shells, with the setup checklist.")
+                .help("Who is waiting for you, notifications, and what this Mac still needs.")
             }
 
             Section("Home") {

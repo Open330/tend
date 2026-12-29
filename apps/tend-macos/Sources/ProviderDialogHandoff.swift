@@ -168,6 +168,26 @@ extension AppModel {
         agentLauncher.pendingEditor = .pane(pane)
     }
 
+    /// Any waiting agent, from outside the workbench. A provider dialog is
+    /// handed off as above. A question in the conversation opens the pane
+    /// ready to type and stays there. An agent this Mac cannot type to
+    /// opens its page.
+    func openWaitingAgent(_ hosted: TendHostedAgent) {
+        cancelDialogHandoff()
+        typingPane = nil
+        guard FleetBlockerAction.canControl(hosted, model: self),
+              let pane = TendAgentAttentionCenter.paneIdentity(for: hosted) else {
+            agentLauncher.pendingEditor = .agent(hosted.id)
+            return
+        }
+        if TendDialogHandoff.isProviderDialog(hosted) {
+            answerProviderDialog(hosted)
+        } else {
+            typingPane = pane
+            agentLauncher.pendingEditor = .pane(pane)
+        }
+    }
+
     /// Start opened `pane`: its startup dialogs are answered there with the
     /// terminal focused, then Home takes over.
     func beginStartHandoff(_ pane: TendWatchPaneIdentity) {
