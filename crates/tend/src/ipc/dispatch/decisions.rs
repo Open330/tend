@@ -170,6 +170,7 @@ pub(super) async fn queues(
     origin: Option<CollaborationOrigin>,
     reads: Vec<crate::fleet::DecisionQueueBatchRead>,
 ) -> Response {
+    use crate::collaboration::ExternalCards;
     turn.kind = "decision_queues";
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
@@ -182,17 +183,40 @@ pub(super) async fn queues(
     let mut results = Vec::with_capacity(reads.len());
     // Distinct filters: at least one of them reads the waiting agents.
     let agents = ctx.store.decision_agents().await;
-    for read in reads {
-        #[cfg_attr(not(feature = "dashboard"), allow(unused_mut))]
-        let mut queue = Box::pin(crate::decision_queue::read_pending_for(
+    let has = |filter| reads.iter().any(|read| read.external == filter);
+    let mut pair = if has(ExternalCards::Hide) && has(ExternalCards::Ordinary) {
+        Box::pin(crate::decision_queue::relay_pages(
             &ctx.reviews,
             &ctx.collaboration,
             &agents,
-            read.limit,
-            true,
-            read.external,
+            reads[0].limit,
         ))
-        .await;
+        .await
+    } else {
+        crate::decision_queue::QueueViews::default()
+    };
+    let mut ordinary = pair.device.is_some().then_some(pair.owner);
+    for read in reads {
+        let shared = match read.external {
+            ExternalCards::Hide => pair.device.take(),
+            ExternalCards::Ordinary => ordinary.take(),
+            _ => None,
+        };
+        #[cfg_attr(not(feature = "dashboard"), allow(unused_mut))]
+        let mut queue = match shared {
+            Some(page) => page,
+            None => {
+                Box::pin(crate::decision_queue::read_pending_for(
+                    &ctx.reviews,
+                    &ctx.collaboration,
+                    &agents,
+                    read.limit,
+                    true,
+                    read.external,
+                ))
+                .await
+            }
+        };
         #[cfg(feature = "dashboard")]
         if let Some(state) = &ctx.home_state {
             Box::pin(crate::dashboard::turn_people::enrich(

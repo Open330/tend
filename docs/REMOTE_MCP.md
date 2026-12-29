@@ -323,6 +323,12 @@ to the first instruction.
   Run `python3 scripts/check-fleet-versions.py` on the hub for a read-only
   check against the published release using gh and SSH. Add other SSH aliases
   as arguments. A mismatch or unavailable host gives a nonzero exit code.
+  Add `--audit` to preview holds inactive for at least a minute, sessions
+  with multiple holds, orphaned read-only requests, idle workers and IPC
+  traffic. REVIEW indicates candidates for inspection. CHECK means a version
+  mismatch or incomplete data and exits nonzero. On that host inspect
+  `tend msg hold --older-than 1m`, `tend msg close-orphans` and
+  `tend workers prune`. These commands do not release holds or stop workers.
 
 ## Turning it on
 
