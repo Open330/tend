@@ -815,7 +815,8 @@ struct FleetHomeView: View {
                     works: works, decisions: decisions, numbers: numbers,
                     note: decisionNote ?? backlogFeed.problem ?? queueProblem,
                     elsewhere: deferred.count + waiting.count + account.count + olderFYI.count + backlog.count + queued.count
-                        + (fyi?.decisions.count ?? 0) + (cantAnswer?.count ?? 0)
+                        + (fyi?.decisions.count ?? 0) + (cantAnswer?.count ?? 0),
+                    needAccount: account.count
                 )
             } else {
                 HStack(alignment: .top, spacing: 12) {
@@ -910,12 +911,14 @@ struct FleetHomeView: View {
     }
 
     private func focusHome(
-        works: [FleetWork], decisions: [FleetDecision], numbers: [FleetLane: FleetLaneNumber], note: String?, elsewhere: Int
+        works: [FleetWork], decisions: [FleetDecision], numbers: [FleetLane: FleetLaneNumber], note: String?, elsewhere: Int, needAccount: Int
     ) -> some View {
         // Possible helpers, empty sessions and results over a day old stay
         // on the board, where their rows say how many there are.
         let main = { (work: FleetWork) in !work.isProbableHelper && !work.isEmptySession }
-        let finished = works.filter { $0.lane == .finished && main($0) && FleetBoard.isRecent($0) }
+        let marks = marks
+        let finished = works.filter { $0.lane == .finished && main($0) && FleetBoard.isRecent($0) && !marks.hides($0) }
+        let picked = FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter).first { $0.id == selectedID }
         return FleetFocusHome(
             model: model,
             items: FleetBoard.yourTurn(works: works.filter { $0.lane == .needsYou }, decisions: decisions),
@@ -925,6 +928,10 @@ struct FleetHomeView: View {
             finished: finished,
             finishedNumber: numbers[.finished]?.shown ?? 0,
             elsewhere: elsewhere,
+            needAccount: needAccount,
+            filtered: hostFilter != nil || projectFilter != nil,
+            picked: picked,
+            pickedDecision: picked == nil ? filteredDecisions.first { FleetTurnItem.decision($0).id == selectedID } : nil,
             selectedID: $selectedID,
             showBoard: { cardLayout = .emphasis },
             open: open,
@@ -945,7 +952,12 @@ struct FleetHomeView: View {
                 .id(decision.id)
             },
             inspector: { inspector($0) },
-            reply: { work in FleetReplyField(work: work, draft: draftBinding(work.id), submit: { submit(for: work.id) }) }
+            reply: { work in
+                let draft = draftBinding(work.id)
+                if FleetBoard.replyTarget(for: work) != nil || !draft.wrappedValue.isIdle {
+                    FleetReplyField(work: work, draft: draft, submit: { submit(for: work.id) })
+                }
+            }
         )
     }
 

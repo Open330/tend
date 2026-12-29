@@ -7,9 +7,9 @@ import SwiftUI
 /// The question on a waiting agent's screen, for agents whose own notice
 /// only says that they wait.
 enum FleetScreenQuestion {
-    /// Read once per wait: the agent and when it began to wait.
+    /// One question: the agent, when it began to wait and what it reported.
     static func key(_ hosted: TendHostedAgent) -> String {
-        "\(hosted.id)|\(hosted.agent.agentSessionID)|\(hosted.agent.stateEnteredAt ?? "")"
+        "\(hosted.id)|\(hosted.agent.agentSessionID)|\(hosted.agent.stateEnteredAt ?? "")|\(hosted.agent.lastNotification ?? "")"
     }
 
     /// The notice names no question: "waiting on AskUserQuestion",
@@ -43,19 +43,29 @@ final class FleetScreenQuestions: ObservableObject {
         return line
     }
 
-    /// Reads the screens that have not been read for this wait, one at a
-    /// time. A failed read is tried again the next time the list changes.
-    func load(_ agents: [TendHostedAgent], client: TendIPCClient) async {
+    /// Reads those screens every half minute while the list is up: a dialog
+    /// with several questions moves on without a new report.
+    func watch(_ agents: [TendHostedAgent], client: TendIPCClient) async {
+        while !Task.isCancelled {
+            await load(agents, client: client)
+            guard agents.contains(where: FleetScreenQuestion.isMissing) else { return }
+            try? await Task.sleep(for: .seconds(30))
+        }
+    }
+
+    /// One at a time; a failed read keeps the line it had.
+    private func load(_ agents: [TendHostedAgent], client: TendIPCClient) async {
         let live = Set(agents.map(FleetScreenQuestion.key))
         if lines.keys.contains(where: { !live.contains($0) }) { lines = lines.filter { live.contains($0.key) } }
         for hosted in agents where FleetScreenQuestion.isMissing(hosted) {
             let key = FleetScreenQuestion.key(hosted)
-            guard lines[key] == nil, let pane = hosted.pane else { continue }
+            guard let pane = hosted.pane else { continue }
             guard let capture = try? await client.captureFleetPane(host: hosted.host, pane: pane), !Task.isCancelled else {
                 if Task.isCancelled { return }
                 continue
             }
-            lines[key] = capture.screenText.flatMap(FleetChoiceDialog.parse).map(FleetScreenQuestion.line) ?? ""
+            let line = capture.screenText.flatMap(FleetChoiceDialog.parse).map(FleetScreenQuestion.line) ?? ""
+            if lines[key] != line { lines[key] = line }
         }
     }
 }
@@ -64,12 +74,12 @@ final class FleetScreenQuestions: ObservableObject {
 /// answered.
 enum FleetFocusSelection {
     /// The item to show after the waiting list changed. `current` stays while
-    /// it still waits, while the person types to it, and when it is not from
-    /// this list (a unit picked under Working or Finished). Otherwise the
-    /// item after it in the old order, else the first.
-    static func next(current: String?, old: [String], new: [String], typing: Bool) -> String? {
+    /// it still waits, and when it is not from this list (a unit picked under
+    /// Working or Finished). Otherwise the item after it in the old order,
+    /// else the first.
+    static func next(current: String?, old: [String], new: [String]) -> String? {
         guard let current else { return new.first }
-        if new.contains(current) || typing { return current }
+        if new.contains(current) { return current }
         guard let index = old.firstIndex(of: current) else { return current }
         let present = Set(new)
         return old[(index + 1)...].first(where: present.contains) ?? new.first
@@ -82,48 +92,75 @@ enum FleetFocusSelection {
     }
 }
 
-/// The attached terminal of the shown agent. Ends its session when another
-/// agent is shown or Home goes away, as the pane's own tab does.
+/// Takes no click or key for a moment after `id` changes: a press meant for
+/// the question that was here cannot answer the one that replaced it.
+struct FleetSettles<ID: Equatable & Sendable>: ViewModifier {
+    let id: ID
+    @State private var settled: ID?
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(settled != id)
+            .task(id: id) {
+                try? await Task.sleep(for: .milliseconds(700))
+                if !Task.isCancelled { settled = id }
+            }
+    }
+}
+
+/// The terminal the person types in, and whose it is. While there is one,
+/// Home shows its own agent and nothing else, so the title above a terminal
+/// always names the agent that gets the keys. Ends its session when another
+/// item is picked or Home goes away, as the pane's own tab does.
 @MainActor
 final class FleetPaneAttachment: ObservableObject {
+    struct Target {
+        let work: FleetWork
+        let hosted: TendHostedAgent
+        let pane: TendWatchPane
+    }
+
+    @Published private(set) var target: Target?
     @Published private(set) var sessionID: String?
-    @Published private(set) var isAttaching = false
-    @Published private(set) var problem: String?
+    /// Why the last attach failed, and for which agent.
+    @Published private(set) var problem: (agentID: String, text: String)?
     private var task: Task<Void, Never>?
 
-    var isActive: Bool { sessionID != nil || isAttaching }
-
-    func attach(_ pane: TendWatchPane, model: AppModel) {
-        guard !isActive, !model.isAttachingPane else { return }
-        isAttaching = true
+    func attach(_ target: Target, model: AppModel) {
+        guard self.target == nil, !model.isAttachingPane else { return }
+        self.target = target
         problem = nil
         task = Task {
-            let session = await model.attach(pane: pane, selectShell: false)
+            let session = await model.attach(pane: target.pane, selectShell: false)
             if Task.isCancelled {
                 // Closed mid-attach: the session tendd just made is ours to end.
                 if let session { Self.end(session.id, model: model) }
                 return
             }
-            isAttaching = false
             task = nil
             sessionID = session?.id
-            if session == nil { problem = model.attachError ?? String(localized: "Could not open the agent's terminal.") }
+            if session == nil {
+                problem = (target.hosted.id, model.attachError ?? String(localized: "Could not open the agent's terminal."))
+                self.target = nil
+            }
         }
     }
 
     func stop(model: AppModel) {
         task?.cancel()
         task = nil
-        isAttaching = false
         problem = nil
-        guard let id = sessionID else { return }
+        let id = sessionID
         sessionID = nil
-        Self.end(id, model: model)
+        target = nil
+        if let id { Self.end(id, model: model) }
     }
 
     /// The session ended by itself.
     func exited(model: AppModel) {
+        guard sessionID != nil else { return }
         sessionID = nil
+        target = nil
         Task { await model.refresh() }
     }
 
@@ -153,6 +190,14 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
     let finishedNumber: Int
     /// Items only the board shows: set aside, notes, planned, queued.
     let elsewhere: Int
+    /// Of those, agents that stopped for want of an account.
+    let needAccount: Int
+    /// A host or project filter is on.
+    let filtered: Bool
+    /// The selected item when no list here has it: an older result, a
+    /// decision put off that a notification opened.
+    let picked: FleetWork?
+    let pickedDecision: FleetDecision?
     @Binding var selectedID: String?
     let showBoard: () -> Void
     let open: (TendHostedAgent) -> Void
@@ -168,17 +213,13 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
     @State private var showsFinished = false
     /// Task details instead of the answer, for the item with this id.
     @State private var detailsFor: String?
-    /// The list moved on by itself: nothing on the right takes a click for a
-    /// moment, so a click meant for the last question cannot answer the next.
-    @State private var settling = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var ids: [String] { items.map(\.id) }
 
     private var shownID: String? {
-        if let selectedID, ids.contains(selectedID) || (running + finished).contains(where: { $0.id == selectedID }) {
-            return selectedID
-        }
+        if let target = attachment.target { return target.work.id }
+        if let selectedID, ids.contains(selectedID) || picked != nil || pickedDecision != nil { return selectedID }
         return ids.first
     }
 
@@ -196,35 +237,29 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear {
-            lastIDs = ids
-            if shownID != selectedID { selectedID = shownID }
-        }
+        .onAppear { lastIDs = ids }
+        // While the person types, the list may change under them; what comes
+        // next is decided when they stop.
         .onChange(of: ids) { ids in
-            let shown = selectedID ?? lastIDs.first
-            let next = FleetFocusSelection.next(current: shown, old: lastIDs, new: ids, typing: attachment.isActive)
-            lastIDs = ids
-            guard next != selectedID else { return }
-            let moved = shown != nil && next != shown
-            selectedID = next
-            if moved { settle() }
+            if attachment.target == nil { advance(to: ids) }
         }
-        .onChange(of: selectedID) { _ in
-            attachment.stop(model: model)
+        .onChange(of: attachment.target == nil) { ended in
+            if ended { advance(to: ids) }
+        }
+        .onChange(of: selectedID) { id in
+            if let target = attachment.target, target.work.id != id { attachment.stop(model: model) }
             detailsFor = nil
         }
         .onDisappear { attachment.stop(model: model) }
         .task(id: waitingAgents.map(FleetScreenQuestion.key)) {
-            await questions.load(waitingAgents, client: model.client)
+            await questions.watch(waitingAgents, client: model.client)
         }
     }
 
-    private func settle() {
-        settling = true
-        Task {
-            try? await Task.sleep(for: .seconds(1))
-            settling = false
-        }
+    private func advance(to ids: [String]) {
+        let next = FleetFocusSelection.next(current: selectedID ?? lastIDs.first, old: lastIDs, new: ids)
+        lastIDs = ids
+        if next != selectedID { selectedID = next }
     }
 
     // MARK: - List
@@ -247,6 +282,15 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
                 }
             }
             Divider()
+            if needAccount > 0 {
+                Button(action: showBoard) {
+                    foldLabel("\(needAccount) need an account", systemImage: "person.crop.circle.badge.exclamationmark")
+                        .foregroundStyle(TendInk.state(.orange, colorScheme))
+                }
+                .buttonStyle(.plain)
+                .help("Open the board, where you can change their account")
+                Divider()
+            }
             fold("\(runningNumber) working", count: running.count, isOpen: $showsRunning, works: running)
             Divider()
             fold("\(finishedNumber) finished", count: finished.count, isOpen: $showsFinished, works: finished)
@@ -375,58 +419,73 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
 
     @ViewBuilder
     private var detail: some View {
-        if let item = items.first(where: { $0.id == shownID }) {
+        if let target = attachment.target {
+            answer(target.work, target.hosted, cardID: target.work.id)
+        } else if let item = items.first(where: { $0.id == shownID }) {
             switch item {
             case .decision(let decision):
-                VStack(spacing: 0) {
-                    bar(title: decision.project ?? decision.host.alias, about: decision.asker, cardID: item.cardID, menu: nil)
-                    Divider()
-                    decisionDetail(decision)
-                        .disabled(settling)
-                }
+                decisionPane(decision, cardID: item.cardID)
             case .work(let work):
                 if let hosted = work.focus, detailsFor != work.id {
                     answer(work, hosted, cardID: item.cardID)
                 } else {
-                    details(work, cardID: item.cardID)
+                    VStack(spacing: 0) {
+                        bar(title: work.project ?? work.hostAliases.first ?? "", about: work.title, cardID: item.cardID,
+                            menu: work.focus.map { (work, $0) })
+                        Divider()
+                        inspector(work)
+                            .modifier(FleetSettles(id: work.id))
+                    }
                 }
             }
-        } else if let work = (running + finished).first(where: { $0.id == shownID }) {
-            if attachment.isActive, let hosted = work.focus, detailsFor != work.id {
-                // Answered in its terminal: stays until the person leaves.
-                answer(work, hosted, cardID: work.id)
-            } else {
-                details(work, cardID: work.id)
-            }
+        } else if let picked {
+            inspector(picked)
+        } else if let pickedDecision {
+            decisionPane(pickedDecision, cardID: FleetTurnItem.decision(pickedDecision).cardID)
         } else {
             nobody
         }
     }
 
-    /// Task details, with the way back to the question when one waits.
-    private func details(_ work: FleetWork, cardID: String) -> some View {
+    private func decisionPane(_ decision: FleetDecision, cardID: String) -> some View {
         VStack(spacing: 0) {
-            if detailsFor == work.id, let hosted = work.focus {
-                bar(title: work.project ?? hosted.host.alias, about: work.title, cardID: cardID, menu: (work, hosted))
-                Divider()
-            }
-            inspector(work)
+            bar(title: decision.project ?? decision.host.alias, about: decision.asker, cardID: cardID, menu: nil)
+            Divider()
+            decisionDetail(decision)
+                .modifier(FleetSettles(id: decision.id))
         }
     }
 
+    /// An all-clear only when the whole list was read and nothing hides.
     private var nobody: some View {
         VStack(spacing: 8) {
-            Image(systemName: "checkmark.circle")
+            Image(systemName: note != nil ? "exclamationmark.circle" : filtered ? "line.3.horizontal.decrease.circle" : "checkmark.circle")
                 .font(.system(size: 30))
-                .foregroundStyle(.green)
-            Text("Nobody is waiting for you")
-                .font(TendType.page)
-            Text(runningNumber > 0
-                ? "Agents are working. The menu bar shows when one stops for you."
-                : "No agent is working. Start a task, or open an agent in a terminal.")
-                .font(TendType.body)
-                .foregroundStyle(TendInk.secondary(colorScheme))
-                .multilineTextAlignment(.center)
+                .foregroundStyle(note != nil ? Color.orange : filtered ? Color.secondary : Color.green)
+            Group {
+                if note != nil {
+                    Text("There may be more waiting for you")
+                } else if filtered {
+                    Text("Nobody under this filter is waiting for you")
+                } else {
+                    Text("Nobody is waiting for you")
+                }
+            }
+            .font(TendType.page)
+            Group {
+                if let note {
+                    Text(verbatim: note)
+                } else if filtered {
+                    Text("Clear the filter to see every host and project.")
+                } else if runningNumber > 0 {
+                    Text("Agents are working. The menu bar shows when one stops for you.")
+                } else {
+                    Text("No agent is working. Start a task, or open an agent in a terminal.")
+                }
+            }
+            .font(TendType.body)
+            .foregroundStyle(TendInk.secondary(colorScheme))
+            .multilineTextAlignment(.center)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -464,6 +523,7 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
                         Button("Back to the Question") { detailsFor = nil }
                     } else {
                         Button("Task Details") { detailsFor = menu.work.id }
+                            .disabled(attachment.target != nil)
                     }
                     Button("Open in a Tab") { open(menu.hosted) }
                 } label: {
@@ -486,8 +546,8 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
             Divider()
             FleetFocusAnswer(
                 model: model, attachment: attachment, work: work, hosted: hosted,
-                isWaiting: ids.contains(work.id), settling: settling,
-                question: questions.line(for: hosted) ?? work.headline, open: open, reply: { reply(work) }
+                question: questions.line(for: hosted) ?? work.headline, open: open,
+                showDetails: { detailsFor = work.id }, reply: { reply(work) }
             )
         }
     }
@@ -499,56 +559,42 @@ private struct FleetFocusAnswer<Reply: View>: View {
     @ObservedObject var attachment: FleetPaneAttachment
     let work: FleetWork
     let hosted: TendHostedAgent
-    let isWaiting: Bool
-    let settling: Bool
     let question: String
     let open: (TendHostedAgent) -> Void
+    let showDetails: () -> Void
     @ViewBuilder let reply: () -> Reply
     @Environment(\.colorScheme) private var colorScheme
 
+    private var isAttached: Bool { attachment.target != nil }
+
+    private var session: TendSession? {
+        attachment.sessionID.flatMap { id in model.sessions.first { $0.id == id } }
+    }
+
     var body: some View {
-        let waits = ["waiting_input", "waiting_choice"].contains(hosted.agent.state)
-        let live = TendAgentAttentionCenter.paneIdentity(for: hosted).flatMap { model.executionSnapshot.watchPane(id: $0) }
+        // The terminal typed in stays, also when its pane leaves a snapshot.
+        let live = attachment.target?.pane
+            ?? TendAgentAttentionCenter.paneIdentity(for: hosted).flatMap { model.executionSnapshot.watchPane(id: $0) }
         let canType = FleetBlockerAction.canControl(hosted, model: model)
-        let provider = FleetChoicePanel<EmptyView>.providerWait(hosted)
         VStack(spacing: 0) {
-            if !isWaiting {
+            if !isAttached {
+                ScrollView {
+                    asked(live: live, canType: canType)
+                        .frame(maxWidth: 760, alignment: .leading)
+                        .padding(18)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 340)
+                .fixedSize(horizontal: false, vertical: true)
+                .modifier(FleetSettles(id: FleetScreenQuestion.key(hosted)))
+                Divider()
+            } else if model.hostedAgent(id: hosted.id)?.agent.status.needsAttention == false {
                 Label("Answered. This agent is no longer waiting for you.", systemImage: "checkmark.circle.fill")
                     .font(TendType.detail.weight(.medium))
                     .foregroundStyle(.green)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
-                Divider()
-            } else if !attachment.isActive {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        // A choice read off the screen says its own question.
-                        if provider || hosted.agent.state != "waiting_choice" || !canType {
-                            Text(verbatim: question)
-                                .font(TendType.section)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                        }
-                        if waits, canType || (hosted.host.local && provider) {
-                            FleetChoicePanel(model: model, hosted: hosted, fallback: reply)
-                                .id(FleetScreenQuestion.key(hosted))
-                        } else if canType {
-                            reply()
-                        }
-                        // Without a terminal here: where to answer instead,
-                        // and what a limited agent can do.
-                        if live == nil || !canType || hosted.agent.status.isLimited {
-                            FleetBlockerAction(model: model, hosted: hosted, open: open)
-                        }
-                    }
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 340)
-                .fixedSize(horizontal: false, vertical: true)
-                .disabled(settling)
                 Divider()
             }
             if let live {
@@ -557,6 +603,47 @@ private struct FleetFocusAnswer<Reply: View>: View {
                 Spacer(minLength: 0)
             }
         }
+        // A refresh can see the end before the terminal does.
+        .task(id: session?.exited) {
+            if session?.exited == true { attachment.exited(model: model) }
+        }
+    }
+
+    private func asked(live: TendWatchPane?, canType: Bool) -> some View {
+        let provider = FleetChoicePanel<EmptyView>.providerWait(hosted)
+        let picks = ["waiting_input", "waiting_choice"].contains(hosted.agent.state) && (canType || (hosted.host.local && provider))
+        let others = FleetBoard.waiting(work).filter { $0.id != hosted.id }.count
+        return VStack(alignment: .leading, spacing: 10) {
+            // A choice read off the screen says its own question.
+            if provider || !picks { questionText }
+            if picks {
+                FleetChoicePanel(model: model, hosted: hosted) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        questionText
+                        reply()
+                    }
+                }
+                .id(hosted.id)
+            } else if canType {
+                reply()
+            }
+            // Without a terminal here: where to answer instead, and what a
+            // limited agent can do.
+            if live == nil || !canType || hosted.agent.status.isLimited {
+                FleetBlockerAction(model: model, hosted: hosted, open: open)
+            }
+            if others > 0 {
+                Button("\(others) more waiting in this task", action: showDetails)
+                    .buttonStyle(.tendGhost)
+            }
+        }
+    }
+
+    private var questionText: some View {
+        Text(verbatim: question)
+            .font(TendType.section)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 
     private func terminal(_ pane: TendWatchPane, canType: Bool) -> some View {
@@ -572,15 +659,15 @@ private struct FleetFocusAnswer<Reply: View>: View {
                 } else {
                     Label("Its terminal", systemImage: "terminal")
                         .foregroundStyle(TendInk.secondary(colorScheme))
-                    if let problem = attachment.problem {
-                        Text(problem).foregroundStyle(.red).lineLimit(2)
+                    if let problem = attachment.problem, problem.agentID == hosted.id {
+                        Text(verbatim: problem.text).foregroundStyle(.red).lineLimit(2)
                     }
                     Spacer()
-                    if attachment.isAttaching { ProgressView().controlSize(.mini) }
-                    Button("Type Here") { attachment.attach(pane, model: model) }
+                    if isAttached { ProgressView().controlSize(.mini) }
+                    Button("Type Here") { attachment.attach(.init(work: work, hosted: hosted, pane: pane), model: model) }
                         .buttonStyle(.tendSecondary)
                         .controlSize(.small)
-                        .disabled(!canType || settling || model.isAttachingPane)
+                        .disabled(!canType || isAttached || model.isAttachingPane)
                         .help(canType ? "Answer in the agent's own terminal" : "This host is available in observe mode only")
                         .accessibilityIdentifier("tend.home.typeHere")
                 }
@@ -588,7 +675,7 @@ private struct FleetFocusAnswer<Reply: View>: View {
             .font(TendType.detail)
             .padding(.horizontal, 18)
             .frame(height: 38)
-            if let session = attachment.sessionID.flatMap({ id in model.sessions.first { $0.id == id } }), !session.exited {
+            if let session, !session.exited {
                 TerminalPane(
                     client: model.client,
                     sessionID: session.id,

@@ -31,7 +31,7 @@ struct FleetChoicePanel<Fallback: View>: View {
     private var sending: Bool { sends.isPending(hosted.id) }
 
     /// The dialog on screen, as the person sees it, from that pane and wait.
-    struct Fingerprint: Equatable {
+    struct Fingerprint: Equatable, Sendable {
         let seen: Seen
         let question: String
         let options: [FleetChoiceDialog.Option]
@@ -88,7 +88,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                 fallback()
             }
         }
-        .task(id: hosted.agent.stateEnteredAt) { await load() }
+        .task(id: [hosted.agent.stateEnteredAt, hosted.agent.lastNotification]) { await load() }
     }
 
     private var choiceBody: some View {
@@ -113,6 +113,8 @@ struct FleetChoicePanel<Fallback: View>: View {
                     .font(TendType.section)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                // The buttons of a question that just appeared, or replaced
+                // another, take no click for a moment.
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(dialog.options.filter { !$0.takesText && (!dialog.isMultipleSelection || $0.isChecked != nil) }) { option in
                         Button {
@@ -158,6 +160,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                         .disabled(sending)
                     }
                 }
+                .modifier(FleetSettles(id: fingerprint))
                 if dialog.isMultipleSelection {
                     HStack {
                         Text("\(multiSelection.count) selected")
@@ -224,7 +227,7 @@ struct FleetChoicePanel<Fallback: View>: View {
         }
     }
 
-    struct Seen: Equatable {
+    struct Seen: Equatable, Sendable {
         let pane: TendWatchPaneIdentity
         let target: FleetReplyTarget
     }
@@ -395,6 +398,8 @@ struct FleetProviderPermissionPanel: View {
                         .buttonStyle(.tendSecondary)
                 }
                 .disabled(sending.contains(approval.id))
+                // Answering one moves the next under the pointer.
+                .modifier(FleetSettles(id: approvals.map(\.id).filter { !resolved.contains($0) }))
             }
             if let problem {
                 Text(problem).font(TendType.detail).foregroundStyle(.secondary)

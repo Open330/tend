@@ -4,24 +4,20 @@ import Testing
 
 @Suite struct FleetHomeFocusTests {
     @Test func theShownItemStaysWhileItWaits() {
-        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c"], new: ["b", "c"], typing: false) == "b")
-        #expect(FleetFocusSelection.next(current: nil, old: [], new: ["a", "b"], typing: false) == "a")
+        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c"], new: ["b", "c"]) == "b")
+        #expect(FleetFocusSelection.next(current: nil, old: [], new: ["a", "b"]) == "a")
     }
 
     @Test func anAnsweredItemGivesWayToTheOneAfterIt() {
-        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c"], new: ["a", "c"], typing: false) == "c")
+        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c"], new: ["a", "c"]) == "c")
         // The one after it went too, and the last one falls back to the first.
-        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c", "d"], new: ["a", "d"], typing: false) == "d")
-        #expect(FleetFocusSelection.next(current: "c", old: ["a", "b", "c"], new: ["a", "b"], typing: false) == "a")
-        #expect(FleetFocusSelection.next(current: "a", old: ["a"], new: [], typing: false) == nil)
-    }
-
-    @Test func typingNeverMovesToAnotherAgent() {
-        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c"], new: ["a", "c"], typing: true) == "b")
+        #expect(FleetFocusSelection.next(current: "b", old: ["a", "b", "c", "d"], new: ["a", "d"]) == "d")
+        #expect(FleetFocusSelection.next(current: "c", old: ["a", "b", "c"], new: ["a", "b"]) == "a")
+        #expect(FleetFocusSelection.next(current: "a", old: ["a"], new: []) == nil)
     }
 
     @Test func aUnitPickedOutsideTheListStays() {
-        #expect(FleetFocusSelection.next(current: "running", old: ["a"], new: ["a", "b"], typing: false) == "running")
+        #expect(FleetFocusSelection.next(current: "running", old: ["a"], new: ["a", "b"]) == "running")
     }
 
     @Test func nextGoesRoundAndStopsAtOne() {

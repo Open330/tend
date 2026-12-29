@@ -1,6 +1,66 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%lld need an account" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계정이 필요한 것 %lld"
+          }
+        }
+      }
+    },
+    "Open the board, where you can change their account" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계정을 바꿀 수 있는 보드를 엽니다"
+          }
+        }
+      }
+    },
+    "There may be more waiting for you" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "답을 기다리는 것이 더 있을 수 있습니다"
+          }
+        }
+      }
+    },
+    "Nobody under this filter is waiting for you" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 필터에는 답을 기다리는 에이전트가 없습니다"
+          }
+        }
+      }
+    },
+    "Clear the filter to see every host and project." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "필터를 지우면 모든 호스트와 프로젝트가 보입니다."
+          }
+        }
+      }
+    },
+    "%lld more waiting in this task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업에서 %lld개 더 기다림"
+          }
+        }
+      }
+    },
     "%@ waiting for you" : {
       "localizations" : {
         "ko" : {
