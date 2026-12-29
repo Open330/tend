@@ -1679,6 +1679,7 @@ fn pane_display_falls_back_to_raw_id_when_not_in_cache() {
 #[test]
 fn pane_display_resolves_against_cached_panes() {
     let panes = vec![PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,

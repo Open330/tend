@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `tend watch` opens on who waits for you: the agents that wait, longest first as in `tend go`, what each one asks, and the live screen of the selected one. Enter goes there and Tab shows every session, window and pane as before. A `view`, `layout` or `screen` under `[watch]` in config.toml still opens the tree. The `?` help is no longer cut off on a short terminal.
 
+### Fixed
+- An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
+- `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
+
 ## [0.10.99] - 2026-12-30
 
 ### Added

@@ -902,6 +902,7 @@ mod tests {
                         pane_id: (*pane).into(),
                         endpoint: Some("default".into()),
                         foreground: "codex".into(),
+                        dead: None,
                         agent_process: None,
                         resumed: Vec::new(),
                         unnamed: Vec::new(),

@@ -71,6 +71,7 @@ pub(super) fn fake_pane(
     cmd: &str,
 ) -> PaneInfo {
     PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,
@@ -108,6 +109,7 @@ pub(super) fn fake_topology_pane(
     pane_index: u32,
 ) -> PaneInfo {
     PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,
