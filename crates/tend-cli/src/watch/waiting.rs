@@ -180,6 +180,25 @@ fn locate<'a>(
     found
 }
 
+/// A listed tmux pane with the id and server name `agent` was recorded with,
+/// when [`locate`] cannot say whose it is because two servers share the name.
+/// It proves only that such a pane is listed: the recorded server, not this
+/// row, says which one is read and opened.
+fn listed_twin(agent: &Agent, topology: &TopologySnapshot) -> Option<PaneKey> {
+    let (pane_id, socket) = (agent.pane.as_deref()?, agent.tmux_socket.as_deref()?);
+    topology
+        .sessions
+        .iter()
+        .filter(|session| session.key.endpoint.host == HostKind::Tmux)
+        .filter(|session| {
+            tend::backend::pane_endpoints_match(Some(pane_id), &session.key.endpoint.socket, socket)
+        })
+        .flat_map(|session| &session.windows)
+        .flat_map(|window| &window.panes)
+        .find(|pane| pane.key.pane_id == pane_id)
+        .map(|pane| pane.key.clone())
+}
+
 fn agent_name(agent: &Agent, topology: &TopologySnapshot) -> String {
     let located = locate(agent, topology);
     let name = located
@@ -197,24 +216,31 @@ fn agent_name(agent: &Agent, topology: &TopologySnapshot) -> String {
 
 fn waiting_row(agent: &Agent, topology: &TopologySnapshot) -> WaitingRow {
     let located = locate(agent, topology);
+    let pane = located.map_or_else(
+        || listed_twin(agent, topology),
+        |(_, _, pane)| Some(pane.key.clone()),
+    );
+    let tmux = pane
+        .as_ref()
+        .map(|key| (key, &key.window.session.endpoint))
+        .filter(|(_, endpoint)| endpoint.host == HostKind::Tmux)
+        .map(|(key, endpoint)| Target {
+            pane: key.pane_id.clone(),
+            // Without a server of its own, the one it was found on: the pane
+            // shown and the pane opened are then one.
+            endpoint: agent
+                .tmux_socket
+                .clone()
+                .or_else(|| Some(endpoint.socket.clone())),
+        });
     WaitingRow {
         id: (agent.kind, agent.session_id.clone()),
         name: agent_name(agent, topology),
         session: located.map_or_else(String::new, |(session, _, _)| one_line(session)),
         since: agent.state_entered_at,
         question: question(agent),
-        pane: located.map(|(_, _, pane)| pane.key.clone()),
-        tmux: located
-            .filter(|(_, _, pane)| pane.key.window.session.endpoint.host == HostKind::Tmux)
-            .map(|(_, _, pane)| Target {
-                pane: pane.key.pane_id.clone(),
-                // Without a server of its own, the one it was found on: the
-                // pane shown and the pane opened are then one.
-                endpoint: agent
-                    .tmux_socket
-                    .clone()
-                    .or_else(|| Some(pane.key.window.session.endpoint.socket.clone())),
-            }),
+        pane,
+        tmux,
     }
 }
 
@@ -222,7 +248,9 @@ fn waiting_row(agent: &Agent, topology: &TopologySnapshot) -> WaitingRow {
 fn name_twins(rows: &mut [WaitingRow], topology: &TopologySnapshot) {
     let taken: Vec<String> = rows.iter().map(|row| row.name.clone()).collect();
     for row in rows {
-        if taken.iter().filter(|name| **name == row.name).count() < 2 {
+        // Without a session the pane was not told from its twin's: neither
+        // is its alias.
+        if row.session.is_empty() || taken.iter().filter(|name| **name == row.name).count() < 2 {
             continue;
         }
         let alias = topology

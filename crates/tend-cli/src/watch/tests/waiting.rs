@@ -399,7 +399,8 @@ fn help_starts_with_the_first_screen_and_is_never_clipped() {
 }
 
 /// Two servers in different directories, both named `tend`, each with a `%1`:
-/// the picture and Enter keep to the server the agent was recorded on.
+/// the list keeps only their short name, so no window is named that may be the
+/// other's, while the picture and Enter keep to the recorded server.
 #[test]
 fn a_same_named_server_is_never_taken_for_the_agents_own() {
     let mut agent = asks("api", "%1", AgentKind::ClaudeCode, "Drop it?", 35);
@@ -409,7 +410,7 @@ fn a_same_named_server_is_never_taken_for_the_agents_own() {
         fake_topology_pane("/a/tend", "$1", "shop", "@1", "api", 0, "%1", 0),
     ];
     let mut app = waiting_app(vec![agent], panes);
-    assert_eq!(selected(&app), "api");
+    assert_eq!(selected(&app), "%1");
     // A picture of the other server's pane is not shown as this one's.
     app.pane_capture = Some(CapturedPane::new(
         "%1".into(),
@@ -418,6 +419,7 @@ fn a_same_named_server_is_never_taken_for_the_agents_own() {
     ));
     let screen = draw(&mut app, 100, 24);
     assert!(!screen.contains("someone else"), "{screen}");
+    assert!(!screen.contains("wrong"), "{screen}");
     let (_, target, socket) = app.waiting.capture_target().unwrap();
     assert_eq!(target.unwrap().endpoint.as_deref(), Some("/a/tend"));
     assert_eq!(socket, Some("/a/tend"));
