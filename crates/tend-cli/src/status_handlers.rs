@@ -826,7 +826,8 @@ pub(crate) fn state_style(state: AgentState) -> Style {
 }
 
 /// The listed pane `a` runs in. Pane ids repeat across servers; when the row
-/// names its server, only that server's pane is this one.
+/// names its server, only that server's pane is this one. A listing names a
+/// tmux server by its last path part, which two servers can share.
 pub(crate) fn located_pane<'a>(
     a: &Agent,
     panes: &'a [tend::tmux::PaneInfo],
@@ -837,6 +838,7 @@ pub(crate) fn located_pane<'a>(
             && match (a.tmux_socket.as_deref(), p.socket.as_deref()) {
                 (Some(agent), Some(pane)) => {
                     tend::backend::pane_endpoints_match(Some(raw), agent, pane)
+                        && (!raw.starts_with('%') || tend::tmux::same_socket(pane, agent))
                 }
                 _ => true,
             }

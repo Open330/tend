@@ -373,18 +373,22 @@ fn a_long_list_scrolls_with_the_cursor() {
 /// Every word of the help is on screen somewhere while scrolling through it.
 #[test]
 fn help_starts_with_the_first_screen_and_is_never_clipped() {
-    for (width, height) in [(100, 24), (60, 24), (40, 10)] {
+    let sizes = [(100, 24), (60, 24), (40, 10)];
+    let screens = [WatchScreen::Waiting, WatchScreen::Topology];
+    for (screen, (width, height)) in screens
+        .into_iter()
+        .flat_map(|screen| sizes.map(|size| (screen, size)))
+    {
         let mut app = waiting_app(shop_agents(), shop_panes());
+        app.watch_cfg.screen = screen;
         app.help_open = true;
         let mut seen = draw(&mut app, width, height);
-        if width >= 60 {
+        if width >= 60 && screen == WatchScreen::Waiting {
             // The first screen's own keys fit without scrolling.
             assert!(seen.contains("Who waits for you"), "{seen}");
             assert!(!seen.contains("j/k scroll"), "{seen}");
             assert!(!seen.contains("Alt-"), "{seen}");
-            app.watch_cfg.screen = WatchScreen::Topology;
-            app.help_open = true;
-            seen = draw(&mut app, width, height);
+        } else if width >= 60 {
             assert!(seen.contains("All panes"), "{seen}");
             assert!(seen.contains("j/k scroll"), "{seen}");
         }
@@ -392,16 +396,17 @@ fn help_starts_with_the_first_screen_and_is_never_clipped() {
             let _ = press_key(&mut app, KeyCode::Char('j'));
             seen.push_str(&draw(&mut app, width, height));
         }
-        for word in help_overlay_text(app.watch_cfg.screen)
+        for word in help_overlay_text(screen)
             .iter()
             .flat_map(|line| line.split_whitespace())
         {
             assert!(seen.contains(word), "{width}x{height} lost {word:?}");
         }
         // The end is the end: one step back up moves at once.
+        // Help that fits has nowhere to go.
         let end = app.help_scroll;
         let _ = press_key(&mut app, KeyCode::Char('k'));
-        assert_eq!(app.help_scroll, end - 1);
+        assert_eq!(app.help_scroll, end.saturating_sub(1));
     }
 }
 

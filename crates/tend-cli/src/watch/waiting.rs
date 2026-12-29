@@ -215,7 +215,8 @@ fn agent_name(agent: &Agent, topology: &TopologySnapshot) -> String {
         })
         .or(agent.pane.as_deref())
         .unwrap_or(&agent.session_id);
-    one_line(name)
+    let name = one_line(name);
+    crate::status_triage::task_words(&name).unwrap_or(name)
 }
 
 fn waiting_row(agent: &Agent, topology: &TopologySnapshot) -> WaitingRow {

@@ -147,12 +147,11 @@ pub(super) async fn run(
             "Started"
         };
         // The full name: `tend work pr` and `tend work cleanup` take it.
-        println!(
-            "{verb} task {} in {place} (pane {pane})",
-            task.identity.key()
-        );
+        println!("{verb} in pane {pane}");
+        println!("  task  {}", task.identity.key());
+        println!("  in    {place}");
         if task.needs_you {
-            println!("The agent is waiting for you in pane {pane}.");
+            println!("The agent is waiting for you.");
             if task.pane.is_some() {
                 crate::start::go_to_waiting_pane(pane);
             }
@@ -176,7 +175,7 @@ fn checkout_choice(args: &Args, selected: &std::path::Path) -> CheckoutChoice {
     match task_start::default_checkout(selected) {
         Ok(task_start::DefaultCheckout::Worktree { base }) => {
             eprintln!(
-                "tend: you are on {base}, so the task gets a worktree and a branch of its own (--here works in this folder)."
+                "tend: on {base}, so the task gets a worktree of its own (--here: this folder)"
             );
             CheckoutChoice::Worktree
         }

@@ -180,25 +180,47 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
     status_text(agent)
 }
 
-fn location(agent: &Agent, agents: &[Agent], panes: &[tend::tmux::PaneInfo]) -> String {
+fn location(
+    agent: &Agent,
+    agents: &[Agent],
+    panes: &[tend::tmux::PaneInfo],
+    width: usize,
+) -> String {
     let kind = if agent.kind == AgentKind::Task {
         "task"
     } else {
         crate::watch::agent_kind_short(agent.kind)
     };
-    let name = window_label(agent, agents, panes).unwrap_or_else(|| pane_display(agent, panes));
+    let name = window_label(agent, agents, panes, kind, width)
+        .unwrap_or_else(|| pane_display(agent, panes));
     format!("{name} · {kind}")
 }
 
 /// The window name the person gave the agent, as `tend watch` shows it, when
-/// neither another window nor another agent goes by it.
-fn window_label(agent: &Agent, agents: &[Agent], panes: &[tend::tmux::PaneInfo]) -> Option<String> {
+/// neither another window nor another agent reads the same beside `kind`
+/// in `width` cells.
+fn window_label(
+    agent: &Agent,
+    agents: &[Agent],
+    panes: &[tend::tmux::PaneInfo],
+    kind: &str,
+    width: usize,
+) -> Option<String> {
     let pane = crate::status_handlers::located_pane(agent, panes)?;
     if !is_given_name(&pane.window_name, &pane.current_command) {
         return None;
     }
+    let clean = |name: &str| {
+        let name = crate::collaboration_output::sanitize_terminal(name)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        task_words(&name).unwrap_or(name)
+    };
+    let seen = |name: &str| truncate_cell(&format!("{} · {kind}", clean(name)), width);
+    let own = seen(&pane.window_name);
     let shared = panes.iter().any(|other| {
-        other.window_name == pane.window_name
+        seen(&other.window_name) == own
             && (other.socket != pane.socket
                 || other.window_id != pane.window_id
                 || (other.pane_id != pane.pane_id
@@ -206,16 +228,19 @@ fn window_label(agent: &Agent, agents: &[Agent], panes: &[tend::tmux::PaneInfo])
                         .iter()
                         .any(|agent| agent.pane.as_deref() == Some(&other.pane_id))))
     });
-    (!shared).then(|| {
-        crate::collaboration_output::sanitize_terminal(&pane.window_name)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
+    (!shared).then(|| clean(&pane.window_name))
+}
+
+/// The words of a window `tend new` named after its task:
+/// `TASK-FIX-THE-LOGIN-335B4DC1` reads `fix-the-login`.
+pub(crate) fn task_words(window: &str) -> Option<String> {
+    let (words, id) = window.strip_prefix("TASK-")?.rsplit_once('-')?;
+    let id = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (id && !words.is_empty()).then(|| words.to_lowercase())
 }
 
 /// tmux names a window after the program in it until someone renames it, and
-/// Claude Code's program is its version number: neither says which agent it is.
+/// Claude Code's program is its version number (`2.1.0`): neither says which agent it is.
 pub(crate) fn is_given_name(window: &str, command: &str) -> bool {
     let name = window.trim();
     !name.is_empty()
@@ -224,7 +249,7 @@ pub(crate) fn is_given_name(window: &str, command: &str) -> bool {
             name,
             "zsh" | "bash" | "fish" | "sh" | "node" | "claude" | "codex" | "tmux"
         )
-        && !name.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && (!name.contains('.') || name.chars().any(|c| !c.is_ascii_digit() && c != '.'))
 }
 
 fn plural(count: usize) -> &'static str {
@@ -270,7 +295,10 @@ pub(crate) fn render_triage(
             waiting_since(agent)
         };
         vec![
-            Cell::new(truncate_cell(&location(agent, agents, panes), name_width)),
+            Cell::new(truncate_cell(
+                &location(agent, agents, panes, name_width),
+                name_width,
+            )),
             status_state_cell(&state, agent.state, theme),
             theme.right_cell(truncate_cell(&relative_time(now, since), 7), TableTone::Dim),
             Cell::new(truncate_cell(&row_text(agent, raw), prompt_width)),
@@ -498,7 +526,8 @@ pub(crate) fn render_triage(
         0
     };
     let mut answer = String::new();
-    if !waiting.is_empty() {
+    // `tend go` has nowhere to take you for an agent without a pane.
+    if waiting.iter().any(|agent| agent.pane.is_some()) {
         answer.push_str("Answer: `tend go` takes you to the agent\n");
     }
     if !asks.is_empty() {
@@ -1006,7 +1035,7 @@ mod tests {
             pane.window_name = name.into();
             let mut panes = vec![pane];
             panes.extend_from_slice(others);
-            location(&waiting, agents, &panes)
+            location(&waiting, agents, &panes, 30)
         };
         assert_eq!(at("api", &[], &[]), "api · claude");
         for made_up in ["", "claude", "zsh", "2.1.358"] {
@@ -1023,7 +1052,38 @@ mod tests {
             "work:12.3 · claude"
         );
         beside.window_id = "@2".into();
-        assert_eq!(at("api", &[beside], &[]), "work:12.3 · claude");
+        assert_eq!(at("api", &[beside.clone()], &[]), "work:12.3 · claude");
+        assert_eq!(
+            at("TASK-FIX-THE-LOGIN-335B4DC1", &[], &[]),
+            "fix-the-login · claude"
+        );
+        for own in ["TASK-12", "TASK-FIX-LOGIN", "TASK-335B4DC1"] {
+            assert_eq!(at(own, &[], &[]), format!("{own} · claude"));
+        }
+        // A number is a name too; names that read the same are not told apart.
+        assert_eq!(at("101", &[], &[]), "101 · claude");
+        beside.window_name = "pay  api".into();
+        assert_eq!(at("pay api", &[beside.clone()], &[]), "work:12.3 · claude");
+        beside.window_name = format!("{}-b", "long".repeat(8));
+        let long = format!("{}-a", "long".repeat(8));
+        assert_eq!(at(&long, &[beside.clone()], &[]), "work:12.3 · claude");
+        // Alike only once the agent's kind is beside them.
+        beside.window_name = format!("{}x", "n".repeat(27));
+        assert_eq!(at(&"n".repeat(27), &[beside], &[]), "work:12.3 · claude");
+    }
+
+    /// The scan keeps a server's short name, which another can carry.
+    #[test]
+    fn a_window_of_a_same_named_server_names_no_agent() {
+        let mut waiting = agent("a", AgentState::WaitingInput, Duration::minutes(4), "go");
+        waiting.tmux_socket = Some("/a/tend".into());
+        let mut pane = crate::tests::pane("%1", "work");
+        pane.window_name = "api".into();
+        pane.socket = Some("/b/tend".into());
+        // Nor do its session and pane numbers.
+        assert_eq!(location(&waiting, &[], &[pane.clone()], 30), "%1 · claude");
+        pane.socket = Some("/a/tend".into());
+        assert_eq!(location(&waiting, &[], &[pane], 30), "api · claude");
     }
 
     /// Who to answer first, then what else there is; each hint only when it
@@ -1046,6 +1106,10 @@ mod tests {
             "{out}"
         );
         assert!(!render(&[idle]).contains("Answer:"));
+        // `tend go` cannot reach an agent without a pane.
+        let mut paneless = agent("p", AgentState::WaitingInput, Duration::minutes(4), "go");
+        paneless.pane = None;
+        assert!(!render(&[paneless]).contains("tend go"));
     }
 
     #[test]
