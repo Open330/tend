@@ -102,7 +102,7 @@ fn reason(agent: &Agent) -> Option<&'static str> {
                 && agent
                     .last_notification
                     .as_deref()
-                    .is_some_and(|note| note.starts_with(crate::screen::SCREEN_QUESTION)) =>
+                    .is_some_and(crate::adapters::claude::is_question) =>
         {
             Some("input_required")
         }
@@ -1012,6 +1012,9 @@ mod tests {
         // A question Claude asks holds the request too, as input.
         expired.last_notification = Some("Claude asks: Which database?".into());
         assert_eq!(reason(&expired), Some("input_required"));
+        expired.last_notification = Some("waiting on AskUserQuestion".into());
+        assert_eq!(reason(&expired), Some("input_required"));
+        expired.last_notification = Some("Claude asks: Which database?".into());
         // A rule written for what an agent reports never reads its words.
         assert_eq!(
             crate::automation::AutomationSubject::from_agent(&expired)

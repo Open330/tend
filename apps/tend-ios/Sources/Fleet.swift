@@ -167,7 +167,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
 
     /// What it is on: its title, recap, prompt or notification.
     var title: String {
-        for candidate in [aiTitle, recap, lastPrompt, lastNotification] {
+        for candidate in [aiTitle, recap, lastPrompt, currentNotice] {
             if let line = candidate?.firstLine { return line }
         }
         return running ? String(localized: "Working") : String(localized: "No task recorded")

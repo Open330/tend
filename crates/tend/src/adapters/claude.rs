@@ -162,11 +162,19 @@ pub fn interruptible_choice(message: &str) -> bool {
         || message.starts_with(SCREEN_QUESTION)
 }
 
+/// Whether `message` says the row waits on a question Claude put to the
+/// person ([`question_notice`], or one read off its screen).
+#[must_use]
+pub fn is_question(message: &str) -> bool {
+    message.starts_with(SCREEN_QUESTION)
+        || message.strip_prefix("waiting on ") == Some(ASK_USER_QUESTION)
+}
+
 /// Whether `message` is Claude's own notice of the question the row already
 /// shows (`shown`). It comes seconds after the tool call, and says only that
 /// Claude needs permission.
 pub(crate) fn repeats_question(shown: Option<&str>, message: &str) -> bool {
-    shown.is_some_and(|shown| shown.starts_with(SCREEN_QUESTION))
+    shown.is_some_and(is_question)
         && message
             .strip_prefix(APPROVAL_NOTIFICATION_PREFIX)
             .is_some_and(|rest| {
@@ -189,7 +197,11 @@ pub fn question_notice(tool_input: Option<&serde_json::Value>) -> String {
     let first = questions
         .and_then(|questions| questions.first()?.get("question")?.as_str())
         .map(|question| question.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|question| !question.is_empty());
+        // Judged whole: a cut excerpt can lose the mark that keeps an external
+        // participant's words off paired devices.
+        .filter(|question| {
+            !question.is_empty() && !crate::collaboration::stale_external_text(question)
+        });
     let Some(first) = first else {
         return format!("waiting on {ASK_USER_QUESTION}");
     };
@@ -875,6 +887,15 @@ mod tests {
                 assert_eq!(asked(event, odd), "waiting on AskUserQuestion");
             }
         }
+        // An external participant's words past the cut are not quoted.
+        let posted = format!("{} xreq_0123456789abcdef", "word ".repeat(60));
+        assert_eq!(
+            asked(
+                Event::PreToolUse,
+                serde_json::json!([{ "question": posted }])
+            ),
+            "waiting on AskUserQuestion"
+        );
         // Another tool's own `questions` never fails the hook.
         let other = serde_json::json!({
             "session_id": "s", "tool_name": "Bash", "tool_input": {"questions": 4},

@@ -1584,10 +1584,19 @@ fn mutate_for_event(
             // Idle stays Idle (a stray ToolCompleted with no
             // PromptSubmitted before it shouldn't fake activity),
             // Error is preserved.
-            if matches!(
-                agent.state,
-                AgentState::WaitingInput | AgentState::WaitingChoice
-            ) {
+            // A call that ran beside a question does not answer it.
+            let question_open = agent.kind == AgentKind::ClaudeCode
+                && tool != crate::adapters::claude::ASK_USER_QUESTION
+                && agent
+                    .last_notification
+                    .as_deref()
+                    .is_some_and(crate::adapters::claude::is_question);
+            if !question_open
+                && matches!(
+                    agent.state,
+                    AgentState::WaitingInput | AgentState::WaitingChoice
+                )
+            {
                 agent.state = AgentState::Working;
                 asserted = true;
             }
@@ -6273,14 +6282,17 @@ mod tests {
             assert_eq!(row.last_notification.as_deref(), Some(shown), "{said}");
             assert_eq!(row.current_notice(), Some(shown), "{said}");
         }
-        store
-            .apply(&AgentEvent::ToolCompleted {
-                id: id("c"),
-                tool: "AskUserQuestion".into(),
-                success: true,
-                at: now,
-            })
-            .await;
+        // A call that ran beside the question ends; the question is open.
+        let done = |tool: &str| AgentEvent::ToolCompleted {
+            id: id("c"),
+            tool: tool.into(),
+            success: true,
+            at: now,
+        };
+        store.apply(&done("Read")).await;
+        let row = store.by_session("c").await.unwrap();
+        assert_eq!(row.current_notice(), Some("Claude asks: And now?"));
+        store.apply(&done("AskUserQuestion")).await;
         // Answered: the row works on and no longer asks.
         assert_eq!(store.by_session("c").await.unwrap().current_notice(), None);
         let bash = "Claude approval required: Claude needs your permission";

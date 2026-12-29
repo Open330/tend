@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Tend
 
@@ -45,4 +46,27 @@ private func agent(_ fields: [String: Any]) throws -> TendAgent {
     }
     let asking = try agent(["state": "waiting_choice", "last_notification": "Claude asks: Which database?"])
     #expect(asking.currentNotice == "Claude asks: Which database?")
+}
+
+/// A question of a Claude that Tend started is answered on its screen's
+/// choices; its approvals keep the permission panel.
+@Test @MainActor func aQuestionOfATendTaskIsNotAPermission() throws {
+    func waits(_ note: String) throws -> Bool {
+        let host = try JSONDecoder().decode(TendFleetHost.self, from: JSONSerialization.data(withJSONObject: [
+            "alias": "local", "local": true, "mode": "control", "state": "online",
+            "remote": [
+                "agents": [["kind": "claude_code", "agent_session_id": "s", "pane": "%1",
+                            "state": "waiting_choice", "last_notification": note]],
+                "panes": [["pane_id": "%1", "title": "t", "session_id": "$1", "session": "shop", "window_id": "@1",
+                           "window_name": "w", "window_index": "0", "pane_index": "0", "current_command": "claude",
+                           "current_path": "/tmp", "socket": "default", "workspace_id": "shop", "work_id": "TASK-1"]],
+            ],
+        ]))
+        let hosted = try #require(TendExecutionSnapshot(hosts: [host]).hostedAgents.first)
+        #expect(hosted.pane?.workID == "TASK-1")
+        return FleetChoicePanel<EmptyView>.providerWait(hosted)
+    }
+    #expect(try !waits("Claude asks: Which database?"))
+    #expect(try !waits("waiting on AskUserQuestion"))
+    #expect(try waits("Open the agent to answer"))
 }
