@@ -755,6 +755,20 @@ fn is_helper(proc: &ProcessInfo) -> bool {
         || cmdline.contains("language-server")
         || cmdline.contains("language_server")
         || cmdline.contains("rust-analyzer")
+        || is_codex_code_mode_host(&comm, &cmdline)
+}
+
+/// Codex (0.177+) starts a `codex-code-mode-host` gRPC sidecar for each
+/// session and keeps it for the session's lifetime. It is plumbing, not work
+/// the agent started: counted as a process it marked every idle Codex worker
+/// as busy, so `tend workers prune` kept them forever. `/proc/PID/comm` is
+/// cut to 15 bytes (`codex-code-mode`), so match the program name as well.
+fn is_codex_code_mode_host(comm: &str, cmdline: &str) -> bool {
+    let program = cmdline
+        .split_whitespace()
+        .next()
+        .map_or("", |p| crate::discovery::command_name(p));
+    comm == "codex-code-mode" || comm == "codex-code-mode-host" || program == "codex-code-mode-host"
 }
 
 fn is_shell(proc: &ProcessInfo) -> bool {
@@ -1361,6 +1375,36 @@ mod tests {
         assert_eq!(summary.shell_count, 0);
         assert_eq!(summary.process_count, 0);
         assert!(summary.preview.is_empty());
+    }
+
+    #[test]
+    fn summarize_excludes_codex_code_mode_host_from_workload() {
+        let summary = summarize(vec![
+            proc(20, 10, 1, "codex", "codex --yolo"),
+            proc(
+                30,
+                20,
+                2,
+                "codex-code-mode",
+                "/home/u/.codex/packages/standalone/releases/0.178.0-x86_64-unknown-linux-musl/bin/codex-code-mode-host --listen grpc+unix:///tmp/x.sock",
+            ),
+            proc(31, 20, 2, "tend", "tend mcp"),
+        ]);
+        assert_eq!(summary.primary_pid, Some(20));
+        assert_eq!(summary.helper_count, 2);
+        assert_eq!(summary.subagent_count, 0);
+        assert_eq!(summary.process_count, 0);
+        assert!(summary.preview.is_empty());
+    }
+
+    #[test]
+    fn codex_code_mode_host_rule_does_not_hide_other_codex_children() {
+        let summary = summarize(vec![
+            proc(20, 10, 1, "codex", "codex --yolo"),
+            proc(30, 20, 2, "cargo", "cargo test -p codex-code-mode-host"),
+        ]);
+        assert_eq!(summary.helper_count, 0);
+        assert_eq!(summary.process_count, 1);
     }
 
     #[test]
