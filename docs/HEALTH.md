@@ -141,6 +141,66 @@ python3 scripts/check-tend-readiness.py --expect-host june-mba \
   both the CLI and tendd.
 - The output includes Fleet host aliases. Review it before sharing.
 
+### On a schedule
+
+On Linux, `scripts/systemd/` has an example user service and timer that scan
+every 5 minutes. Nothing installs or enables them for you, and they need no root
+or network. Each run is one scan that exits; nothing stays running in between.
+
+From a source checkout, check the units, then install them with the script:
+
+```sh
+systemd-analyze --user verify scripts/systemd/tend-readiness.service \
+  scripts/systemd/tend-readiness.timer
+install -Dm755 -t ~/.local/lib/tend scripts/check-tend-readiness.py
+install -Dm644 -t ~/.config/systemd/user scripts/systemd/tend-readiness.service \
+  scripts/systemd/tend-readiness.timer
+systemctl --user daemon-reload
+```
+
+The script is a copy, so install it again after updating the checkout.
+
+To require Fleet hosts, run `systemctl --user edit tend-readiness.service` and
+add your own aliases:
+
+```ini
+[Service]
+Environment="TEND_READINESS_ARGS=--expect-host ALIAS1 --expect-host ALIAS2"
+```
+
+Use the same drop-in to change `PATH` if `tend` is not in `~/.local/bin`,
+`~/.cargo/bin` or a system directory. The service does not see variables that
+only your shell sets.
+
+Try one scan, then turn on the timer:
+
+```sh
+systemctl --user start tend-readiness.service
+systemctl --user show tend-readiness.service -p Result -p ExecMainStatus
+systemctl --user enable --now tend-readiness.timer
+systemctl --user list-timers tend-readiness.timer
+```
+
+- **Summary.** The latest finished scan is `tend-readiness/latest.json` in
+  `~/.local/state` (`~/.config` before systemd 254), readable only by you.
+- **Service result.** `Result=success` means that the scan finished, even with
+  problems or unavailable data. Read `status` in the summary for the verdict.
+- **Failures.** Bad arguments, a missing or crashing script, a failed write, or
+  a scan over 4 minutes fail the service. The previous summary stays, so also
+  check `checked_at`. See `journalctl --user -u tend-readiness.service`.
+- **Logged out.** User timers normally stop when you log out. Lingering
+  (`loginctl enable-linger`) keeps them running and may need an administrator.
+
+To remove it:
+
+```sh
+systemctl --user disable --now tend-readiness.timer
+rm ~/.config/systemd/user/tend-readiness.{service,timer}
+rm -rf ~/.config/systemd/user/tend-readiness.service.d
+rm ~/.local/lib/tend/check-tend-readiness.py
+systemctl --user daemon-reload
+```
+
 ## Queue traffic in CI
 
 `tend health` reports what a live daemon recorded. To catch polling regressions
