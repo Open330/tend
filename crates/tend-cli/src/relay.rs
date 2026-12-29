@@ -2140,10 +2140,10 @@ mod tests {
         let listener = tend::transport::Listener::bind(&socket).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let hang_up = Arc::new(tokio::sync::Notify::new());
-        let (log, hung_up) = (Arc::clone(&asked), Arc::clone(&hang_up));
+        let (log, disconnect) = (Arc::clone(&asked), Arc::clone(&hang_up));
         let server = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
-                let (log, hung_up) = (Arc::clone(&log), Arc::clone(&hung_up));
+                let (log, disconnect) = (Arc::clone(&log), Arc::clone(&disconnect));
                 tokio::spawn(async move {
                     let (reader, mut writer) = tokio::io::split(stream);
                     let mut lines = BufReader::new(reader).lines();
@@ -2168,7 +2168,7 @@ mod tests {
                         };
                         let _ = writer.write_all(reply).await;
                         if !refuse {
-                            hung_up.notified().await;
+                            disconnect.notified().await;
                         }
                         return;
                     }
