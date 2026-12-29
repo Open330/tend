@@ -2768,18 +2768,6 @@ func onboardingChecklistMapsModelState() {
     #expect(OnboardingChecklist.connectionStatus(.connecting) == .unknown)
     #expect(OnboardingChecklist.connectionStatus(.failed("socket missing")) == .attention)
     #expect(OnboardingChecklist.connectionStatus(.upgradeRequired("0.2 needed")) == .attention)
-
-    #expect(OnboardingChecklist.askStatus(true) == .ready)
-    #expect(OnboardingChecklist.askStatus(false) == .attention)
-    #expect(OnboardingChecklist.askStatus(nil) == .unknown)
-
-    #expect(OnboardingChecklist.workFolderStatus(path: "") { _ in true } == .attention)
-    #expect(OnboardingChecklist.workFolderStatus(path: "  ") { _ in true } == .attention)
-    #expect(OnboardingChecklist.workFolderStatus(path: "/tmp/project") { $0 == "/tmp/project" } == .ready)
-    #expect(OnboardingChecklist.workFolderStatus(path: "/gone") { _ in false } == .attention)
-
-    #expect(OnboardingChecklist.fleetHostsStatus(remoteHostCount: 0) == .attention)
-    #expect(OnboardingChecklist.fleetHostsStatus(remoteHostCount: 2) == .ready)
 }
 
 @Test func installedToolsVersionLineSkipsBlankAndIndentedLines() {

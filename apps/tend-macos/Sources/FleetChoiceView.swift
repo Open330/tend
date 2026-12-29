@@ -66,6 +66,9 @@ struct FleetChoicePanel<Fallback: View>: View {
     }
 
     static func providerWait(_ hosted: TendHostedAgent) -> Bool {
+        // A question Claude asks has choices on its screen, never a card.
+        if let note = hosted.agent.currentNotice,
+           note.hasPrefix("Claude asks: ") || note == "waiting on AskUserQuestion" { return false }
         if hosted.pane?.workID?.hasPrefix("TASK-") == true, hosted.agent.awaitingReply == nil {
             return true
         }

@@ -817,6 +817,19 @@ fn is_native_surface_row(agent: &Agent) -> bool {
 }
 
 impl Agent {
+    /// What the agent says it needs, for a line about the agent now.
+    /// `last_notification` outlives the wait it came with: an answered
+    /// question stays on the row while the agent works on, idles or is gone.
+    #[must_use]
+    pub fn current_notice(&self) -> Option<&str> {
+        self.last_notification.as_deref().filter(|_| {
+            !matches!(
+                self.state,
+                AgentState::Working | AgentState::Idle | AgentState::Stopped
+            )
+        })
+    }
+
     /// Prefer a captured response over sparse compaction/resume metadata.
     /// Prompt fallback and notification priority belong to each view.
     pub fn summary_text(&self) -> Option<&str> {
@@ -1605,10 +1618,19 @@ fn mutate_for_event(
             // Idle stays Idle (a stray ToolCompleted with no
             // PromptSubmitted before it shouldn't fake activity),
             // Error is preserved.
-            if matches!(
-                agent.state,
-                AgentState::WaitingInput | AgentState::WaitingChoice
-            ) {
+            // A call that ran beside a question does not answer it.
+            let question_open = agent.kind == AgentKind::ClaudeCode
+                && tool != crate::adapters::claude::ASK_USER_QUESTION
+                && agent
+                    .last_notification
+                    .as_deref()
+                    .is_some_and(crate::adapters::claude::is_question);
+            if !question_open
+                && matches!(
+                    agent.state,
+                    AgentState::WaitingInput | AgentState::WaitingChoice
+                )
+            {
                 agent.state = AgentState::Working;
                 asserted = true;
             }
@@ -1621,8 +1643,24 @@ fn mutate_for_event(
             }
         }
         AgentEvent::NotificationFired { level, message, .. } => {
-            agent.last_notification = Some(message.clone());
+            // Claude's own notice of a question it asks, and the note of the
+            // launch that met it, name no question; keep the one its tool
+            // call already gave, and the choice it waits on.
+            let keeps_question = agent.kind == AgentKind::ClaudeCode
+                && agent.state == AgentState::WaitingChoice
+                && matches!(
+                    level,
+                    NotificationLevel::NeedsChoice | NotificationLevel::NeedsInput
+                )
+                && crate::adapters::claude::repeats_question(
+                    agent.last_notification.as_deref(),
+                    message,
+                );
+            if !keeps_question {
+                agent.last_notification = Some(message.clone());
+            }
             match level {
+                _ if keeps_question => {}
                 NotificationLevel::NeedsInput => agent.state = AgentState::WaitingInput,
                 NotificationLevel::NeedsChoice => agent.state = AgentState::WaitingChoice,
                 NotificationLevel::Error => agent.state = AgentState::Error,
@@ -6284,6 +6322,81 @@ mod tests {
             AgentState::Working,
             "ToolCompleted should recover WaitingChoice → Working"
         );
+    }
+
+    #[tokio::test]
+    async fn claudes_own_notice_keeps_the_question_until_another_dialog_opens() {
+        let store = Store::shared();
+        let now = datetime!(2026-05-05 12:00:00 UTC);
+        let notice = |message: &str| AgentEvent::NotificationFired {
+            id: id("c"),
+            level: NotificationLevel::NeedsChoice,
+            message: message.into(),
+            at: now,
+        };
+        for (said, shown) in [
+            (
+                "Claude asks: Which database?",
+                "Claude asks: Which database?",
+            ),
+            (
+                "Claude approval required: Claude needs your permission to use AskUserQuestion",
+                "Claude asks: Which database?",
+            ),
+            (
+                "Claude approval required: Claude needs your permission",
+                "Claude asks: Which database?",
+            ),
+            (
+                "Claude approval required: Claude needs your permission to use Bash",
+                "Claude approval required: Claude needs your permission to use Bash",
+            ),
+            ("Claude asks: And now?", "Claude asks: And now?"),
+        ] {
+            store.apply(&notice(said)).await;
+            let row = store.by_session("c").await.unwrap();
+            assert_eq!(row.last_notification.as_deref(), Some(shown), "{said}");
+            assert_eq!(row.current_notice(), Some(shown), "{said}");
+        }
+        // `tend new` watches its agent start and notes the dialog it met.
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id: id("c"),
+                level: NotificationLevel::NeedsInput,
+                message: "Open the agent to answer: a dialog is waiting for an answer (esc to \
+                          cancel)"
+                    .into(),
+                at: now,
+            })
+            .await;
+        let row = store.by_session("c").await.unwrap();
+        assert_eq!(row.current_notice(), Some("Claude asks: And now?"));
+        assert_eq!(row.state, AgentState::WaitingChoice);
+        // A call that ran beside the question ends; the question is open.
+        let done = |tool: &str| AgentEvent::ToolCompleted {
+            id: id("c"),
+            tool: tool.into(),
+            success: true,
+            at: now,
+        };
+        store.apply(&done("Read")).await;
+        let row = store.by_session("c").await.unwrap();
+        assert_eq!(row.current_notice(), Some("Claude asks: And now?"));
+        store.apply(&done("AskUserQuestion")).await;
+        // Answered: the row works on and no longer asks.
+        assert_eq!(store.by_session("c").await.unwrap().current_notice(), None);
+        let bash = "Claude approval required: Claude needs your permission";
+        store.apply(&notice(bash)).await;
+        let row = store.by_session("c").await.unwrap();
+        assert_eq!(row.current_notice(), Some(bash));
+        // Nor does an agent that is gone wait on anyone.
+        store
+            .apply(&AgentEvent::SessionEnded {
+                id: id("c"),
+                at: now,
+            })
+            .await;
+        assert_eq!(store.by_session("c").await.unwrap().current_notice(), None);
     }
 
     #[tokio::test]

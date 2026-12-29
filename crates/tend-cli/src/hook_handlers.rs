@@ -399,6 +399,9 @@ async fn claude_permission(client: &Client, input: &mut impl std::io::Read) {
     if input.hook_event_name != "PermissionRequest" {
         return;
     }
+    // A question is not a permission: "allow" would answer it with nothing.
+    // Record what it asks and leave it to Claude's own dialog.
+    let question = input.tool_name == tend::adapters::claude::ASK_USER_QUESTION;
     let place = tend::adapters::hook::HookPlace::resolve(AgentKind::ClaudeCode);
     let pane = place.pane.clone();
     let event = place.bind(AgentEvent::NotificationFired {
@@ -411,9 +414,18 @@ async fn claude_permission(client: &Client, input: &mut impl std::io::Read) {
             cwd: Some(input.cwd),
         },
         level: NotificationLevel::NeedsChoice,
-        message: provider_approval::OPEN_AGENT.into(),
+        message: if question {
+            tend::adapters::claude::question_notice(Some(&input.tool_input))
+        } else {
+            provider_approval::OPEN_AGENT.into()
+        },
         at: time::OffsetDateTime::now_utc(),
     });
+    if question {
+        let recorded = best_effort_ingest(client, &event);
+        let _ = tokio::time::timeout(PERMISSION_NOTICE_BUDGET, recorded).await;
+        return;
+    }
     let detail = serde_json::to_string_pretty(&input.tool_input).unwrap_or_default();
     let choice = client
         .provider_permission(event.id(), &input.tool_name, &detail)

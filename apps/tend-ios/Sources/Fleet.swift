@@ -156,6 +156,9 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         AgentStatus(state: state, awaitingReply: awaitingReply, inBackground: background?.isEmpty == false)
     }
     var running: Bool { state == "working" || state == "starting" }
+    /// What it says it needs now (tendd's `current_notice`): an answered
+    /// question stays in `lastNotification` while it works on or idles.
+    var currentNotice: String? { ["working", "idle", "stopped"].contains(state) ? nil : lastNotification }
     var since: Date? { stateEnteredAt ?? lastActivityAt }
     /// Its last turn: the last prompt or response, whichever is later, else
     /// its start (tendd's `turn_time`). Not `stateEnteredAt`, which hooks
@@ -164,7 +167,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
 
     /// What it is on: its title, recap, prompt or notification.
     var title: String {
-        for candidate in [aiTitle, recap, lastPrompt, lastNotification] {
+        for candidate in [aiTitle, recap, lastPrompt, currentNotice] {
             if let line = candidate?.firstLine { return line }
         }
         return running ? String(localized: "Working") : String(localized: "No task recorded")
@@ -174,9 +177,9 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
     /// agent's question; otherwise the recap or the latest response.
     var headline: String? {
         if status.needsAttention {
-            return lastNotification?.firstLine ?? String(localized: "Waits for your answer. Open to see the question.")
+            return currentNotice?.firstLine ?? String(localized: "Waits for your answer. Open to see the question.")
         }
-        let line = (running ? (recap?.firstLine ?? lastNotification?.firstLine) : (lastResponse?.firstLine ?? recap?.firstLine))
+        let line = (running ? recap?.firstLine : (lastResponse?.firstLine ?? recap?.firstLine))
         guard let line, line != title else { return nil }
         return String(line.prefix(160))
     }

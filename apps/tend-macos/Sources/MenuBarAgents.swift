@@ -38,8 +38,8 @@ struct TendMenuBarAgent: Identifiable {
     var summary: String? {
         let agent = hosted.agent
         let choices = status.needsAttention
-            ? [agent.lastNotification, agent.lastResponse, agent.recap]
-            : [agent.lastResponse, agent.recap, agent.lastNotification]
+            ? [agent.currentNotice, agent.lastResponse, agent.recap]
+            : [agent.lastResponse, agent.recap, agent.currentNotice]
         return choices.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
     }
 }

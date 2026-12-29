@@ -510,8 +510,7 @@ fn topology_agent_summary(agent: &Agent, layout: WatchLayout) -> String {
         swarm_topology_agent_summary(agent)
     } else {
         agent
-            .last_notification
-            .as_deref()
+            .current_notice()
             .or(agent.summary_text())
             .or(agent.last_prompt.as_deref())
             .map_or_else(
@@ -637,8 +636,7 @@ fn swarm_topology_agent_summary(agent: &Agent) -> String {
         );
     }
     let activity = agent
-        .last_notification
-        .as_deref()
+        .current_notice()
         .or(agent.summary_text())
         .or(agent.last_prompt.as_deref())
         .map_or(std::borrow::Cow::Borrowed("waiting"), tend::prompt_headline)

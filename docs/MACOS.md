@@ -8,7 +8,7 @@ and encodes user input.
 ## Mac Usage Guide
 
 Open **Help › Mac Usage Guide…** at any time, or use the link on an empty
-Home or at the end of Welcome Guide. The English and Korean guide is bundled
+Home or on the last page of Welcome Guide. The English and Korean guide is bundled
 with the app and works offline. Search by action or symptom, or choose a topic.
 Start with **Start your first task**, then try the three fictional decisions.
 The practice uses only local guide state, and its Reset button clears the choices.

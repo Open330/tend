@@ -20,7 +20,7 @@ struct InboxAgentRequestCard: View {
     private var waitingText: String? { Self.waitingText(participant.agent) }
 
     static func waitingText(_ agent: TendAgent) -> String? {
-        nonEmpty(agent.lastNotification) ?? nonEmpty(agent.lastResponse) ?? nonEmpty(agent.recap)
+        nonEmpty(agent.currentNotice) ?? nonEmpty(agent.lastResponse) ?? nonEmpty(agent.recap)
     }
 
     /// `workspace › work` for the agent's Work, from its group or its pane.
