@@ -286,17 +286,33 @@ payload도 제한됩니다. prompt는 remote shell command에 삽입하지 않�
 
 - relay의 `hello`에 `mailbox_watch`와 `fleet_decision_events_v1`이 모두 있습니다. 뒤의
   capability가 있으면 review 변경도 mailbox revision으로 전달됩니다.
-- page가 잘리거나 빠진 source 없이 완전하고 review만 들어 있습니다. 질문, 대기 중인
-  agent, 답할 수 없는 항목, 담당자 지정은 신호 없이 바뀔 수 있어서 하나라도 있으면
-  10초를 유지합니다.
+- page가 잘리거나 빠진 source 없이 완전하고, 모든 항목이 review, 기한과 재확인 시각이
+  없는 FYI, 또는 아래 조건에 맞는 질문입니다.
 - 최근 15초 안에 relay에서 frame을 받았습니다. 그렇지 않으면 다시 받을 때까지 10초
   제한을 적용합니다.
+
+질문은 질문한 세션이 살아 있을 때만 조건에 맞습니다. 최근 5분 안의 snapshot에 그 세션이
+중지되지 않은 상태로 있어야 합니다. 질문이 있는 page에는 cooldown도 있습니다. 60초 동안
+모든 조회에서 queue가 같고 질문한 세션이 모두 살아 있어야 시간이 늘어납니다. 한 번이라도
+확인되지 않으면 60초를 다시 셉니다.
+
+다음 항목은 신호 없이 바뀔 수 있어서 하나라도 있으면 page 전체가 10초를 유지합니다. 대기
+중인 agent, 답할 수 없는 항목, 담당자 지정, 기한이나 재확인 시각이 있는 질문과 FYI, tendd나 외부
+참여자가 보낸 질문입니다. 질문과 FYI를 구분해 알리지 않는 예전 host의 항목도 같습니다. 바쁜
+host에서는 agent transition과 snapshot 변경이 잦아 시간이 늘어나기 전에 재사용이 끝나는
+경우가 많습니다.
 
 mailbox revision, agent transition, 바뀐 snapshot, 그 host에 대한 쓰기 명령이 있으면
 재사용을 바로 끝내고 10초부터 다시 시작합니다. 버전을 맞출 필요는 없습니다. relay는
 daemon의 `decision_subscribe` stream을 열어 둔 동안에만 `fleet_decision_events_v1`을
 알리고, 예전 relay나 daemon에서는 10초를 유지합니다. stream이 끊기면 relay가 resync를
 요청하고 controller는 새 연결에서 다시 협상합니다.
+
+daemon은 열린 review 중 최근에 읽은 가장 긴 page를 메모리에 둡니다. review database가
+그대로면 이 page로 같거나 작은 limit의 조회에 답하고, 열린 review가 모두 들어 있으면 어떤
+limit에도 답합니다. 그래서 limit 100과 500 조회가 같은 review를 두 번 decode하지 않습니다.
+database에 쓰기가 있으면 page를 버리고, 8 MiB가 넘는 page는 보관하지 않습니다. review만
+이렇게 재사용하며 queue의 나머지는 매번 새로 읽습니다.
 
 mutation은 자동 retry하지 않습니다. 결과는 text delivery와 Enter submit 여부를 따로
 알려 partial acknowledgement 뒤 prompt를 중복 전송하지 않게 합니다.

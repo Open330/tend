@@ -1,0 +1,11 @@
+# Opt-in example. Install and usage: docs/HEALTH.md, "On a schedule".
+[Unit]
+Description=Check Tend readiness every 5 minutes
+Documentation=https://github.com/Open330/tend
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

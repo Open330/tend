@@ -173,14 +173,39 @@ days (default 7) on this host, by age and by what moves it: approvals,
 questions, blocked agents, results, FYIs and so on. Each group names its oldest
 item and the next command, which only reads or previews.
 
-- **Read-only.** It reads the queue once at the maximum limit (500) and asks
-  tendd for a cleanup dry run. It answers, closes and marks nothing; the queue
-  read is audited like any other.
+- **Read-only.** It reads the queue once at the maximum limit (500), asks
+  tendd for a cleanup dry run and, only when an old result was filed against a
+  request, looks up those requests' statuses in one read. It answers, closes
+  and marks nothing; the queue read is audited like any other.
 - **Age closes nothing.** An item is a cleanup candidate or unanswerable only
   when tendd's own rules say so, however old it is.
 - **Partial reads say so.** When the queue was cut or a source could not be
   read, counts are minimums ("at least"). `--json` has `complete`, `truncated`
   and `unavailable`, and lists ids without question text.
+
+Old results are also compared with the other open results on that page
+(`lifecycle` in `--json`). Each finding is a candidate to check by hand:
+
+- `duplicate_candidate`: same target and summary, and the same question,
+  options, recommendation, evidence pointers, checks and patch state. Sets that
+  match only on target and summary are counted in `evidence_differs`.
+- `later_run_filed`: a later pipeline run of the same task alias filed its own
+  open result (`newer_id`).
+- `no_evidence_ids` and `patch_incomplete_ids` list old results whose card has
+  no evidence pointer or tend check, or whose filed patch is incomplete.
+- `not_checked` names what the page cannot show, such as decided results.
+
+For old results filed with `--request`, `originals` groups them by the original
+request's current status:
+
+| `standing` | `status` |
+| --- | --- |
+| `terminal` | `completed`, `blocked`, `declined`, `failed`, `expired`, `cancelled` |
+| `open` | `queued`, `claimed` |
+| `unknown` | `missing` (tendd returned no such request), `over_limit` (past the 100 distinct requests one run checks), `unavailable` (the lookup failed, or tendd lacks `collaboration_request_ids_v1`) |
+
+A `completed` request does not prove the work ran, and no status settles a
+result: each one still needs `accept`, `return` or `withdraw`.
 
 Plain `tend review queue` (no `--filter` or `--json`) ends with a short hint
 when something on the page it just printed has waited 7 days or more. The hint

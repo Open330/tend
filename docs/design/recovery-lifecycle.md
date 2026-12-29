@@ -155,6 +155,16 @@ any state ──original reaches a terminal status──▶ inactive
   of stability for `rate_limited` and error reasons), the interruption clears
   and the state becomes `inactive`. Covered by
   `recovery/lifecycle_replay.rs`.
+- **Exact session back.** A `stopped` or `binding_unavailable` interruption
+  clears on the next reconcile pass that finds the recipient's own session
+  live in any state (including starting or waiting at a dialog) with no
+  interruption reason of its own. The match is agent kind and session id,
+  wherever the session now runs; a synthetic id must also match pane and
+  socket. Another session in the same pane does not count. If the session
+  returns with another reason, such as `rate_limited`, the episode continues
+  under that reason. Clearing cancels the unanswered item once no other
+  request needs it. It does not change the request's status or recipient, and
+  sends nothing. A later stop starts a new episode.
 - **Terminal.** A decision survives a restart and leaves the held work
   unchanged. No further item is minted after an answer. When the original
   itself becomes terminal, its state is `inactive`.

@@ -533,6 +533,12 @@ pub struct CollaborationOrigin {
 pub const EXACT_SESSION_CAPABILITY: &str = "collaboration_exact_session_v1";
 /// The daemon atomically claims at most the requested inbox batch size.
 pub const INBOX_LIMIT_CAPABILITY: &str = "collaboration_inbox_limit_v1";
+/// The daemon applies [`CollaborationQuery::request_ids`]. An older one
+/// ignores the field and returns an unfiltered page.
+pub const REQUEST_IDS_CAPABILITY: &str = "collaboration_request_ids_v1";
+/// Most ids one [`CollaborationQuery::request_ids`] may name, duplicates
+/// included: each costs one SQL placeholder.
+pub const MAX_QUERY_REQUEST_IDS: usize = 100;
 
 /// Local IPC surface that initiated a collaboration call. This describes the
 /// transport actor, not the agent session represented by `from`.
@@ -2770,6 +2776,11 @@ pub struct CollaborationQuery {
     pub until: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Exact ids, any of which matches; every other filter still applies. An
+    /// empty list, or one over [`MAX_QUERY_REQUEST_IDS`], matches nothing.
+    /// Daemons without [`REQUEST_IDS_CAPABILITY`] ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     #[serde(default)]
@@ -3731,6 +3742,21 @@ pub fn read_history_page(
     )
 }
 
+fn append_request_ids_filter(
+    query: &CollaborationQuery,
+    clauses: &mut Vec<String>,
+    values: &mut Vec<Value>,
+) {
+    match query.bounded_request_ids() {
+        None => {}
+        Some([]) => clauses.push("0".to_string()),
+        Some(ids) => {
+            clauses.push(format!("id IN ({})", vec!["?"; ids.len()].join(",")));
+            values.extend(ids.iter().cloned().map(Value::Text));
+        }
+    }
+}
+
 fn append_window_query_filter(
     query: &CollaborationQuery,
     clauses: &mut Vec<String>,
@@ -3800,6 +3826,7 @@ fn query_connection(
             values.push(Value::Text(value.clone()));
         }
     }
+    append_request_ids_filter(query, &mut clauses, &mut values);
     append_session_query_filters(connection, query, &mut clauses, &mut values)?;
     append_window_query_filter(query, &mut clauses, &mut values);
     if let Some(kind) = query.kind {
@@ -3936,6 +3963,16 @@ impl CollaborationQuery {
             .map(|bytes| bytes.clamp(64 * 1024, 4 * 1024 * 1024))
     }
 
+    /// The ids to match, or `None` without the filter. A list over
+    /// [`MAX_QUERY_REQUEST_IDS`] reads as empty, so it matches nothing.
+    fn bounded_request_ids(&self) -> Option<&[String]> {
+        let ids = self.request_ids.as_deref()?;
+        if ids.len() > MAX_QUERY_REQUEST_IDS {
+            return Some(&[]);
+        }
+        Some(ids)
+    }
+
     /// Compatibility selection when an older daemon returns the unbounded mailbox.
     pub fn page(&self, requests: &[CollaborationRequest], offset: usize) -> CollaborationPage {
         select_query_page(requests.iter(), self, offset)
@@ -4008,6 +4045,9 @@ fn request_matches_query(request: &CollaborationRequest, query: &CollaborationQu
                 || endpoint_matches_window(&request.to, window)
         })
         && query.request_id.as_ref().is_none_or(|id| request.id == *id)
+        && query
+            .bounded_request_ids()
+            .is_none_or(|ids| ids.contains(&request.id))
         && query.search.as_ref().is_none_or(|search| {
             collaboration_search_text(request, query.search_bodies, query.hide_external)
                 .to_ascii_lowercase()
@@ -15046,6 +15086,8 @@ pub use retirement::{RequestRetirement, RETIRE_CAPABILITY};
 mod external_tests;
 #[cfg(test)]
 mod reply_wake_tests;
+#[cfg(test)]
+mod request_ids_tests;
 pub use lifecycle::{RecoveryGuidance, RecoveryKind, RecoveryState};
 pub use recovery::PeerInterruption;
 
