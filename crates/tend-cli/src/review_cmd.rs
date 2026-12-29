@@ -28,6 +28,7 @@ use tend::review::{
 };
 use time::OffsetDateTime;
 
+mod ageing;
 mod backlog;
 
 #[derive(Debug, clap::Args)]
@@ -339,6 +340,12 @@ enum Action {
     /// itself (peer recovery, replies for a gone sender), oldest first in
     /// each.
     Queue(QueueArgs),
+    /// What in that list has waited a week or more, by age (7-14, 14-30 and
+    /// 30+ days) and by what moves it: approvals, questions, results, FYIs,
+    /// questions nobody can answer, and tend's own items cleanup would
+    /// close. Each group comes with its next command. Changes nothing, and
+    /// never treats an item as closable for its age.
+    Aging(ageing::AgeingArgs),
     /// Read-only triage of what has sat too long: open review results and
     /// requests a recipient claimed but never answered, oldest first, each
     /// with its id, age, the commands that act on it and, where this host
@@ -618,6 +625,7 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             Ok(())
         }
         Action::Queue(args) => show_queue(client, args).await,
+        Action::Aging(args) => ageing::run(client, args).await,
         Action::Backlog(args) => backlog::run(client, args).await,
         Action::History {
             limit,
@@ -1067,8 +1075,25 @@ pub(crate) async fn show_queue(client: &Client, args: QueueArgs) -> Result<()> {
             println!("{}", filter.label());
         }
         print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
+        if args.filter.is_none() {
+            print!("{}", ageing::hint(&queue));
+        }
     }
     Ok(())
+}
+
+/// The person said this question waits on something outside Tend, and
+/// neither its re-check time nor its deadline has come.
+fn waits_outside(entry: &HumanRequestEntry, now: OffsetDateTime) -> bool {
+    entry
+        .waiting_on_you
+        .as_ref()
+        .is_some_and(|plan| plan.recheck_at > now)
+        && entry
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.deadline)
+            .is_none_or(|due| due > now)
 }
 
 fn render_waiting_groups(
@@ -1123,8 +1148,7 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
     let fyi: Vec<&PendingItem> = queue.items.iter().filter(|item| is_fyi(item)).collect();
     let is_waiting = |item: &PendingItem| {
         matches!(item, PendingItem::HumanRequest(q) if q.unanswerable.is_none() && !is_fyi(item)
-        && q.waiting_on_you.as_ref().is_some_and(|p| p.recheck_at > now)
-        && q.decision.as_ref().and_then(|d| d.deadline).is_none_or(|due| due > now))
+            && waits_outside(q, now))
     };
     let waiting: Vec<_> = queue.items.iter().filter(|item| is_waiting(item)).collect();
     let live = queue.items.len() - folded - fyi.len() - waiting.len();

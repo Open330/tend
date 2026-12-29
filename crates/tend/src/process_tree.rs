@@ -716,12 +716,21 @@ fn classify_workload_process(proc: &ProcessInfo) -> WorkloadProcessKind {
 
 fn agent_kind(proc: &ProcessInfo) -> Option<AgentKind> {
     classify_command(command_name(&proc.comm)).or_else(|| {
-        if is_claude_fork_session(&proc.cmdline) {
+        if is_claude_fork_session(&proc.cmdline) || is_claude_version(&proc.cmdline) {
             Some(AgentKind::ClaudeCode)
         } else {
             None
         }
     })
+}
+
+/// Claude's native install run by its path (`claude/versions/2.1.333`).
+fn is_claude_version(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .next()
+        .and_then(|program| std::path::Path::new(program).parent())
+        .is_some_and(|dir| dir.ends_with("claude/versions"))
 }
 
 fn is_claude_fork_session(cmdline: &str) -> bool {

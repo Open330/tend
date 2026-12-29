@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use store::{Charge, Row, State};
 
+mod reminders;
 mod renew;
 pub(in crate::dashboard) mod routes;
 pub(in crate::dashboard) mod store;
@@ -3362,7 +3363,8 @@ pub(in crate::dashboard) fn open_store(persist: bool) -> std::io::Result<Arc<sto
 
 /// Install the relay on the mailbox and run its follow-up loop: approved
 /// cards go out, external updates reach their local agents, answered
-/// messages are noted. Stops when the returned handle drops.
+/// messages are noted, and approvals about to expire are warned about when the
+/// desktop notifier is on. Stops when the returned handle drops.
 pub(in crate::dashboard) fn start(state: &crate::dashboard::server::AppState) -> RelayTask {
     let relay = Relay::from_state(state);
     state.collaboration.set_external_outbound(Arc::new(Hook {
@@ -3375,10 +3377,15 @@ pub(in crate::dashboard) fn start(state: &crate::dashboard::server::AppState) ->
         private_names: relay.private_names.clone(),
     }));
     let mut mailbox = relay.collaboration.subscribe();
+    let mut reminders = state.expiry_notice.clone().map(reminders::Reminders::new);
     let task = tokio::spawn(async move {
         loop {
             Box::pin(relay.process_approvals()).await;
             Box::pin(relay.process_follow_ups()).await;
+            if let Some(reminders) = &mut reminders {
+                let at = std::time::Instant::now();
+                Box::pin(reminders.tick(&relay, at, now_unix())).await;
+            }
             tokio::select! {
                 changed = mailbox.changed() => {
                     if changed.is_err() {

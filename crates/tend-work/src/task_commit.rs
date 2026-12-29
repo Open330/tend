@@ -396,7 +396,7 @@ impl IndexLock {
     /// Make `built` the real index: written into the lock, then renamed
     /// over the index, as Git does.
     fn replace(mut self, built: &Path) -> std::io::Result<()> {
-        std::fs::copy(built, &self.lock)?;
+        git::copy_index(built, &self.lock)?;
         std::fs::rename(&self.lock, &self.index)?;
         self.replaced = true;
         Ok(())
@@ -560,7 +560,7 @@ fn locked(
         }
         let built = ScratchIndex::new(&root)?;
         if lock.index.exists() {
-            std::fs::copy(&lock.index, &built.0).context("copy the index")?;
+            git::copy_index(&lock.index, &built.0).context("copy the index")?;
         } else {
             built.git(&root, &["read-tree", &plan.parent])?;
         }
@@ -829,6 +829,50 @@ mod tests {
             run(&repo, &["diff", "--name-only"]),
             "a.txt\nkeep.txt\nmine.txt"
         );
+    }
+
+    /// Git rereads a file whose cached mtime is not older than the index
+    /// file's: only that shows an edit that kept the size and mtime. The
+    /// refresh rewrites the index, and must not lose such an edit.
+    #[test]
+    fn the_index_refresh_keeps_a_racy_same_size_edit_visible() {
+        let (_dir, repo, checkout) = started();
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let set_mtime = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(stamp))
+                .unwrap();
+        };
+        // The ctime cannot be set, and would give the edit away.
+        run(&repo, &["config", "core.trustctime", "false"]);
+        let keep = repo.join("keep.txt");
+        set_mtime(&keep);
+        run(&repo, &["add", "keep.txt"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+        let planned = plan(&checkout, &head, "t").unwrap().unwrap();
+        let files: Vec<_> = planned.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["a.txt"]);
+
+        let index = PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index");
+        // diff-files never rewrites the index, unlike `git diff` and `status`.
+        let edited = || run(&repo, &["diff-files", "--name-only", "--", "keep.txt"]);
+        let made = commit_with(&checkout, "main", &planned, soon(), |stage, _| {
+            if stage != Stage::BeforeRefresh {
+                return;
+            }
+            std::fs::write(&keep, "two\n").unwrap();
+            set_mtime(&keep);
+            assert_eq!(edited(), "", "a newer index hides the edit");
+            set_mtime(&index);
+            assert_eq!(edited(), "keep.txt", "an index as old shows it");
+        })
+        .unwrap();
+        assert!(made.index_warning.is_none(), "{made:?}");
+        assert_eq!(run(&repo, &["show", ":keep.txt"]), "one");
+        assert_eq!(edited(), "keep.txt", "the refresh hid the edit");
     }
 
     #[test]

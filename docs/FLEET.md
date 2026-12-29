@@ -400,6 +400,24 @@ A page that was cut answers only its own limit. On the local host, reads that
 queue up behind each other share one daemon read per page under the same rule.
 Every read they share starts after all of them asked. A command queued between
 reads keeps them apart, so a read never misses a write that was queued ahead of it.
+
+The reuse window is 10 s. It grows to 20 s and then 30 s, the maximum, as
+successive reads find the same queue, but only when all of these hold:
+
+- The relay's `hello` lists both `mailbox_watch` and `fleet_decision_events_v1`.
+  With the second, review changes arrive as mailbox revisions too.
+- The page is complete and holds nothing but reviews. Questions, waiting
+  agents, unanswerable items and people's assignments can change without a
+  signal, so a page with any of them stays at 10 s.
+- The relay was heard from in the last 15 s. Otherwise the 10 s limit applies
+  until it is heard again.
+
+Any sign of change listed above still ends reuse at once and starts the window
+over at 10 s. No version has to match: a relay adds `fleet_decision_events_v1`
+only while it holds its daemon's `decision_subscribe` stream, and with an older
+relay or daemon the window stays at 10 s. If that stream drops, the relay asks
+for a resync and the controller negotiates again on a new connection.
+
 The relay passes the `if_unchanged` token on to its own daemon, which still
 reads the queue fresh under the operator's scope and leaves it out of the IPC
 reply only when its token is exactly the one sent. A daemon without this
@@ -428,7 +446,8 @@ resync, a host state change, or a change in which agents wait. A
 signal brings the next read to at most 15 s after the last one began, never
 sooner. The sender never reads more often than it did at the fixed 15 s.
 Changes that send no signal reach a phone within 60 s instead of 15 s. These
-include a review filed on any host, and a pane title or a working agent's
+include a review filed on this host, or on a remote host whose relay does not
+advertise `fleet_decision_events_v1`, and a pane title or a working agent's
 progress, which change a host's snapshot but not Your turn.
 Before it counts badges, each read evaluates snoozes on the operator's own
 board, as device Home does. Building that board reads every host's queue again,

@@ -200,6 +200,14 @@ pub const FLEET_COLLABORATION_SESSION_CAPABILITY: &str = "fleet_collaboration_se
 /// on its host, whose daemon checks it was sent from the named node
 /// ([`crate::collaboration::sender_cancel::SENDER_CANCEL_CAPABILITY`]).
 pub const FLEET_SENDER_CANCEL_CAPABILITY: &str = "fleet_sender_cancel_v1";
+/// Relay capability: every change to the host's decisions, reviews included,
+/// arrives as a [`RelayFrame::Keepalive`] with an opaque `mailbox_revision`.
+/// Holds for one connection: a relay that loses the daemon stream behind it
+/// sends [`RelayFrame::ResyncRequired`], and only a new `hello` claims it again.
+///
+/// Not in [`FLEET_CAPABILITIES`], which a controller also lists for its own
+/// host: only a relay that already holds the daemon stream adds it.
+pub const FLEET_DECISION_EVENTS_CAPABILITY: &str = "fleet_decision_events_v1";
 pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_SENDER_CANCEL_CAPABILITY,
     "snapshot_watch",
@@ -3274,6 +3282,13 @@ mod tests {
             }
         ));
         assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY));
+    }
+
+    /// The shared list is copied into the controller's own host entry and
+    /// into test hellos, none of which hold a decision stream.
+    #[test]
+    fn decision_events_are_not_a_default_capability() {
+        assert!(!FLEET_CAPABILITIES.contains(&FLEET_DECISION_EVENTS_CAPABILITY));
     }
 
     #[tokio::test]

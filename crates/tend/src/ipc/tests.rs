@@ -862,6 +862,7 @@ mod server_lifecycle_and_services;
 
 mod decision_batch;
 mod decision_decline;
+mod decision_subscribe;
 mod history_invalidations;
 mod launch_identity;
 mod mutation_views;

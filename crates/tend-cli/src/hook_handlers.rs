@@ -619,6 +619,28 @@ fn obligations_text(summary: &serde_json::Value) -> String {
     lines.join("\n")
 }
 
+/// Claimed requests whose turn ended with no reply.
+fn reminder_text(reminders: &[serde_json::Value]) -> String {
+    let ids: Vec<String> = reminders
+        .iter()
+        .filter_map(|reminder| {
+            let id = reminder["request_id"].as_str()?;
+            Some(match reminder["from"].as_str() {
+                Some(from) => format!("{id} (from {from})"),
+                None => id.to_string(),
+            })
+        })
+        .collect();
+    format!(
+        "You claimed Tend request(s) {} and ended your turn without replying. Done: \
+         tend_reply(request_id=ID, status=completed, body=...) (CLI: `tend msg reply ID BODY`). \
+         Cannot finish: reply status=blocked, declined or failed with the reason. Still \
+         working: post one tend_update_request(request_id=ID, body=...), which also stops \
+         these reminders for a while. Do not redo the work or reply twice.",
+        ids.join(", ")
+    )
+}
+
 fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<String> {
     if event == "session_start" {
         let summary = offers
@@ -632,8 +654,11 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
             .to_string(),
         );
     }
-    let (replies, offers): (Vec<_>, Vec<_>) = offers
+    let (parallel, offers): (Vec<_>, Vec<_>) = offers
         .iter()
+        .partition(|offer| offer["offer"] == tend::collaboration::turn_offer::PARALLEL_PROMPT);
+    let (replies, offers): (Vec<_>, Vec<_>) = offers
+        .into_iter()
         .cloned()
         .partition(|offer| offer["offer"] == "reply_ready");
     let (pending, offers): (Vec<_>, Vec<_>) = offers
@@ -643,6 +668,9 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         .into_iter()
         .partition(|offer| offer["offer"] == "reply_reminder");
     let mut parts = Vec::new();
+    if event == "user_prompt_submit" && !parallel.is_empty() {
+        parts.push("Tend detected another working session in this directory with the same prompt or issue key. Check the current owner and scope before editing. Avoid duplicate execution and preserve unrelated work.".to_owned());
+    }
     if !replies.is_empty() {
         let ids: Vec<String> = replies
             .iter()
@@ -665,24 +693,7 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         parts.push(tend::collaboration::turn_offer::EXTERNAL_REPLY_GUIDANCE.to_owned());
     }
     if !reminders.is_empty() {
-        let ids: Vec<String> = reminders
-            .iter()
-            .filter_map(|reminder| {
-                let id = reminder["request_id"].as_str()?;
-                Some(match reminder["from"].as_str() {
-                    Some(from) => format!("{id} (from {from})"),
-                    None => id.to_string(),
-                })
-            })
-            .collect();
-        parts.push(format!(
-            "You claimed Tend request(s) {} and ended your turn without replying. Done: \
-             tend_reply(request_id=ID, status=completed, body=...) (CLI: `tend msg reply ID BODY`). \
-             Cannot finish: reply status=blocked, declined or failed with the reason. Still \
-             working: post one tend_update_request(request_id=ID, body=...), which also stops \
-             these reminders for a while. Do not redo the work or reply twice.",
-            ids.join(", ")
-        ));
+        parts.push(reminder_text(&reminders));
     }
     if !offers.is_empty() {
         parts.push(format!(
@@ -725,6 +736,14 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
 #[cfg(test)]
 mod turn_boundary_tests {
     use super::{copilot_stop_output, opencode_prompt_output, turn_boundary_output};
+
+    #[test]
+    fn parallel_prompt_is_context_only_and_never_wakes() {
+        let offers = [serde_json::json!({"offer":"parallel_prompt","body":"private"})];
+        assert!(turn_boundary_output("stop", &offers).is_none());
+        let output = turn_boundary_output("user_prompt_submit", &offers).unwrap();
+        assert!(output.contains("another working session") && !output.contains("private"));
+    }
 
     #[test]
     fn external_reply_is_a_read_pointer_and_never_a_claim_or_instruction() {

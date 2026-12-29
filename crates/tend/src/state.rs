@@ -965,6 +965,37 @@ pub enum PromptOrigin {
     Unknown,
 }
 
+fn parallel_work(current: &Agent, other: &Agent, now: OffsetDateTime) -> bool {
+    use crate::collaboration::turn_offer::{issue_key, SAME_TEXT_LEAST};
+    let (Some(at), Some(previous), Some(dir), Some(a), Some(b)) = (
+        current.last_prompt_at,
+        other.last_prompt_at,
+        current.cwd.as_deref(),
+        current.last_prompt.as_deref(),
+        other.last_prompt.as_deref(),
+    ) else {
+        return false;
+    };
+    if dir.is_empty()
+        || other.cwd.as_deref() != Some(dir)
+        || (previous, &other.session_id) >= (at, &current.session_id)
+        || (now - at).abs() > time::Duration::seconds(30)
+        || at - previous > time::Duration::minutes(10)
+        || [current, other].iter().any(|row| {
+            row.state != AgentState::Working
+                || row.public_omit.is_some()
+                || !matches!(
+                    row.last_prompt_origin,
+                    Some(PromptOrigin::Unknown | PromptOrigin::PersonViaTend)
+                )
+        })
+    {
+        return false;
+    }
+    (a.trim().chars().count() >= SAME_TEXT_LEAST && a.split_whitespace().eq(b.split_whitespace()))
+        || issue_key(a).is_some_and(|id| issue_key(b) == Some(id))
+}
+
 impl PromptOrigin {
     /// What a caller may declare: a person, a peer or automation. Anything
     /// else (or nothing) is recorded as tend.
@@ -3146,6 +3177,18 @@ impl Store {
         .unwrap_or_default()
     }
 
+    /// Check on the existing prompt round trip, without copying any transcripts.
+    pub(crate) async fn parallel_prompt(&self, session: &str) -> bool {
+        let agents = self.agents.read().await;
+        let Some(current) = agents.get(session) else {
+            return false;
+        };
+        let now = OffsetDateTime::now_utc();
+        agents
+            .values()
+            .any(|other| parallel_work(current, other, now))
+    }
+
     pub async fn snapshot(&self) -> Vec<Agent> {
         self.agents.read().await.values().cloned().collect()
     }
@@ -4707,6 +4750,34 @@ mod tests {
             pane: Some("%1".into()),
             cwd: None,
         }
+    }
+
+    #[test]
+    fn parallel_prompt_requires_an_earlier_live_human_prompt_in_this_checkout() {
+        let now = datetime!(2026-12-29 12:00:00 UTC);
+        let mut a = stored_agent("a", AgentKind::ClaudeCode, AgentState::Working, None);
+        a.last_prompt = Some("ABC-123 수정".into());
+        a.cwd = Some("/project".into());
+        a.last_prompt_at = Some(now);
+        a.last_prompt_origin = Some(PromptOrigin::Unknown);
+        let mut b = a.clone();
+        b.session_id = "b".into();
+        b.last_prompt = Some("다시 ABC-123 확인".into());
+        assert!(parallel_work(&b, &a, now));
+        assert!(!parallel_work(&a, &b, now));
+        b.last_prompt = Some("ABC-123 ABC-456".into());
+        assert!(!parallel_work(&b, &a, now));
+        a.last_prompt = Some("UTF-8 parser".into());
+        b.last_prompt = Some("UTF-8 docs".into());
+        assert!(!parallel_work(&b, &a, now));
+        a.last_prompt = Some("fix this particular test failure".into());
+        b.last_prompt = a.last_prompt.clone();
+        assert!(parallel_work(&b, &a, now));
+        b.last_prompt_origin = Some(PromptOrigin::Peer);
+        assert!(!parallel_work(&b, &a, now));
+        b.last_prompt_origin = Some(PromptOrigin::Unknown);
+        a.state = AgentState::Idle;
+        assert!(!parallel_work(&b, &a, now));
     }
 
     fn stored_agent(

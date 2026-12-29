@@ -640,7 +640,7 @@ const TOOLS: &[Tool] = &[
         name: "get_home",
         scope: Scope::Read,
         title: "Home",
-        description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). A waiting agent (kind agent_waiting, id = its session_id) has no formal question: its answer_with says how to reach it, with send_followup when this connection may. Filter with group (a group, project or host name); page with cursor/limit. With operate access, lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
+        description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). A waiting agent (kind agent_waiting, id = its session_id) has no formal question: its answer_with says how to reach it, with send_followup when this connection may. Filter with group (a group, project or host name); page with cursor/limit. With operate access, followup_work lists this device’s recent work revisions and pending counts. Lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
         read_only: true,
         followup: false,
         schema: home_schema,
@@ -780,13 +780,19 @@ const TOOLS: &[Tool] = &[
         name: "send_followup",
         scope: Scope::Operate,
         title: "Send a follow-up",
-        description: "Use this to continue an existing session, including one that asked something in prose without a formal question: e.g. tell it to commit and open a PR. start_work only creates new sessions, and answer_decision answers only formal questions. Sends the person's message to one existing agent session (host and session_id from list_hosts, or a waiting agent's answer_with). It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. Phase waiting_on_conflict: another agent's open work holds those files; Tend retries it itself (conflict.next_retry_at) until expires_at, so do not send it again. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. State unknown means it may have reached the host and the host cannot confirm: ask the person before sending it again. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice: reuse it to retry the same message, never a new key.",
+        description: "Use this to continue an existing session, including one that asked something in prose without a formal question: e.g. tell it to commit and open a PR. start_work only creates new sessions, and answer_decision answers only formal questions. Sends the person's message to one existing agent session (host and session_id from list_hosts, or a waiting agent's answer_with). It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. Phase waiting_on_conflict: another agent's open work holds those files; Tend retries it itself (conflict.next_retry_at) until expires_at, so do not send it again. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. State unknown means it may have reached the host and the host cannot confirm: ask the person before sending it again. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice: reuse it to retry the same message, never a new key. Share work.id across devices for one task. Start revision and owner_epoch at 1. Increment revision per instruction, owner_epoch only when changing session after all earlier requests have ended.",
         read_only: false,
         followup: true,
         schema: || json!({
             "type": "object",
             "properties": {
                 "idempotency_key": { "type": "string", "format": "uuid" },
+                "work": {"type":"object", "additionalProperties":false,
+                    "required":["id","revision","owner_epoch"], "properties":{
+                        "id":{"type":"string","format":"uuid"},
+                        "revision":{"type":"integer","minimum":1,"maximum":u32::MAX},
+                        "owner_epoch":{"type":"integer","minimum":1,"maximum":u32::MAX}
+                    }},
                 "host": { "type": "string" },
                 "session_id": { "type": "string" },
                 "text": { "type": "string", "maxLength": devices::FOLLOWUP_MAX_TEXT_BYTES, "description": "What to tell the session; control sequences are removed." },
@@ -1111,6 +1117,7 @@ async fn followup(
         "host": arg(args, "host"),
         "session_id": arg(args, "session_id"),
         "text": arg(args, "text"),
+        "work": args.get("work"),
     });
     route(
         state,
@@ -1165,12 +1172,16 @@ async fn home(
     let groups = compact::group_counts(&lines);
     let counts = compact::counts(&board);
     let out = compact::paged(&lines, page, |shown| {
-        json!({
+        let mut result = json!({
             "lane": lane,
             "counts": counts,
             "groups": groups,
             "page": compact::grouped(shown),
-        })
+        });
+        if let Some(work) = board.get("followup_work") {
+            result["followup_work"] = work.clone();
+        }
+        result
     });
     (status, out)
 }

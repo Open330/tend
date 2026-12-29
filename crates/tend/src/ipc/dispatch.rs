@@ -594,6 +594,7 @@ fn route<'a>(
         | RequestBody::FleetSubscribe { .. }
         | RequestBody::AskSubscribe
         | RequestBody::CollaborationSubscribe { .. }
+        | RequestBody::DecisionSubscribe
         | RequestBody::SubscribeAgentChanges
         | RequestBody::Subscribe { .. }) => {
             unreachable!("dispatch routed stream request {body:?} as a single request")

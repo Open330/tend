@@ -182,6 +182,9 @@ pub struct AppState {
     /// The outbound relay's rows: what was proposed to external participants,
     /// what waits for the owner's approval, what went out (`external_work`).
     pub(in crate::dashboard) outbound: Arc<super::external_work::store::Store>,
+    /// Posts the outbound relay's warnings that an approval is about to
+    /// expire. `None` (the notifier is off): nothing is looked for.
+    pub(in crate::dashboard) expiry_notice: Option<crate::notify::DesktopNotice>,
     /// The remote MCP OAuth flow's short-lived state (`remote_mcp`).
     pub(in crate::dashboard) remote_mcp: Arc<super::remote_mcp::RemoteMcp>,
     /// The daemon stores Home's board reads besides agents and decisions.
@@ -240,6 +243,9 @@ pub struct DashboardRuntimeConfig {
     /// when it stops: the address tendd names on `hello` when nothing more
     /// specific is configured.
     pub bound_link: Option<crate::dashboard_link::DashboardLink>,
+    /// Where warnings about expiring external approvals go
+    /// ([`crate::notify::desktop_notice`]); `None` gives none.
+    pub expiry_notice: Option<crate::notify::DesktopNotice>,
 }
 
 impl AppState {
@@ -273,6 +279,7 @@ impl AppState {
             devices: super::devices::Devices::memory(),
             external: super::external::External::memory(),
             outbound: Arc::new(super::external_work::store::Store::memory()),
+            expiry_notice: None,
             remote_mcp: Arc::default(),
             home_sources: crate::home_board::HomeSources::default(),
             task_launcher: None,
@@ -748,6 +755,7 @@ pub async fn serve(
     // The outbound relay keeps its rows beside the participant store, under
     // the same rule: durable only with a dashboard token.
     state.outbound = super::external_work::open_store(config.token.is_some())?;
+    state.expiry_notice = runtime.expiry_notice;
     state.push = super::push::Push::start(config.push.as_ref());
     // Everything that can fail goes before the sender starts, and the
     // sender stops when `pusher` drops: on shutdown, on an error from
