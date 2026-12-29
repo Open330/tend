@@ -207,8 +207,7 @@ fn render(_app: &str, t: &Transition) -> (String, String) {
     // pushed), fall back to last prompt for context.
     let detail = t
         .agent
-        .last_notification
-        .as_deref()
+        .current_notice()
         .or(t.agent.last_prompt.as_deref())
         .unwrap_or("");
     let detail = truncate(detail, BODY_TRUNCATE);

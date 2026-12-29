@@ -554,6 +554,44 @@ fn claude_permission_notice_never_answers_or_fails() {
     );
 }
 
+/// A question of a Claude that Tend started is a question: the deciding
+/// hook returns at once without an answer, the row says what is asked, and
+/// Claude's own later notice does not replace it.
+#[test]
+fn a_question_is_never_a_permission_card() {
+    let d = Daemon::spawn();
+    let payload = br#"{"session_id":"sess-asks","cwd":"/tmp","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","notification_type":"permission_prompt","message":"Claude needs your permission","tool_input":{"questions":[{"question":"Keep the old column?"}]}}"#;
+    let started = std::time::Instant::now();
+    for event in [
+        "pre_tool_use",
+        "permission_request",
+        "permission_notice",
+        "notification",
+    ] {
+        let mut hook = d
+            .cli()
+            .args(["hook", "claude", "--event", event])
+            .env("TMUX_PANE", "%97")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tend hook");
+        hook.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let out = hook.wait_with_output().expect("hook exit");
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let out = d.cli().args(["agents", "--json"]).output().expect("agents");
+        let agents = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            agents.contains("Claude asks: Keep the old column?")
+                && agents.contains("waiting_choice"),
+            "after {event}:\n{agents}"
+        );
+    }
+    // A card would have held the hook for its whole wait.
+    assert!(started.elapsed() < tend::provider_approval::WAIT);
+}
+
 /// End-to-end test for the disk-backed prompt history pipeline:
 ///
 /// 1. Spawn daemon with an isolated history file under a tempdir.

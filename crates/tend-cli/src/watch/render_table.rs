@@ -506,7 +506,7 @@ fn resolve_var(
             "activity" => relative_time(a.last_activity_at, now),
             "last_prompt" => a.last_prompt.clone().unwrap_or_else(|| "—".into()),
             "last_response" => a.last_response.clone().unwrap_or_else(|| "—".into()),
-            "last_notification" => a.last_notification.clone().unwrap_or_else(|| "—".into()),
+            "last_notification" => a.current_notice().unwrap_or("—").to_owned(),
             "cwd" => a.cwd.clone().unwrap_or_else(|| "—".into()),
             "workload" => workload_detail_string(a),
             "rate_limit" => limits_string(a, now),

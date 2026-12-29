@@ -97,6 +97,15 @@ fn reason(agent: &Agent) -> Option<&'static str> {
         {
             Some("approval_required")
         }
+        AgentState::WaitingChoice
+            if agent.kind == AgentKind::ClaudeCode
+                && agent
+                    .last_notification
+                    .as_deref()
+                    .is_some_and(crate::adapters::claude::is_question) =>
+        {
+            Some("input_required")
+        }
         AgentState::WaitingInput if agent.last_notification.is_some() => Some("input_required"),
         _ => None,
     }
@@ -993,6 +1002,10 @@ mod tests {
             assert!(!queue.items.iter().any(|item| matches!(item,
                 PendingItem::AgentWaiting(entry) if entry.session_id == id.session_id)));
         }
+    }
+
+    #[tokio::test]
+    async fn an_open_question_holds_the_request_as_input_and_an_open_dialog_as_approval() {
         // A card that outlived its hook leaves OPEN_AGENT on the row (and
         // Claude's own dialog open): still an approval.
         let mut expired = actor("%9", "expired").await.1;
@@ -1000,6 +1013,19 @@ mod tests {
         expired.state = AgentState::WaitingChoice;
         expired.last_notification = Some(crate::provider_approval::OPEN_AGENT.into());
         assert_eq!(reason(&expired), Some("approval_required"));
+        // A question Claude asks holds the request too, as input.
+        expired.last_notification = Some("Claude asks: Which database?".into());
+        assert_eq!(reason(&expired), Some("input_required"));
+        expired.last_notification = Some("waiting on AskUserQuestion".into());
+        assert_eq!(reason(&expired), Some("input_required"));
+        expired.last_notification = Some("Claude asks: Which database?".into());
+        // A rule written for what an agent reports never reads its words.
+        assert_eq!(
+            crate::automation::AutomationSubject::from_agent(&expired)
+                .last_notification
+                .as_deref(),
+            Some("waiting on AskUserQuestion")
+        );
     }
 
     #[tokio::test]

@@ -121,7 +121,8 @@ export function paneRows(fleet, attention = null) {
               lastInput: agent.last_input || null,
               background: agent.background || null,
               recap: agent.recap || "",
-              lastNotification: agent.last_notification || "",
+              // An answered question outlives its wait; say only what holds now.
+              lastNotification: ["working", "idle", "stopped"].includes(agent.state) ? "" : agent.last_notification || "",
               lastPrompt: agent.last_prompt || "",
               subagents: Array.isArray(agent.subagents) ? agent.subagents.length : 0,
               processes: Number(agent.workload?.process_count) || 0,

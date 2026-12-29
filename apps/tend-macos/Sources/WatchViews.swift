@@ -581,7 +581,7 @@ func watchPaneActivity(_ pane: TendWatchPane) -> String? {
 /// One line on what an agent last did.
 func agentActivity(_ agent: TendAgent) -> String? {
     let text = agent.recap?.nonEmpty
-        ?? agent.lastNotification?.nonEmpty
+        ?? agent.currentNotice?.nonEmpty
         ?? agent.lastResponse?.nonEmpty
     return text.map { firstReadableLine($0) }
 }
@@ -970,7 +970,7 @@ struct FleetPaneInspector: View {
     }
 
     private func latestActivity(_ agent: TendAgent) -> (title: String, systemImage: String, source: String)? {
-        if let notice = agent.lastNotification?.nonEmpty,
+        if let notice = agent.currentNotice?.nonEmpty,
            notice != agent.recap,
            notice != agent.lastResponse {
             return (String(localized: "Latest notice"), "bell", notice)
@@ -1009,7 +1009,7 @@ struct FleetPaneInspector: View {
         guard let agent = item.agent else { return item.pane.currentPath.nonEmpty }
         return agent.lastResponse?.nonEmpty
             ?? agent.recap?.nonEmpty
-            ?? agent.lastNotification?.nonEmpty
+            ?? agent.currentNotice?.nonEmpty
             ?? agent.lastPrompt?.nonEmpty.map(humanReadablePrompt)
     }
 

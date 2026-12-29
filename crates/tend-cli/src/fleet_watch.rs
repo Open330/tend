@@ -4019,7 +4019,7 @@ fn agent_summary(agent: &tend::Agent) -> String {
         agent
             .summary_text()
             .or(agent.last_prompt.as_deref())
-            .or(agent.last_notification.as_deref())
+            .or(agent.current_notice())
             .unwrap_or("-"),
     )
     .replace('\n', " ")
