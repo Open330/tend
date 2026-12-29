@@ -815,6 +815,13 @@ pub struct PaneInfo {
     /// backends that do not say, and for pane rows from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_started_at: Option<i64>,
+    /// tmux's `#{pane_dead}` ([`parse_pane_dead`]): `Some(true)` when the
+    /// pane's process exited and the pane stays only because
+    /// `remain-on-exit` keeps it, so no agent can be running there.
+    /// `None` (a backend that does not report it, an older host) is no
+    /// evidence either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead: Option<bool>,
 }
 
 /// The short display name for a tmux socket path: its file basename
@@ -883,7 +890,7 @@ pub struct ClientInfo {
 /// `tmux -F` format string for `list-panes`. Tab-separated columns parsed
 /// in `parse_pane_lines`. Kept `pub(crate)` so [`scanner`] can reuse it.
 pub(crate) const PANE_FMT: &str =
-    "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_tty}\t#{pane_current_command}\t#{pane_title}\t#{pane_pid}\t#{pane_current_path}\t#{session_id}\t#{window_id}\t#{window_name}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}\t#{@tend_agent_alias}\t#{session_group}\t#{@tend_worker_launch}\t#{@tend_input_readiness}\t#{start_time}";
+    "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_tty}\t#{pane_current_command}\t#{pane_title}\t#{pane_pid}\t#{pane_current_path}\t#{session_id}\t#{window_id}\t#{window_name}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}\t#{@tend_agent_alias}\t#{session_group}\t#{@tend_worker_launch}\t#{@tend_input_readiness}\t#{start_time}\t#{pane_dead}";
 
 pub(crate) const SESSION_FMT: &str =
     "#{session_id}\t#{session_name}\t#{session_attached}\t#{session_group}";
@@ -945,6 +952,7 @@ pub(crate) fn parse_pane_lines_for_socket(stdout: &str, socket: Option<&str>) ->
             agent_alias: non_empty(cols.get(31)),
             session_group: non_empty(cols.get(32)),
             server_started_at: non_empty(cols.get(35)).and_then(|at| at.parse().ok()),
+            dead: cols.get(36).and_then(|value| parse_pane_dead(value)),
         });
     }
     panes
@@ -1688,6 +1696,33 @@ mod tests {
     }
 
     #[test]
+    fn the_pane_dead_column_is_read_and_unknown_is_no_evidence() {
+        let line = |dead: Option<&str>| {
+            let mut cols: Vec<String> = PANE_FMT
+                .split('\t')
+                .enumerate()
+                .map(|(index, field)| match field {
+                    "#{pane_id}" => "%7".to_string(),
+                    "#{pane_dead}" => dead.unwrap_or_default().to_string(),
+                    _ => format!("c{index}"),
+                })
+                .collect();
+            if dead.is_none() {
+                // A host whose format predates the column.
+                cols.pop();
+            }
+            cols.join("\t")
+        };
+        assert_eq!(parse_pane_lines(&line(Some("1")))[0].dead, Some(true));
+        assert_eq!(parse_pane_lines(&line(Some("0")))[0].dead, Some(false));
+        assert_eq!(parse_pane_lines(&line(Some("")))[0].dead, None);
+        assert_eq!(parse_pane_lines(&line(None))[0].dead, None);
+        // Extra columns a scan appends after the format are not misread.
+        let scanned = format!("{}\t4242\t1700000000", line(Some("1")));
+        assert_eq!(parse_pane_lines(&scanned)[0].dead, Some(true));
+    }
+
+    #[test]
     fn an_ungrouped_session_reports_no_group() {
         // tmux emits an empty field, not a missing one, for a session in no
         // group — and a row from an older `PANE_FMT` has no field at all.
@@ -1991,6 +2026,7 @@ mod tests {
     #[test]
     fn an_unaliased_pane_serializes_without_the_new_keys() {
         let pane = PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,

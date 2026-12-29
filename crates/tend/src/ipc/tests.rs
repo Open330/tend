@@ -391,6 +391,7 @@ async fn recovery_states_are_optional_on_the_wire() {
 
 fn collaboration_test_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
     PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,

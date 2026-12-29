@@ -30,8 +30,9 @@
 //!   to have changed since the session was bound there.
 //! - **E4, agent exited**: exactly what `stop_rows_without_agent_process`
 //!   requires for the pane (a complete host, a recognized agent kind, the
-//!   inactivity floor, no agent process in the workload, a shell in the
-//!   foreground), on the incarnation the session was bound on.
+//!   inactivity floor, and either the multiplexer reporting the pane dead
+//!   or no agent process in the workload with a shell in the foreground),
+//!   on the incarnation the session was bound on.
 //!
 //! Everything else, `binding_unavailable`, a rate limit, a failed or
 //! partial scan, is **unknown**.
@@ -132,7 +133,7 @@ pub enum GoneCause {
     Ended,
     /// E2: another session started in its pane.
     Replaced,
-    /// E4: its pane runs a shell and no agent.
+    /// E4: its pane runs a shell and no agent, or the pane is dead.
     AgentExited,
     /// E3: its pane is gone.
     PaneGone,
@@ -824,8 +825,9 @@ fn scan_evidence(
     ((on_bound || (present && holders.is_empty()))
         && unique
         && quiet
-        && entry.agent_process == Some(false)
-        && crate::shell::is_shell_program(&entry.foreground))
+        && (entry.dead == Some(true)
+            || (entry.agent_process == Some(false)
+                && crate::shell::is_shell_program(&entry.foreground))))
     .then_some(GoneCause::AgentExited)
 }
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
+- `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
+
+## [0.10.99] - 2026-12-30
+
 ### Added
 - Paired devices and external apps can continue one task across agents. A follow-up may carry a `work` id with a revision and an owner number, and Tend refuses one that is out of date or that would hand the work to another agent before the last one ended. Home lists the work a device sent.
 - When you give two agents in one folder the same prompt or the same issue key within ten minutes, the later one is told that another agent is already working on it. Your prompt is not blocked.

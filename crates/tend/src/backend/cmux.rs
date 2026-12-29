@@ -199,6 +199,7 @@ fn current_pane_info_from(
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| "cmux".into());
     Some(PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,

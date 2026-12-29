@@ -919,6 +919,7 @@ mod tests {
 
     pub(super) fn pane(pane_id: &str, command: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,
