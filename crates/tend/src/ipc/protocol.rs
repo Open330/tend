@@ -1619,6 +1619,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::WORKER_SPAWN_RELEASE_CAPABILITY,
     collaboration::EXACT_SESSION_CAPABILITY,
     collaboration::INBOX_LIMIT_CAPABILITY,
+    collaboration::REQUEST_IDS_CAPABILITY,
     "collaboration_overview_v1",
     "collaboration_expire_v1",
     collaboration::COLLABORATION_HEALTH_CAPABILITY,

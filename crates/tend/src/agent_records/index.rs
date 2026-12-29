@@ -366,7 +366,9 @@ pub(super) fn index_file(
             } else {
                 format!("{}\n{normalized}", event.text)
             };
-            let metadata = serde_json::to_string(&event).map_err(|e| e.to_string())?;
+            // The text column already holds the displayed text as its prefix;
+            // metadata records only its length instead of a second copy.
+            let metadata = super::stored_metadata(&mut event)?;
             tx.execute("INSERT OR IGNORE INTO events(id,source,line,part,ts,provider,session_id,cwd,kind,call_id,text,metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![event.event_id,name,line,event.part,ts,event.provider,event.session_id,event.cwd,event.kind,event.call_id,text,metadata]).map_err(|e|e.to_string())?;
         }
     }

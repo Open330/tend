@@ -19,9 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A follow-up that its host says it never received is asked about once a day, where it was every six hours, when it names no `work`, has expired and is more than a day old. Its alert stays.
 - Home in the Mac app opens on what waits for you: a list on the left, and on the right the question you are answering, its choices as buttons and the agent's own terminal, where you can type. After an answer it shows the next one, and it stays put while you type. Working and finished agents fold under the list. Filter, hosts, review and automatic answers are in the ••• menu. The columns are still there as the Board layout, in that menu and in Settings.
 - Tend for Mac: a finished task whose result waits for your decision shows that decision first, with the agent's own options as the buttons and a line saying that Tend itself merges nothing. The menu bar and Command Center show the same number as Home, and `tend --help` names `tend go`.
+- The agent-records search cache (`agent-records-v2.sqlite`) stores each event's text once instead of twice. An existing cache is rewritten in place the first time a search opens it, without indexing your transcripts again, and then compacted.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
 ### Fixed
+- Idle Codex workers can be retired again. Codex 0.177+ keeps a `codex-code-mode-host` sidecar for each session, and Tend counted it as work the agent had started, so `tend workers prune` kept every idle Codex worker as `active_child_work`. It is now counted as a helper, like MCP servers.
 - An agent that has ended no longer comes back as idle when tendd restarts and its tmux or rmux pane is still open.
 - An answered question no longer stays on the agent's line in `tend watch`, the Mac app's Explore, the web and iPhone while it works on or is idle. A desktop notification that an agent finished does not repeat it either.
 - `tend status`, Home and notifications show what a Claude Code with Tend's hooks asks, instead of "Claude approval required".

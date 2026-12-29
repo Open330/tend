@@ -406,11 +406,22 @@ successive reads find the same queue, but only when all of these hold:
 
 - The relay's `hello` lists both `mailbox_watch` and `fleet_decision_events_v1`.
   With the second, review changes arrive as mailbox revisions too.
-- The page is complete and holds nothing but reviews. Questions, waiting
-  agents, unanswerable items and people's assignments can change without a
-  signal, so a page with any of them stays at 10 s.
+- The page is complete, and every item is a review, an FYI without a deadline
+  or recheck time, or an eligible question (below).
 - The relay was heard from in the last 15 s. Otherwise the 10 s limit applies
   until it is heard again.
+
+A question is eligible while its asker is live: a snapshot from the last 5
+minutes shows that session, not stopped. A page with a question also has a
+cooldown. Its window grows only after every read for 60 s has found the same
+queue with every asker live. One read without that evidence restarts the 60 s.
+
+These keep the whole page at 10 s, because they can change without a signal:
+waiting agents, unanswerable items, people's assignments, a question or FYI with
+a deadline or recheck time, and questions from tendd itself or an external participant. So
+does a host too old to say whether an item is a question or an FYI. On a busy
+host, agent transitions and snapshot changes often end reuse before the window
+can grow.
 
 Any sign of change listed above still ends reuse at once and starts the window
 over at 10 s. No version has to match: a relay adds `fleet_decision_events_v1`
@@ -422,6 +433,14 @@ The relay passes the `if_unchanged` token on to its own daemon, which still
 reads the queue fresh under the operator's scope and leaves it out of the IPC
 reply only when its token is exactly the one sent. A daemon without this
 answers in full, and the relay compares the token itself.
+
+Within that read, the daemon keeps the longest recent page of open reviews in
+memory. While its review database is unchanged, that page answers every limit
+up to its own, or any limit if it holds all open reviews. So polls at limits
+100 and 500 do not decode the same reviews twice. Any write to the database
+drops the page, and a page over 8 MiB is not kept. Only reviews are reused this
+way; the rest of the queue is still read each time.
+
 A relay's `decision_queue` read also sends an optional `relay` hint, which the
 daemon records only as `decision_relay: true` on that read's audit line. The
 CLI declares it itself and nothing verifies it: it grants nothing, is not

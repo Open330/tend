@@ -550,7 +550,7 @@ requested, the request was claimed, or a queued request was created), and
 | claim/queued | any | `tend msg list --scope all --request-id` |
 | claim/queued | `interrupted` | by recovery state (below); a `tend msg retire` preview (`--execute` retires) only where the guidance is `retire_preview` |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
-| queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
+| queued | `recipient_*`, `quiet_notice` | read-only work with no recorded delivery: `tend msg expire --request-id … --dry-run` preview; otherwise inspect or confirm only (see `--plan` below) |
 | queued | `worker_launch_closed` | `tend workers`, then by recovery state (below); never expire or resend |
 | claim/queued | `binding_unavailable` | `tend status --all` for the recipient, then by recovery state (below); never retire, expire or resend blindly |
 
@@ -628,17 +628,37 @@ The three recovery categories split further by recovery state (most
 actionable first: `open`, `answered`, `closed`, `unverified`, `unlinked`) and
 then by guidance, shown as `[recovery STATE]` (JSON `recovery_state`,
 `recovery_guidance`), so one batch never mixes rows a preview suits with rows
-it does not. Only a `retire_preview` batch carries a `preview:`, a loop of
-`tend msg retire` previews that change nothing without `--execute`; an
-`inspect_hold` batch inspects with `tend msg hold`. No batch accepts, returns,
-withdraws, declines, answers, expires, resends or deletes anything; queued
-expiry stays a per-row `--dry-run` preview. A not-tracked session is shown as
+it does not. A `retire_preview` batch carries a `preview:` of `tend msg retire`,
+which changes nothing without `--execute`; an `inspect_hold` batch inspects with
+`tend msg hold`. No batch accepts, returns, withdraws, declines, answers,
+expires, resends or deletes anything. A not-tracked session is shown as
 something to confirm, not as proof it ended. With `+`, the batches cover only
 the rows read.
 
+Request batches also split by how far the request got, from recorded evidence
+only (`reached:`, JSON `delivery`):
+
+| `delivery` | Evidence | Queued row with a `recipient_*` or `quiet_notice` signal |
+|---|---|---|
+| `may_have_run` | it was claimed | confirm with the recipient; do not expire or resend |
+| `uncertain` | a wake or offer was recorded, tend holds it as uncertain, or the recipient is external | same |
+| `not_recorded` | nothing records that it reached the recipient | read-only work: a `tend msg expire … --dry-run` `preview:`; execute work: `tend msg hold`; a held review: look for its handoff card. Neither of the last two is offered expiry. |
+
+Interrupted requests follow their recovery guidance instead. Their batches add
+`original: still claimed` or `still queued` (JSON `original_status`): a `closed`
+or `answered` recovery item does not end the original request.
+
+`parents:` (JSON `parents`) gives the status of the request each row follows:
+the original whose interruption it mirrors, else its `parent_request_id`.
+Parents not among the rows read are looked up by id in one metadata-only read
+of at most 100. Without a status, `unavailable` says `not_found` (the store no
+longer has it) or `not_read` (past the bound, or the read failed; the reason
+goes to stderr). A parent's status neither ends the row nor proves it ran, and
+never unlocks a preview.
+
 Reads are bounded: one oldest-first page of open review items and one
 metadata-only page per request section (claimed, and queued with `--queued`)
-created before the cutoff, so request bodies and full history are never
+created before the cutoff, plus the parent lookup with `--plan`, so request bodies and full history are never
 transferred. `+` after a count, or `… more: --limit N`, means more rows
 qualify. A daemon too old to page requests reports that section as unavailable
 rather than reading its whole history. The JSON `queued` key appears only with

@@ -1786,6 +1786,52 @@ async fn paged_list_omits_bodies_preserves_full_reads_and_unread_state() {
     assert_legacy_list_query_fallback(legacy, &origin, &query).await;
 }
 
+/// `hello` advertises the exact multi-id filter, and a list request over the
+/// socket applies it.
+#[tokio::test]
+async fn request_ids_filter_is_advertised_and_applied_over_ipc() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("request-ids.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "sender", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "recipient", AgentKind::ClaudeCode).await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let client = Client::new(socket);
+    let hello = client
+        .hello(std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == "collaboration_request_ids_v1"));
+
+    let origin = pane_origin("%1");
+    let room = client.collaboration_context(&origin).await.unwrap();
+    let ids = create_private_list_history(&mailbox, &room.current, &room.peers[0]).await;
+    let query = collaboration::CollaborationQuery {
+        request_ids: Some(vec![ids[0].clone(), ids[2].clone()]),
+        ..Default::default()
+    };
+    let page = client
+        .collaboration_query(
+            &origin,
+            RequestMailbox::All,
+            MailboxScope::Caller,
+            &query,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 2);
+    let found: Vec<_> = page.requests.iter().map(|request| &request.id).collect();
+    assert_eq!(found, [&ids[2], &ids[0]]);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A tmux that never lists its panes in time.
 struct SilentBackend;
 

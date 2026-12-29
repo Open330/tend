@@ -4,14 +4,22 @@
 //! Read-only. It reads the queue once at its maximum limit and asks tendd
 //! what `tend review cleanup` would close (a dry run). Age only selects and
 //! sorts: an item counts as a cleanup candidate or as unanswerable only
-//! because tendd's own rules say so, never because it is old.
+//! because tendd's own rules say so, never because it is old. Old results are
+//! also compared with each other ([`lifecycle`]), from the same read, and the
+//! requests behind them are looked up in one status-only batch
+//! ([`originals`]).
+
+mod lifecycle;
+mod originals;
 
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use tend::collaboration::fyi::Attention;
 use tend::collaboration::system_asks::{SystemAskCleanup, SYSTEM_ASK_CLEANUP_CAPABILITY};
+use tend::collaboration::RequestStatus;
 use tend::decision_queue::{operator_origin, PendingItem, PendingQueue, MAX_QUEUE_LIMIT};
 use tend::ipc::Client;
 use time::OffsetDateTime;
@@ -183,6 +191,14 @@ struct Report {
     older: usize,
     buckets: Vec<Bucket>,
     groups: Vec<Group>,
+    /// How the old results relate. Absent from the queue hint, which does
+    /// not compare them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<lifecycle::Lifecycle>,
+    /// Where the requests behind old results stand. Absent when no old result
+    /// was filed against a request, and from the queue hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    originals: Option<originals::Originals>,
 }
 
 fn buckets(days: u16) -> Vec<Bucket> {
@@ -276,6 +292,31 @@ fn classify(
         older,
         buckets,
         groups: groups.into_values().collect(),
+        lifecycle: None,
+        originals: None,
+    }
+}
+
+/// Add where the requests behind old results stand. `fetch` is asked at most
+/// once, and not at all when no old result was filed against a request.
+async fn add_originals<F>(
+    report: &mut Report,
+    queue: &PendingQueue,
+    fetch: impl FnOnce(Vec<String>) -> F,
+) where
+    F: Future<Output = Result<BTreeMap<String, RequestStatus>, String>>,
+{
+    let linked = originals::linked(queue, report.days, report.generated_at);
+    if linked.is_empty() {
+        return;
+    }
+    let asked = originals::to_ask(&linked);
+    let outcomes = fetch(asked.clone()).await;
+    report.originals = Some(originals::classify(linked, &asked, outcomes.as_ref().ok()));
+    if let Err(why) = outcomes {
+        report
+            .unavailable
+            .push(format!("original request status: {why}"));
     }
 }
 
@@ -308,9 +349,14 @@ pub(super) async fn run(client: &Client, args: AgeingArgs) -> Result<()> {
     let cleanup = preview_cleanup(client).await;
     let now = OffsetDateTime::now_utc();
     let mut report = classify(&queue, cleanup.as_ref().ok(), args.days, now);
+    report.lifecycle = Some(lifecycle::classify(&queue, args.days, now));
     if let Err(why) = cleanup {
         report.unavailable.push(format!("cleanup preview: {why}"));
     }
+    add_originals(&mut report, &queue, |ids| async move {
+        super::backlog::request_outcomes(client, &ids).await
+    })
+    .await;
     if args.json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -390,6 +436,12 @@ fn render(report: &Report) -> String {
         );
         let _ = writeln!(out, "    next: {}", clean(&group.next.join("  ·  ")));
         let _ = writeln!(out, "    then: {}", group.then);
+    }
+    if let Some(lifecycle) = &report.lifecycle {
+        out.push_str(&lifecycle::render(lifecycle));
+    }
+    if let Some(originals) = &report.originals {
+        out.push_str(&originals::render(originals));
     }
     if report.truncated {
         let _ = writeln!(
@@ -652,6 +704,73 @@ mod tests {
         for text in [json.to_string(), out] {
             assert!(!text.contains("private question text"), "{text}");
         }
+    }
+
+    #[test]
+    fn lifecycle_only_adds_to_the_report_and_never_to_the_hint() {
+        let queue = mixed();
+        let mut report = classify(&queue, None, 7, NOW);
+        let before = serde_json::to_value(&report).unwrap();
+        assert!(before.get("lifecycle").is_none());
+        let hint = render_hint(&report);
+
+        report.lifecycle = Some(lifecycle::classify(&queue, 7, NOW));
+        assert_eq!(render_hint(&report), hint);
+        assert!(render(&report).contains("old results compared (1): "));
+        let mut after = serde_json::to_value(&report).unwrap();
+        let added = after.as_object_mut().unwrap().remove("lifecycle").unwrap();
+        assert_eq!(added["no_evidence_ids"], serde_json::json!(["rv_1"]));
+        assert_eq!(after, before, "every existing field is unchanged");
+        assert!(parses("tend review history"));
+        assert!(parses("tend review withdraw rv_1"));
+    }
+
+    #[tokio::test]
+    async fn originals_are_asked_only_for_old_request_results_and_change_nothing_else() {
+        let mut queue = mixed();
+        let mut report = classify(&queue, None, 7, NOW);
+        // Being asked at all would show up as an unavailable source.
+        let refuse = |_| async { Err("closed".to_owned()) };
+        add_originals(&mut report, &queue, refuse).await;
+        assert!(report.originals.is_none() && report.unavailable.is_empty());
+
+        let review = serde_json::from_value(serde_json::json!({
+            "id": "rv_2", "generation": 1, "summary": "private result text",
+            "target": {"kind": "request", "request_id": "rq_origin"},
+            "requested_at": "2026-12-10T12:00:00Z", "requested_by": {"kind": "agent"},
+        }))
+        .unwrap();
+        queue.items.push(PendingItem::Review(Box::new(review)));
+        let mut report = classify(&queue, None, 7, NOW);
+        let before = serde_json::to_value(&report).unwrap();
+        assert!(before.get("originals").is_none());
+        let hint = render_hint(&report);
+        add_originals(&mut report, &queue, |ids| async move {
+            assert_eq!(ids, ["rq_origin"]);
+            Ok(BTreeMap::from([(
+                "rq_origin".to_owned(),
+                RequestStatus::Completed,
+            )]))
+        })
+        .await;
+        assert_eq!(render_hint(&report), hint);
+        let out = render(&report);
+        assert!(
+            out.contains("terminal, completed (1): rv_2 (request rq_origin)"),
+            "{out}"
+        );
+        let mut after = serde_json::to_value(&report).unwrap();
+        let added = after.as_object_mut().unwrap().remove("originals").unwrap();
+        assert_eq!(after, before, "a finished request settles no result");
+        for text in [added.to_string(), out] {
+            assert!(!text.contains("private"), "{text}");
+        }
+
+        let mut report = classify(&queue, None, 7, NOW);
+        add_originals(&mut report, &queue, refuse).await;
+        let out = render(&report);
+        assert!(out.contains("not checked: status unavailable (1): rv_2"));
+        assert!(out.contains("unavailable: original request status: closed"));
     }
 
     #[test]

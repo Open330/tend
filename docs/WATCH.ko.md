@@ -464,7 +464,7 @@ tend review backlog --json
 | claim/queued | 모두 | `tend msg list --scope all --request-id` |
 | claim/queued | `interrupted` | recovery 상태에 따름(아래); `tend msg retire` 미리보기(`--execute`로 retire)는 guidance가 `retire_preview`일 때만 |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all`로 pane 확인 |
-| queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` 미리보기 |
+| queued | `recipient_*`, `quiet_notice` | 전달 기록이 없는 읽기 전용 작업이면 `tend msg expire --request-id … --dry-run` 미리보기, 아니면 조회·확인만(아래 `--plan` 참고) |
 | queued | `worker_launch_closed` | `tend workers`, 그다음 recovery 상태에 따름(아래); expire·재전송 금지 |
 | claim/queued | `binding_unavailable` | 수신자를 `tend status --all`로 찾고, 그다음 recovery 상태에 따름(아래); 무작정 retire·expire·재전송 금지 |
 
@@ -537,15 +537,35 @@ id, 그 id 전부를 보는 `inspect:` 명령 하나, 항목별로 할 일을 �
 상태(실행할 일이 분명한 순: `open`, `answered`, `closed`, `unverified`, `unlinked`)와
 guidance로 나뉘어 `[recovery STATE]`로 표시되므로(JSON `recovery_state`,
 `recovery_guidance`), 미리보기가 맞는 줄과 맞지 않는 줄이 한 묶음에 섞이지 않습니다.
-`preview:`는 `retire_preview` 묶음에만 붙으며, `--execute` 없이는 아무것도 바꾸지
-않는 `tend msg retire` 미리보기 반복문입니다. `inspect_hold` 묶음은 `tend msg hold`로
-조회합니다. 어떤 묶음도 accept, return, withdraw, decline, 답, expire, 재전송, 삭제를
-하지 않습니다. queued expire는 줄마다의 `--dry-run` 미리보기로만 남습니다. 추적되지
+`retire_preview` 묶음에는 `--execute` 없이는 아무것도 바꾸지 않는 `tend msg retire`
+`preview:`가 붙고, `inspect_hold` 묶음은 `tend msg hold`로 조회합니다. 어떤 묶음도
+accept, return, withdraw, decline, 답, expire, 재전송, 삭제를 하지 않습니다. 추적되지
 않는 세션은 끝났다는 증거가 아니라 확인할 대상으로만 표시합니다. `+`가 붙으면
 묶음은 읽은 줄만 다룹니다.
 
+요청 묶음은 요청이 어디까지 갔는지로도 나뉩니다. 기록된 증거만 봅니다(`reached:`,
+JSON `delivery`).
+
+| `delivery` | 증거 | `recipient_*`나 `quiet_notice` 신호가 있는 queued 줄 |
+|---|---|---|
+| `may_have_run` | claim됨 | 수신자에게 확인. expire·재전송 금지 |
+| `uncertain` | wake나 offer가 기록됨, tend가 불확실한 상태로 붙잡아 둠, 또는 external 수신자 | 위와 같음 |
+| `not_recorded` | 수신자에게 닿았다는 기록이 없음 | 읽기 전용 작업은 `tend msg expire … --dry-run` `preview:`, execute 작업은 `tend msg hold`, 수락을 기다리는 review는 handoff 카드 확인. 뒤의 둘에는 expire를 제시하지 않음 |
+
+중단된 요청은 대신 recovery guidance를 따릅니다. 그 묶음에는 `original: still claimed`
+또는 `still queued`(JSON `original_status`)가 붙습니다. recovery 항목이 `closed`나
+`answered`여도 원 요청이 끝난 것은 아닙니다.
+
+`parents:`(JSON `parents`)는 각 줄이 뒤따르는 요청의 상태입니다. 그 줄이 비추는 중단의
+원 요청이 우선이고, 없으면 `parent_request_id`입니다. 읽은 줄에 없는 부모는 id로 최대
+100개까지 metadata만 한 번에 조회합니다. 상태가 없으면 `unavailable`이 이유를
+알려 줍니다. `not_found`는 저장소에 더 이상 없다는 뜻이고, `not_read`는 한도를 넘었거나
+읽기에 실패했다는 뜻입니다(실패 이유는 stderr에 출력). 부모의 상태는 그 줄을 끝내지도,
+실행됐음을 증명하지도 않으며, 미리보기를 열어 주지도 않습니다.
+
 읽기는 제한됩니다. 열린 review 항목은 오래된 순 한 페이지, 요청은 섹션마다(claim,
-그리고 `--queued`면 queued) cutoff 이전에 생성된 것만 metadata 한 페이지로 읽으므로
+그리고 `--queued`면 queued) cutoff 이전에 생성된 것만 metadata 한 페이지로 읽고,
+`--plan`이면 부모 조회가 한 번 더해질 수 있습니다. 따라서
 요청 본문과 전체 이력은 오가지 않습니다. 개수 뒤 `+`나 `… more: --limit N`은 더
 있다는 뜻입니다. 요청을 페이지로 읽지 못하는 오래된 daemon이면 전체 이력을 읽지
 않고 그 섹션을 unavailable로 표시합니다. JSON의 `queued` 키는 `--queued`일 때만

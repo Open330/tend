@@ -208,7 +208,12 @@ fn kind_guard(
             steps.push("tend workers   (inspect the closed launch and its pane)".into());
             "delivery is uncertain: do not expire or resend".to_owned()
         }
-        RecoveryKind::Other => "do not resend".to_owned(),
+        RecoveryKind::Other => match super::diagnosis::delivery(request) {
+            super::Delivery::NotRecorded => {
+                "no delivery is recorded, but it is still queued: do not resend".to_owned()
+            }
+            delivery => delivery.why().to_owned(),
+        },
     }
 }
 
