@@ -1124,12 +1124,15 @@ pub fn carries_hooks(agent: AgentProgram, options: &[String]) -> bool {
 
 /// Give a Claude the person starts through Tend its hooks for this session
 /// only, when its settings do not have them: its questions and result reach
-/// Your turn, and `~/.claude/settings.json` stays as it was.
+/// Your turn, and `~/.claude/settings.json` stays as it was. `cards`: a
+/// managed task, whose permission dialogs can be answered from a card; its
+/// hook goes in the same file, as Claude takes one `--settings`.
 fn configure_session_hooks(
     agent: AgentProgram,
     purpose: tend::collaboration::LaunchPurpose,
     options: &mut Vec<String>,
     installed: bool,
+    cards: bool,
     directory: Option<&Path>,
 ) {
     if purpose != tend::collaboration::LaunchPurpose::Primary
@@ -1141,7 +1144,7 @@ fn configure_session_hooks(
     let Some(directory) = directory else {
         return;
     };
-    match write_session_hooks(directory) {
+    match write_session_hooks(directory, cards) {
         // The value is one argument: the flag must not take the next one.
         Ok(path) => {
             options.splice(
@@ -1155,10 +1158,18 @@ fn configure_session_hooks(
     }
 }
 
-/// The settings file those sessions share, rewritten only when it differs.
-fn write_session_hooks(directory: &Path) -> std::io::Result<PathBuf> {
-    let path = directory.join("claude-session-hooks.json");
-    let mut text = serde_json::to_string_pretty(&tend::adapters::claude::session_hook_settings())?;
+/// The settings file such sessions share, rewritten only when it differs.
+fn write_session_hooks(directory: &Path, cards: bool) -> std::io::Result<PathBuf> {
+    let mut settings = tend::adapters::claude::session_hook_settings();
+    let mut name = "claude-session-hooks.json";
+    if cards {
+        name = "claude-task-hooks.json";
+        if let Some(hooks) = settings["hooks"]["PermissionRequest"].as_array_mut() {
+            hooks.push(permission_card_hook());
+        }
+    }
+    let path = directory.join(name);
+    let mut text = serde_json::to_string_pretty(&settings)?;
     text.push('\n');
     if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
         return Ok(path);
@@ -1705,15 +1716,20 @@ fn start_once(
 ) -> Result<Attempt> {
     refuse_leased_queue_work(&request)?;
     configure_worker_inbound(request.agent, request.purpose, &mut request.options);
+    let cards = request.work.is_some() && !request.bypass_permissions;
+    let own_settings = has_settings_option(&request.options);
     configure_session_hooks(
         request.agent,
         request.purpose,
         &mut request.options,
         claude_hooks_installed(routed.as_ref()),
+        cards,
         tend::paths::data_dir()
             .map(|root| root.join("tend"))
             .as_deref(),
     );
+    // Given just now, with the card's hook in it.
+    let has_cards = !own_settings && has_settings_option(&request.options);
     let bootstrap = tend::paths::data_dir().map(|root| root.join("tend/agent-integration"));
     configure_worker_bootstrap_context(
         request.agent,
@@ -1747,11 +1763,7 @@ fn start_once(
         request.creator = crate::spawn_provenance::resolve_creator(&request.socket);
     }
     let archive = tend::launch_identity::archive_directory();
-    request.options = task_permission_options(
-        request.agent,
-        &request.options,
-        request.work.is_some() && !request.bypass_permissions,
-    );
+    request.options = task_permission_options(request.agent, &request.options, cards && !has_cards);
     let options_given = request.options.len();
     let expected_session = if request.agent == AgentProgram::Claude {
         claude_session_options(&mut request.options)
@@ -2349,22 +2361,23 @@ fn permission_task_launch(
     launch.on_account(routed)
 }
 
+/// Holds a managed task's permission dialog until its card is answered.
+fn permission_card_hook() -> serde_json::Value {
+    serde_json::json!({"hooks": [{
+        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
+    }]})
+}
+
 /// Give a managed Claude task its hook for this invocation only.
 fn task_permission_options(agent: AgentProgram, options: &[String], enabled: bool) -> Vec<String> {
     if agent != AgentProgram::Claude || !enabled {
         return options.to_vec();
     }
-    let existing_settings = options
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-    if existing_settings {
+    if has_settings_option(options) {
         eprintln!("tend: custom Claude settings are in use; answer in the agent if there is no permission card");
         return options.to_vec();
     }
-    let settings = serde_json::json!({"hooks": {"PermissionRequest": [{"hooks": [{
-        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
-    }]}]}});
+    let settings = serde_json::json!({"hooks": {"PermissionRequest": [permission_card_hook()]}});
     let mut args = vec!["--settings".into(), settings.to_string()];
     args.extend_from_slice(options);
     args
@@ -3273,6 +3286,7 @@ mod tests {
                 purpose,
                 &mut options,
                 installed,
+                false,
                 Some(dir.path()),
             );
             options
@@ -3310,6 +3324,27 @@ mod tests {
             given(claude, Primary, &["--", "--settings"], false).len(),
             4
         );
+    }
+
+    #[test]
+    fn a_task_started_without_setup_keeps_its_permission_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = vec!["--".to_owned()];
+        super::configure_session_hooks(
+            super::AgentProgram::Claude,
+            tend::collaboration::LaunchPurpose::Primary,
+            &mut options,
+            false,
+            true,
+            Some(dir.path()),
+        );
+        assert_eq!(options.iter().filter(|arg| *arg == "--settings").count(), 1);
+        let text = std::fs::read_to_string(&options[1]).unwrap();
+        assert!(super::settings_have_hooks(&text));
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let asked = settings["hooks"]["PermissionRequest"].to_string();
+        assert!(asked.contains("--event permission_notice"), "{asked}");
+        assert!(asked.contains("--event permission_request"), "{asked}");
     }
 
     #[test]
