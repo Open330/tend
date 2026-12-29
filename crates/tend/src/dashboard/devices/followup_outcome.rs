@@ -137,7 +137,8 @@ pub(in crate::dashboard) enum AlertCause {
     NoReply,
     /// Delivered, then its host lost the request.
     HostLost,
-    /// Its host never confirmed it.
+    /// Its host never confirmed it, or (with a reason) holds it for a
+    /// session that is gone and may still deliver it.
     Unconfirmed,
     /// Its host closed the request without a reply from the agent.
     Closed,
@@ -413,7 +414,7 @@ fn cause(
                 return (read == Some(true) && age >= GONE_FOR).then(|| {
                     let what = serde_json::to_value(reason).ok();
                     let what = what.and_then(|v| v.as_str().map(str::to_owned));
-                    (AlertCause::Failed, what)
+                    (AlertCause::Unconfirmed, what)
                 });
             }
             let judged = match read {
@@ -511,6 +512,15 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
             .ok()
         })
         .unwrap_or_default();
+    // Not a failure: a second copy could run beside this one.
+    if alert.cause == AlertCause::Unconfirmed && alert.what.is_some() {
+        return format!(
+            "Follow-up {id} on {host} (sent {sent}) waits for its session ({what}); \
+             close it there before resending, or both may run. Answer to close.",
+            id = followup.id,
+            host = followup.host,
+        );
+    }
     let details = match alert.cause {
         _ if refused => "",
         _ if held => "See tend msg hold there; ",
@@ -806,6 +816,22 @@ mod body {
                 what != Some("revoked"),
                 "{body}"
             );
+        }
+        // Its host may still deliver it: never told to just send it again.
+        for what in ["session_ended", "session_replaced"] {
+            let waiting = super::OwnerAlert {
+                cause: super::AlertCause::Unconfirmed,
+                at: 0,
+                what: Some(what.to_owned()),
+                item: None,
+                raised_at: None,
+                tries: 0,
+                retry_at: 0,
+            };
+            let body = super::alert_body(&followup, &waiting);
+            assert!(body.len() <= 256, "{} bytes: {body}", body.len());
+            assert!(body.contains("close it there before resending"), "{body}");
+            assert!(!body.contains("failed"), "{body}");
         }
         // Held files: named, with the command that shows what holds them.
         followup.conflict = serde_json::from_value(serde_json::json!({

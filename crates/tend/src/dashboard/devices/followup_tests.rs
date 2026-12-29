@@ -2451,6 +2451,20 @@ async fn work_stays_owned_while_the_host_still_holds_an_unread_request() {
     assert_eq!(now["state"], "unknown", "{now}");
     assert_eq!(now["reason"], "session_ended", "{now}");
     assert!(now["handoff"].is_object(), "{now}");
+    // Said after ten minutes, and as something that may still arrive.
+    assert!(now["alert"].is_null(), "{now}");
+    let mut row = rig
+        .state
+        .devices
+        .followup(first["id"].as_str().unwrap())
+        .unwrap();
+    row.updated_at -= 11 * 60;
+    row.next_check_at = None;
+    rig.state.devices.put_followup(&row);
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&first["id"]).await;
+    assert_eq!(now["alert"]["cause"], "unconfirmed", "{now}");
+    assert_eq!(now["holds_work"], true, "{now}");
     let (status, refused) = send(instruction(&work, "s2", 2, 2)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(refused
@@ -2513,7 +2527,8 @@ async fn work_survives_an_older_tendd_rewriting_its_receipt() {
     let id = out["id"].as_str().unwrap().to_owned();
     // The older one drops `work`, ends the row and leaves the fence open.
     let mut row = state.devices.followup(&id).unwrap();
-    row.outcome.closed = Some(crate::collaboration::RequestStatus::Cancelled);
+    row.state = super::followup::FollowupState::Failed;
+    row.reason = Some(super::followup::Reason::HostRefused);
     let storage = state.devices.storage().unwrap().unwrap();
     storage.put_followup_as_older(&row).unwrap();
     let id = uuid::Uuid::parse_str(&work).unwrap();

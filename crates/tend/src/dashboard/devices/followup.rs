@@ -1617,7 +1617,13 @@ async fn settle(
     let now = now_unix();
     // A no-reply or unconfirmed alert is judged only right after a lookup:
     // what it would report may have changed while tendd was stopped.
-    outcome::flag(&mut after, now, read);
+    // A session first seen gone now is waited for from now on.
+    let just_gone = after.state == FollowupState::Unknown
+        && after.reason.is_some()
+        && after.reason != before.reason;
+    if !just_gone {
+        outcome::flag(&mut after, now, read);
+    }
     if &after == before {
         return after;
     }
@@ -2771,6 +2777,11 @@ async fn look(
             followup,
             "the host could not say whether it was delivered before the session ended",
         ),
+        // It was held for a session that is gone, and is not any more.
+        Lookup::Absent if followup.reason.take().is_some() => {
+            followup.replacement_session_id = None;
+            unknown(followup, "the host no longer has a record of it");
+        }
         Lookup::Absent | Lookup::Unreachable => {}
     }
     // Still unknown when its host answered past six days: the last read.
