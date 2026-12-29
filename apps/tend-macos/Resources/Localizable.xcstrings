@@ -201,6 +201,26 @@
         }
       }
     },
+    "Its choices cannot be shown as buttons here. Answer in its terminal." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택지를 여기에 단추로 보여 줄 수 없습니다. 에이전트의 터미널에서 답하세요."
+          }
+        }
+      }
+    },
+    "Nothing under this filter" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 필터에 해당하는 것이 없습니다"
+          }
+        }
+      }
+    },
     "Pick an answer" : {
       "localizations" : {
         "ko" : {
@@ -2141,12 +2161,12 @@
         }
       }
     },
-    "Explore: Open Watch" : {
+    "Explore: Open" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "탐색: 모니터링 열기"
+            "value" : "탐색: 열기"
           }
         }
       }
@@ -2461,12 +2481,12 @@
         }
       }
     },
-    "Open Watch" : {
+    "Open Explore" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "모니터링 열기"
+            "value" : "탐색 열기"
           }
         }
       }

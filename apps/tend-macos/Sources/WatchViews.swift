@@ -26,8 +26,10 @@ struct WatchLivePanePanel: View {
         pane.host.local || pane.host.mode == "control"
     }
 
+    /// The choices are buttons above, so typing is the second way to answer.
     private var offersChoice: Bool {
-        !screenUnread && pane.hosted.map { FleetScreenQuestion.isChoice($0, screenLine: screenLine) } == true
+        guard !screenUnread, let hosted = pane.hosted, FleetScreenQuestion.waits(hosted.agent) else { return false }
+        return screenLine != nil || (hosted.host.local && FleetChoicePanel<EmptyView>.providerWait(hosted))
     }
 
     var body: some View {
@@ -161,7 +163,7 @@ struct WatchTreeSelection: Equatable {
     let followedPane: TendWatchPaneIdentity?
 
     /// The followed pane path is only meaningful while the active editor
-    /// follows that pane: the Live Watch tool or the pane's own editor.
+    /// follows that pane: the Explore tool or the pane's own editor.
     var showsFollowedPath: Bool {
         switch editor {
         case .watch: true
@@ -890,7 +892,7 @@ struct FleetPaneInspector: View {
     /// Under a waiting agent's question, only what it said besides it.
     private var hasOverview: Bool {
         guard let agent = pane.agent, FleetScreenQuestion.waits(agent) else { return true }
-        return agent.recap?.nonEmpty != nil || agent.lastResponse?.nonEmpty != nil
+        return agent.recap?.nonEmpty != nil || agent.lastResponse?.nonEmpty != nil || agent.lastPrompt?.nonEmpty != nil
     }
 
     @ViewBuilder

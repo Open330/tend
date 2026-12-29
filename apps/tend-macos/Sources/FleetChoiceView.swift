@@ -221,6 +221,12 @@ struct FleetChoicePanel<Fallback: View>: View {
                     }
                 }
             }
+            if dialog == nil, !loading, error == nil {
+                Text("Its choices cannot be shown as buttons here. Answer in its terminal.")
+                    .font(TendType.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if sending {
                 ProgressView().controlSize(.small)
             } else if let error {

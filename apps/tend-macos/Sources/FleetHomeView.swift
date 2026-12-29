@@ -811,7 +811,13 @@ struct FleetHomeView: View {
                     + olderFYI.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
                 reviewed: reviewedCount
             ) {
-                FleetEmptyBoard(model: model, showSessions: queueIsShown)
+                FleetEmptyBoard(
+                    model: model, showSessions: queueIsShown,
+                    clearFilter: hostFilter == nil && projectFilter == nil ? nil : {
+                        hostFilter = nil
+                        projectFilter = nil
+                    }
+                )
             } else if cardLayout == .focus {
                 focusHome(
                     works: works, decisions: decisions, numbers: numbers,
@@ -1622,8 +1628,9 @@ private struct FleetWorkInspector: View {
                         finish: finishRow
                     )
                     if decidesFirst { now }
-                    // One stage is the agent listed right below.
-                    if work.stages.count > 1 {
+                    // One stage is the agent listed right below, unless that
+                    // agent has not started.
+                    if work.stages.count > 1 || work.stages.count > work.agents.count {
                         section("Stages") {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(work.stages.enumerated()), id: \.offset) { index, stage in
@@ -1990,21 +1997,35 @@ private struct FleetHostsPopover: View {
 struct FleetEmptyBoard: View {
     @ObservedObject var model: AppModel
     let showSessions: Bool
+    /// Set while a filter is on: other hosts or projects may have agents.
+    var clearFilter: (() -> Void)?
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TendSpace.xl) {
-                VStack(alignment: .leading, spacing: TendSpace.s) {
-                    Text("Nothing here yet")
-                        .font(TendType.page)
-                    Text("Run Claude Code or Codex in a terminal session and it appears here by itself. There is nothing to connect. Or start your first agent here:")
-                        .font(TendType.body)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Start task") { model.presentStartTask() }
-                        .buttonStyle(.tendPrimary)
-                        .disabled(!model.isConnected || model.isStartingWork)
+                if let clearFilter {
+                    VStack(alignment: .leading, spacing: TendSpace.s) {
+                        Text("Nothing under this filter")
+                            .font(TendType.page)
+                        Text("Clear the filter to see every host and project.")
+                            .font(TendType.body)
+                            .foregroundStyle(.secondary)
+                        Button("Clear Filters", action: clearFilter)
+                            .buttonStyle(.tendPrimary)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: TendSpace.s) {
+                        Text("Nothing here yet")
+                            .font(TendType.page)
+                        Text("Run Claude Code or Codex in a terminal session and it appears here by itself. There is nothing to connect. Or start your first agent here:")
+                            .font(TendType.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Start task") { model.presentStartTask() }
+                            .buttonStyle(.tendPrimary)
+                            .disabled(!model.isConnected || model.isStartingWork)
+                    }
                 }
                 if showSessions { FleetExistingSessions(model: model) }
                 HStack(spacing: TendSpace.l) {

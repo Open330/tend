@@ -726,7 +726,10 @@ private struct FleetReviewDigest: View {
                 if let summary {
                     MarkdownContent(source: summary, selectable: true, font: TendType.body)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let summaryError {
+                }
+                // Also over an earlier summary: a new one that failed must
+                // not look like the old one was made again.
+                if let summaryError {
                     Text(summaryError)
                         .font(TendType.meta)
                         .foregroundStyle(.red)

@@ -50,7 +50,7 @@ enum TendPaletteCommand: String, CaseIterable, Identifiable {
         switch self {
         case .startWork: String(localized: "Start task")
         case .workCommandCenter: String(localized: "Work: Open Command Center")
-        case .liveWatch: String(localized: "Explore: Open Watch")
+        case .liveWatch: String(localized: "Explore: Open")
         case .ask: String(localized: "Ask: Open global Ask")
         case .newShell: String(localized: "Shell: New native shell")
         case .showWork: String(localized: "View: Show Home")

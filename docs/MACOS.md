@@ -25,7 +25,7 @@ and do not control the Mac app.
 - lists tend-owned native PTY sessions;
 - starts a shell without tmux;
 - starts or converges configured `tend work up` pipelines from a native form;
-- presents a native Live Watch hierarchy across registered hosts;
+- presents a native Explore hierarchy across registered hosts;
 - attaches a libghostty surface to an existing session;
 - sends input, resize, and attach state over the owner-only Unix socket;
 - reconnects terminal output by byte offset;
@@ -198,7 +198,7 @@ agent…** opens the canonical interactive `tend work init` wizard in a native
 Shell tab for a custom setup. An older bundled CLI without `work options`
 falls back to the free-text fields.
 
-**Live Watch** is the native replacement for the common `tend watch` operator
+**Explore** is the native replacement for the common `tend watch` operator
 loop. It nests **Host → Session → Window → Pane**, labels windows with their
 logical Work identity when one exists, orders the local host first, and keeps
 each host's stable laptop/server badge visible. A one-window session expands
@@ -227,7 +227,7 @@ names the patch Accept bound by its short digest and result generation.
 
 Shells and monitored panes are workspace modules. They participate in
 preview/pin tabs and can be detached into independent macOS windows. Attaching
-from Live Watch runs the bundled `tend fleet attach` inside a tendd-owned PTY
+from Explore runs the bundled `tend fleet attach` inside a tendd-owned PTY
 and reuses the bottom Live Pane instead of navigating away. **Open in Shell**
 remains available when a dedicated Shell tab is useful. A tmux detach returns
 the bottom panel to its read-only preview; in a dedicated Shell tab, the same
@@ -760,7 +760,7 @@ be revealed in Finder or opened in their default application.
 **⌘W** closes the focused tab, including when a terminal, text view or web
 preview has keyboard focus. It keeps an empty workbench open. **⇧⌘W** closes the
 window, **⇧⌘T** reopens the last closed tab, and **⌃Tab / ⌃⇧Tab** move between
-tabs. Live Watch uses **⌃⌘W** so it does not conflict with Close Window.
+tabs. Explore uses **⌃⌘W** so it does not conflict with Close Window.
 
 ## Agent actions and account switching
 

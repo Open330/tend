@@ -121,7 +121,7 @@ struct TendMenuBarContent: View {
                     Menu {
                         Button("Start task") { model.presentStartTask(); present() }
                             .disabled(!model.isConnected || model.isStartingWork)
-                        Button("Open Watch") { model.select(.watch); present() }
+                        Button("Open Explore") { model.select(.watch); present() }
                         Button("New Shell") { model.createShell(); dismiss() }
                             .disabled(!model.isConnected || model.isCreatingSession)
                         if #available(macOS 14.0, *) {

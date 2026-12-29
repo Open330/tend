@@ -324,7 +324,7 @@ struct TendSidebar: View {
                     Button {
                         model.select(.watch)
                     } label: {
-                        Label("Open Watch", systemImage: "rectangle.on.rectangle")
+                        Label("Open Explore", systemImage: "rectangle.on.rectangle")
                     }
                     Button {
                         model.presentHostRegistration()

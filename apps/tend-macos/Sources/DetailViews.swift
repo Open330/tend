@@ -205,8 +205,12 @@ private struct WorkParticipantCard: View {
             ?? participant.agent.kind.replacingOccurrences(of: "_", with: " ")
     }
 
+    /// What a waiting agent asks comes before what it said earlier.
     private var summary: String? {
-        participant.agent.lastResponse
+        if FleetScreenQuestion.waits(participant.agent) {
+            return FleetBoard.question(for: participant.agent, now: Date())
+        }
+        return participant.agent.lastResponse
             ?? participant.agent.recap
             ?? participant.agent.aiTitle
             ?? participant.shownNotice
@@ -1416,7 +1420,7 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Open Watch") { model.select(.watch) }
+                Button("Open Explore") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }
                     .buttonStyle(.tendSecondary)
