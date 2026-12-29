@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.99] - 2026-12-30
+
 ### Added
 - Paired devices and external apps can continue one task across agents. A follow-up may carry a `work` id with a revision and an owner number, and Tend refuses one that is out of date or that would hand the work to another agent before the last one ended. Home lists the work a device sent.
 - When you give two agents in one folder the same prompt or the same issue key within ten minutes, the later one is told that another agent is already working on it. Your prompt is not blocked.
