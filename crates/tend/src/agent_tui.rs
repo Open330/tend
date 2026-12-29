@@ -1203,24 +1203,24 @@ fn in_menu(lines: &[&str], at: usize) -> bool {
     };
     let row = |line: &&&str| line.starts_with("  ") && !line.trim().is_empty();
     let beside = |line: &&str| match (own, answer_row(line)) {
-        (Some(own), Some(Some(n))) => own.abs_diff(n) == 1,
-        (None, Some(None)) => true,
-        _ => false,
+        (0, other) => other == Some(0),
+        (_, None | Some(0)) => false,
+        (own, Some(n)) => own.abs_diff(n) == 1,
     };
     lines[..at].iter().rev().take_while(row).any(beside)
         || lines[at + 1..].iter().take_while(row).any(beside)
 }
 
-/// The number of an answer row, `Some(None)` for a "Yes" or "No" without one,
-/// or `None` for a line that is no answer.
-fn answer_row(text: &str) -> Option<Option<u32>> {
+/// The number of an answer row, 0 for a "Yes" or "No" without one, or `None`
+/// for a line that is no answer.
+fn answer_row(text: &str) -> Option<u32> {
     let text = text.trim_start();
     let word = text.split(|c: char| !c.is_alphanumeric()).next();
     if matches!(word, Some("Yes" | "No")) {
-        return Some(None);
+        return Some(0);
     }
     let (number, _) = text.split_once('.')?;
-    number.parse().ok().map(Some)
+    number.parse().ok()
 }
 
 /// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
@@ -1315,7 +1315,7 @@ mod tests {
         let lines: Vec<&str> = screen.lines().collect();
         let numbered = |line: &str| {
             let text = line.trim_start().trim_start_matches(mark);
-            matches!(answer_row(text), Some(Some(_)))
+            answer_row(text).is_some_and(|n| n > 0)
         };
         let Some(from) = lines
             .iter()
