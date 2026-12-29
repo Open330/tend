@@ -26,10 +26,10 @@ struct WatchLivePanePanel: View {
         pane.host.local || pane.host.mode == "control"
     }
 
-    /// The choices are buttons above, so typing is the second way to answer.
+    /// The choices read off the screen are buttons above, so typing is the
+    /// second way to answer.
     private var offersChoice: Bool {
-        guard !screenUnread, let hosted = pane.hosted, FleetScreenQuestion.waits(hosted.agent) else { return false }
-        return screenLine != nil || (hosted.host.local && FleetChoicePanel<EmptyView>.providerWait(hosted))
+        !screenUnread && screenLine != nil && pane.agent.map(FleetScreenQuestion.waits) == true
     }
 
     var body: some View {

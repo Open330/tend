@@ -208,7 +208,8 @@ private struct WorkParticipantCard: View {
     /// What a waiting agent asks comes before what it said earlier.
     private var summary: String? {
         if FleetScreenQuestion.waits(participant.agent) {
-            return FleetBoard.question(for: participant.agent, now: Date())
+            return FleetScreenQuestions.known(participant)
+                ?? FleetBoard.question(for: participant.agent, now: Date())
         }
         return participant.agent.lastResponse
             ?? participant.agent.recap
