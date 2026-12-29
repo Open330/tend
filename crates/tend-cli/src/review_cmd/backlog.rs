@@ -17,10 +17,15 @@
 //! Each interrupted original carries its shared recovery state
 //! ([`recovery`]), projected by the daemon on the same metadata page; a
 //! linked original the page carries no state for stays `unverified`.
+//!
+//! `--plan` also says how far each batch got ([`diagnosis`]) and looks up a
+//! bounded number of parent statuses, again without bodies.
 
+mod diagnosis;
 mod recovery;
 
 use anyhow::Result;
+use diagnosis::{Delivery, ParentOutcome, Step};
 use recovery::{Actions, Recovery};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
@@ -205,6 +210,9 @@ pub(super) struct ClaimRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
     pub next: Vec<String>,
+    /// The request this one follows; shown only on the plan.
+    #[serde(skip)]
+    parent: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -224,6 +232,14 @@ pub(super) struct QueuedRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
     pub next: Vec<String>,
+    /// The request this one follows; shown only on the plan.
+    #[serde(skip)]
+    parent: Option<String>,
+    #[serde(skip)]
+    delivery: Delivery,
+    /// The step a stuck, uninterrupted row gets; the plan batches by it.
+    #[serde(skip)]
+    step: Option<Step>,
 }
 
 #[derive(Debug, Serialize)]
@@ -262,6 +278,16 @@ pub(super) struct Batch {
     /// splits further by it, so a preview never covers an unsuitable row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_guidance: Option<RecoveryGuidance>,
+    /// On a recovery batch, the originals' own status: a closed or answered
+    /// recovery item never means the original ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_status: Option<RequestStatus>,
+    /// How far every request of the batch got; absent for reviews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+    /// How the requests these follow stand, for rows that follow one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<ParentOutcome>,
     pub reason: &'static str,
     pub ids: Vec<String>,
     pub inspect: String,
@@ -401,15 +427,31 @@ fn each(ids: &[String], command: &str) -> String {
     format!("for id in {}; do {command}; done", words.join(" "))
 }
 
-/// One row as the plan sees it: id, signals, recovery state and guidance.
-type PlanRow<'a> = (
-    &'a str,
-    &'a [&'static str],
-    Option<RecoveryState>,
-    Option<RecoveryGuidance>,
-);
+/// One row as the plan sees it; reviews carry only an id and signals.
+struct PlanRow<'a> {
+    id: &'a str,
+    signals: &'a [&'static str],
+    recovery: Option<&'a Recovery>,
+    status: Option<RequestStatus>,
+    delivery: Option<Delivery>,
+    step: Option<&'a Step>,
+}
 
-type Group = (Option<RecoveryState>, Option<RecoveryGuidance>, Vec<String>);
+/// What the rows of one batch share, in the order batches appear.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GroupKey<'a> {
+    index: usize,
+    state: u8,
+    guidance: u8,
+    delivery: Option<Delivery>,
+    step: Option<&'a Step>,
+}
+
+struct Group<'a> {
+    recovery: Option<&'a Recovery>,
+    status: Option<RequestStatus>,
+    ids: Vec<String>,
+}
 
 fn batches(
     section: &'static str,
@@ -420,38 +462,57 @@ fn batches(
     // A recovery category splits by state, most actionable state first,
     // then by guidance, so one batch never mixes rows a retire preview
     // suits with rows it does not (an execute request, a wake in flight).
-    let mut grouped: BTreeMap<(usize, u8, u8), Group> = BTreeMap::new();
-    for (id, signals, state, guidance) in rows {
-        let index = batch_of(table, signals);
+    // Every category splits by delivery and step for the same reason.
+    let mut grouped: BTreeMap<GroupKey<'_>, Group<'_>> = BTreeMap::new();
+    for row in rows {
+        let index = batch_of(table, row.signals);
         let is_recovery =
             [WORKER_LAUNCH_CLOSED, BINDING_UNAVAILABLE, INTERRUPTED].contains(&table[index].0);
-        let state = state.filter(|_| is_recovery);
-        let guidance = guidance.filter(|_| is_recovery);
-        let rank = state.map_or(u8::MAX, recovery::rank);
-        let guidance_rank = guidance.map_or(u8::MAX, recovery::guidance_rank);
+        let recovery = row.recovery.filter(|_| is_recovery);
+        let key = GroupKey {
+            index,
+            state: recovery.map_or(u8::MAX, |r| recovery::rank(r.state)),
+            guidance: recovery.map_or(u8::MAX, |r| recovery::guidance_rank(r.guidance)),
+            delivery: row.delivery,
+            step: row.step,
+        };
         grouped
-            .entry((index, rank, guidance_rank))
-            .or_insert_with(|| (state, guidance, Vec::new()))
-            .2
-            .push((*id).to_owned());
+            .entry(key)
+            .or_insert_with(|| Group {
+                recovery,
+                status: row.status.filter(|_| recovery.is_some()),
+                ids: Vec::new(),
+            })
+            .ids
+            .push(row.id.to_owned());
     }
     grouped
         .into_iter()
-        .map(|((index, _, _), (state, guidance, ids))| {
-            let (category, reason, manual) = table[index];
-            let (inspect, preview) = match guidance {
-                Some(RecoveryGuidance::RetirePreview) => (inspect, Some(RETIRE_PREVIEW)),
-                Some(RecoveryGuidance::InspectHold) => (HOLD_INSPECT, None),
+        .map(|(key, group)| {
+            let (category, reason, manual) = table[key.index];
+            let ids = group.ids;
+            let state = group.recovery.map(|r| r.state);
+            let guidance = group.recovery.map(|r| r.guidance);
+            let (inspect, preview) = match (guidance, key.step) {
+                (Some(RecoveryGuidance::RetirePreview), _) => {
+                    (inspect, Some(RETIRE_PREVIEW.to_owned()))
+                }
+                (Some(RecoveryGuidance::InspectHold), _) => (HOLD_INSPECT, None),
+                (None, Some(step)) => (step.inspect(), step.preview()),
                 _ => (inspect, None),
             };
+            let manual = key.step.map_or(manual, Step::manual);
             Batch {
                 section,
                 category,
                 recovery_state: state,
                 recovery_guidance: guidance,
+                original_status: group.status,
+                delivery: key.delivery,
+                parents: Vec::new(),
                 reason,
                 inspect: each(&ids, inspect),
-                preview: preview.map(|command| each(&ids, command)),
+                preview: preview.map(|command| each(&ids, &command)),
                 manual: recovery::manual(state, guidance, manual),
                 ids,
             }
@@ -469,6 +530,8 @@ const RETIRE_PREVIEW: &str = "tend msg retire \"$id\" --reason TEXT --evidence T
 /// `--execute`) is offered only for a batch whose every row the shared
 /// policy guides to [`RecoveryGuidance::RetirePreview`]: never an open,
 /// unverified or unlinked recovery, an execute request or a wake in flight.
+/// An expiry dry run is offered only for read-only rows that no record says
+/// were delivered ([`Step::Expire`]).
 pub(super) fn plan(
     reviews: &Section<ReviewRow>,
     claims: &Section<ClaimRow>,
@@ -477,12 +540,26 @@ pub(super) fn plan(
     let review_rows: Vec<PlanRow<'_>> = reviews
         .items
         .iter()
-        .map(|row| (row.id.as_str(), row.signals.as_slice(), None, None))
+        .map(|row| PlanRow {
+            id: &row.id,
+            signals: &row.signals,
+            recovery: None,
+            status: None,
+            delivery: None,
+            step: None,
+        })
         .collect();
     let claim_rows: Vec<PlanRow<'_>> = claims
         .items
         .iter()
-        .map(|row| plan_row(&row.id, &row.signals, row.recovery.as_ref()))
+        .map(|row| PlanRow {
+            id: &row.id,
+            signals: &row.signals,
+            recovery: row.recovery.as_ref(),
+            status: Some(RequestStatus::Claimed),
+            delivery: Some(Delivery::MayHaveRun),
+            step: None,
+        })
         .collect();
     let mut plan = batches(
         "reviews",
@@ -495,24 +572,18 @@ pub(super) fn plan(
         let rows: Vec<PlanRow<'_>> = queued
             .items
             .iter()
-            .map(|row| plan_row(&row.id, &row.signals, row.recovery.as_ref()))
+            .map(|row| PlanRow {
+                id: &row.id,
+                signals: &row.signals,
+                recovery: row.recovery.as_ref(),
+                status: Some(RequestStatus::Queued),
+                delivery: Some(row.delivery),
+                step: row.step.as_ref(),
+            })
             .collect();
         plan.extend(batches("queued", QUEUED_BATCHES, &rows, MSG_INSPECT));
     }
     plan
-}
-
-fn plan_row<'a>(
-    id: &'a str,
-    signals: &'a [&'static str],
-    recovery: Option<&Recovery>,
-) -> PlanRow<'a> {
-    (
-        id,
-        signals,
-        recovery.map(|recovery| recovery.state),
-        recovery.map(|recovery| recovery.guidance),
-    )
 }
 
 /// What one call reads, after defaults: an explicit `--older-than` or
@@ -726,12 +797,16 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
     };
     let older_than_secs = scope.older_than.whole_seconds();
     let (claims, queued) = request_sections(client, &scope, now, cutoff, live.as_ref()).await;
+    let mut planned = args.plan.then(|| plan(&reviews, &claims, queued.as_ref()));
+    if let Some(batches) = &mut planned {
+        diagnosis::attach_parents(client, batches, &claims, queued.as_ref()).await;
+    }
     let backlog = Backlog {
         older_than_secs,
         cutoff,
         liveness_checked: live.is_some(),
         critical: scope.critical,
-        plan: args.plan.then(|| plan(&reviews, &claims, queued.as_ref())),
+        plan: planned,
         reviews,
         claims,
         queued,
@@ -856,12 +931,20 @@ async fn read_page(
         cursor,
         ..CollaborationQuery::default()
     };
+    read_query(client, &query).await
+}
+
+/// One body-free page of `query` over every mailbox.
+async fn read_query(
+    client: &Client,
+    query: &CollaborationQuery,
+) -> Result<(CollaborationPage, Actions), String> {
     let result = client
         .collaboration_query_result(
             &tend::decision_queue::operator_origin(),
             RequestMailbox::All,
             MailboxScope::All,
-            &query,
+            query,
             0,
             CollaborationReadView::Metadata,
             false,
@@ -1031,6 +1114,7 @@ fn claim_row(
         signals,
         recovery,
         next,
+        parent: diagnosis::parent_of(request),
     }
 }
 
@@ -1072,6 +1156,8 @@ fn queued_row(
     }
     let recovery = recovery::of(request, actions);
     let id = &request.id;
+    let delivery = diagnosis::delivery(request);
+    let mut step = None;
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
     if let Some(recovery) = &recovery {
         // A held P0's wake may have been read: expiry would call it
@@ -1080,15 +1166,13 @@ fn queued_row(
         next.extend(recovery::steps(request, recovery));
     } else {
         let hint = recipient_hint(&signals, &request.to.pane);
-        // Expiry is only suggested where delivery looks unlikely; a live
+        // Expiry is only suggested where no delivery is recorded; a live
         // recipient's ordinary queue drains at its next turn boundary.
         if hint.is_some() || quiet {
+            let chosen = Step::choose(request, delivery, older_than_secs, quiet);
             next.extend(hint);
-            next.push(format!(
-                "tend msg expire --older-than {older_than_secs}s --request-id {id}{} --dry-run   \
-                 (preview; without --dry-run expires)",
-                if quiet { " --quiet-only" } else { "" }
-            ));
+            next.push(chosen.line(id));
+            step = Some(chosen);
         }
     }
     QueuedRow {
@@ -1102,6 +1186,9 @@ fn queued_row(
         signals,
         recovery,
         next,
+        parent: diagnosis::parent_of(request),
+        delivery,
+        step,
     }
 }
 
@@ -1337,14 +1424,57 @@ fn render_plan(out: &mut String, backlog: &Backlog) {
         let _ = writeln!(out, "    ids:     {}", ids.join(" "));
         let _ = writeln!(out, "    inspect: {}", clean(&batch.inspect));
         if let Some(preview) = &batch.preview {
+            let acts = if preview.contains(" --dry-run") {
+                "without --dry-run it would act"
+            } else {
+                "--execute would act"
+            };
             let _ = writeln!(
                 out,
-                "    preview: {}   (previews only; --execute would act)",
+                "    preview: {}   (previews only; {acts})",
                 clean(preview)
             );
         }
+        render_diagnosis(out, batch);
         let _ = writeln!(out, "    then:    {}", batch.manual);
     }
+}
+
+/// How far a request batch got, and what its originals and parents say.
+fn render_diagnosis(out: &mut String, batch: &Batch) {
+    if let Some(delivery) = batch.delivery {
+        let _ = writeln!(out, "    reached: {}", delivery.why());
+    }
+    if let Some(status) = batch.original_status {
+        let _ = writeln!(
+            out,
+            "    original: still {}; its recovery item's state does not end it",
+            diagnosis::status_name(status)
+        );
+    }
+    if batch.parents.is_empty() {
+        return;
+    }
+    let parents: Vec<String> = batch
+        .parents
+        .iter()
+        .map(|parent| {
+            format!(
+                "{} follows {} ({})",
+                clean(&parent.request_id),
+                clean(&parent.parent_request_id),
+                parent.status.map_or_else(
+                    || parent.unavailable.unwrap_or("unknown").to_owned(),
+                    diagnosis::status_name
+                )
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "    parents: {}   (a parent's outcome neither ends a request nor proves it ran)",
+        parents.join("; ")
+    );
 }
 
 fn request_line(
@@ -2039,8 +2169,13 @@ mod tests {
         assert!(plan[0].preview.is_none());
         assert!(plan[0].manual.starts_with("do not expire or resend"));
         assert!(plan[0].manual.contains(RECOVERY_QUEUE));
+        // Only the row nothing was ever delivered for gets an expiry dry run.
+        assert_eq!(
+            plan[1].preview.as_deref(),
+            Some("tend msg expire --older-than 86400s --request-id req_waiting_reg --dry-run")
+        );
+        assert!(plan[2].preview.is_none());
         for batch in &plan {
-            assert!(batch.preview.is_none(), "{batch:?}");
             assert!(!batch.inspect.contains("expire"), "{batch:?}");
         }
         assert_closed_launch_rendered(section, plan, now);
