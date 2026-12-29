@@ -5,7 +5,10 @@ Run on the hub with gh and ssh available. Extra arguments are OpenSSH aliases
 for hosts registered on another hub. No host is updated or restarted.
 """
 from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
 import argparse
+import tempfile
 import concurrent.futures
 import json
 import re
@@ -79,6 +82,7 @@ def check(host, expected, audit=False):
         "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=8", "--", host,
     ]
+    live = None
     try:
         cli = run(*prefix, "tend", "--version").split()
         daemon = run(*prefix, "tendd", "--version").split()
@@ -92,10 +96,10 @@ def check(host, expected, audit=False):
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         ok, summary = False, f"unverified ({exc})"
     attention = False
-    if audit and ok:
+    if audit and isinstance(live, dict) and live.get("running") is True:
         complete, attention, details = audit_host(prefix)
         summary += "  " + details
-        ok = complete
+        ok = ok and complete
     label = "CHECK" if not ok else ("REVIEW" if attention else "OK")
     return ok, f"{host or 'local'}  {label}  {summary}"
 
@@ -105,24 +109,49 @@ def main():
     parser.add_argument("extra", nargs="*", help="additional OpenSSH aliases")
     parser.add_argument("--audit", action="store_true",
                         help="also preview stale holds, orphans, idle workers and IPC traffic")
+    parser.add_argument("--save", type=Path, help="atomically replace this summary after the scan")
     args = parser.parse_args()
-    tag = run("gh", "release", "view", "-R", "Open330/tend", "--json",
-              "tagName", "--jq", ".tagName")
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-        raise ValueError("unexpected stable release tag")
-    inventory = json.loads(run("tend", "fleet", "host", "list", "--json"))
-    if not isinstance(inventory, list) or not any(h.get("local") for h in inventory):
-        raise ValueError("incomplete Fleet inventory")
-    aliases = {h["ssh_target"] for h in inventory if not h["local"]}
-    aliases.update(args.extra)
+    try:
+        tag = run("gh", "release", "view", "-R", "Open330/tend", "--json",
+                  "tagName", "--jq", ".tagName")
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            raise ValueError("unexpected stable release tag")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        # The host audit still works during a release service outage.
+        tag = None
+    inventory_ok = False
+    aliases = set(args.extra)
+    try:
+        inventory = json.loads(run("tend", "fleet", "host", "list", "--json"))
+        if isinstance(inventory, list):
+            inventory_ok = any(h.get("local") is True for h in inventory)
+            for host in inventory:
+                if host.get("local") is False and isinstance(host.get("ssh_target"), str):
+                    aliases.add(host["ssh_target"])
+                elif host.get("local") is not True:
+                    inventory_ok = False
+    except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        inventory_ok = False
     if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", h) for h in aliases):
         raise ValueError("expected OpenSSH aliases")
-    print(f"Published release {tag}")
+    expected = tag[1:] if tag else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        checks = list(pool.map(lambda host: check(host, tag[1:], args.audit), [None, *sorted(aliases)]))
-    for _, summary in checks:
-        print(summary)
-    return 0 if all(ok for ok, _ in checks) else 1
+        checks = list(pool.map(lambda host: check(host, expected, args.audit), [None, *sorted(aliases)]))
+    lines = [f"Published release {tag or 'unverified'}"]
+    if not inventory_ok:
+        lines.append("Fleet inventory  CHECK  unverified")
+    lines.extend(summary for _, summary in checks)
+    print(*lines, sep="\n")
+    if args.save:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        tmp = tempfile.NamedTemporaryFile(mode="w", dir=args.save.parent, delete=False)
+        try:
+            with tmp:
+                print(stamp, *lines, sep="\n", file=tmp)
+            Path(tmp.name).replace(args.save)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return 0 if inventory_ok and all(ok for ok, _ in checks) else 1
 
 
 if __name__ == "__main__":

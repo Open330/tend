@@ -329,6 +329,7 @@ to the first instruction.
   mismatch or incomplete data and exits nonzero. On that host inspect
   `tend msg hold --older-than 1m`, `tend msg close-orphans` and
   `tend workers prune`. These commands do not release holds or stop workers.
+  Use `--save PATH` to atomically replace a private, timestamped report in an existing directory. If release or inventory lookup fails, the scan reports CHECK and still checks reachable hosts. Pass required SSH aliases explicitly to cover inventory outages.
 
 ## Turning it on
 
