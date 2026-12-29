@@ -47,7 +47,7 @@ pub(super) fn delivery(request: &CollaborationRequest) -> Delivery {
         || request.notified_at.is_some()
         || request.wake_prompt_observed_at.is_some()
         || request.wake_retry.is_some()
-        || request.turn_offer.is_some()
+        || turn_offer_may_have_shown(request)
         // An external endpoint reads its feed; no wake is recorded for it.
         || request.to.external.is_some()
     {
@@ -57,6 +57,18 @@ pub(super) fn delivery(request: &CollaborationRequest) -> Delivery {
     }
 }
 
+/// Whether the turn-offer record says anything may have reached the
+/// recipient. The record alone does not: a `pointer_hold` is why tend typed
+/// nothing. A typed-wake or notice reservation is released when nothing was
+/// typed, so one still standing stays uncertain.
+fn turn_offer_may_have_shown(request: &CollaborationRequest) -> bool {
+    request.turn_offer.as_ref().is_some_and(|offer| {
+        offer.latest_offer_at().is_some()
+            || offer.typed_wake_at.is_some()
+            || offer.protected_notice_at.is_some()
+    })
+}
+
 /// The step for a queued row that is not interrupted but looks stuck.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Step {
@@ -64,6 +76,9 @@ pub(super) enum Step {
     Expire { older_than_secs: i64, quiet: bool },
     /// Execute work: expiry skips its reservation, so review that instead.
     Hold,
+    /// A review held for its protected recipient to accept: expiring it
+    /// would also close any handoff card still open for it.
+    Handoff,
     /// It may have been read: only confirm with the recipient.
     Confirm,
 }
@@ -79,6 +94,8 @@ impl Step {
             Self::Confirm
         } else if request.work_mode == WorkMode::Execute {
             Self::Hold
+        } else if request.review_held() {
+            Self::Handoff
         } else {
             Self::Expire {
                 older_than_secs,
@@ -105,7 +122,7 @@ impl Step {
     pub(super) fn inspect(&self) -> &'static str {
         match self {
             Self::Hold => HOLD_INSPECT,
-            Self::Expire { .. } | Self::Confirm => MSG_INSPECT,
+            Self::Expire { .. } | Self::Handoff | Self::Confirm => MSG_INSPECT,
         }
     }
 
@@ -124,6 +141,11 @@ impl Step {
                 "an execute request: confirm the recipient with tend status --all and review its \
                  reservation read-only with tend msg hold ID; do not expire or resend"
             }
+            Self::Handoff => {
+                "a review held for its recipient to accept: confirm the recipient with tend status \
+                 --all and look for an open handoff card in tend review queue --filter questions \
+                 --limit 500; do not expire or resend"
+            }
             Self::Confirm => {
                 "confirm with the recipient (tend status --all), one id at a time; do not expire \
                  or resend: it may have been read"
@@ -141,6 +163,11 @@ impl Step {
             ),
             (Self::Hold, None) => format!(
                 "tend msg hold {id}   (read-only: an execute request; do not expire or resend)"
+            ),
+            (Self::Handoff, None) => format!(
+                "{}   (read-only: {id} is held for its recipient to accept; do not expire or \
+                 resend)",
+                super::RECOVERY_QUEUE
             ),
             (_, None) => format!(
                 "tend msg list --scope all --request-id {id}   ({}; recheck, and do not expire \
@@ -349,6 +376,95 @@ mod tests {
         for (extra, expected) in cases {
             assert_eq!(delivery(&row("req", extra.clone())), expected, "{extra}");
         }
+    }
+
+    #[test]
+    fn a_turn_offer_record_counts_only_when_something_may_have_been_shown() {
+        let at = "2026-12-12T12:01:00Z";
+        let hold = serde_json::json!({"reason": "recipient_not_idle", "since": at});
+        let cases = [
+            (serde_json::json!({}), Delivery::NotRecorded),
+            (
+                serde_json::json!({"pointer_hold": hold.clone()}),
+                Delivery::NotRecorded,
+            ),
+            (
+                serde_json::json!({"pointer_hold": hold, "last_stop_offer_at": at}),
+                Delivery::Uncertain,
+            ),
+            (
+                serde_json::json!({"first_offer_at": at}),
+                Delivery::Uncertain,
+            ),
+            (
+                serde_json::json!({"last_prompt_offer_at": at}),
+                Delivery::Uncertain,
+            ),
+            // Reservations nobody released: something may have been typed.
+            (
+                serde_json::json!({"typed_wake_at": at}),
+                Delivery::Uncertain,
+            ),
+            (
+                serde_json::json!({"protected_notice_at": at}),
+                Delivery::Uncertain,
+            ),
+        ];
+        for (offer, expected) in cases {
+            let mut request = row("req", serde_json::json!({"turn_offer": offer.clone()}));
+            assert_eq!(delivery(&request), expected, "{offer}");
+            // The backlog reads metadata pages: they keep this evidence.
+            tend::collaboration::CollaborationReadView::Metadata.apply(&mut request);
+            assert_eq!(delivery(&request), expected, "metadata: {offer}");
+        }
+    }
+
+    #[test]
+    fn a_held_review_is_routed_to_its_handoff_and_never_to_expiry() {
+        let held = serde_json::json!({"route": "held"});
+        let mut request = row(
+            "req_held",
+            serde_json::json!({"protected_review": held.clone()}),
+        );
+        tend::collaboration::CollaborationReadView::Metadata.apply(&mut request);
+        let queued = section(&[
+            request,
+            row("req_lost", serde_json::json!({})),
+            row(
+                "req_seen",
+                serde_json::json!({
+                    "protected_review": held.clone(), "notified_at": "2026-12-12T12:01:00Z",
+                }),
+            ),
+            row(
+                "req_exec",
+                serde_json::json!({"protected_review": held, "work_mode": "execute"}),
+            ),
+        ]);
+        let step = |id: &str| {
+            let row = queued.items.iter().find(|r| r.id == id).unwrap();
+            row.step.clone().unwrap()
+        };
+        assert_eq!(step("req_held"), Step::Handoff);
+        assert_eq!(step("req_seen"), Step::Confirm);
+        assert_eq!(step("req_exec"), Step::Hold);
+        let row = queued.items.iter().find(|r| r.id == "req_held").unwrap();
+        let next = row.next.join("\n");
+        assert!(!next.contains("tend msg expire"), "{next}");
+        assert!(
+            next.contains(super::super::RECOVERY_QUEUE)
+                && next.contains("req_held is held for its recipient to accept"),
+            "{next}"
+        );
+
+        // It shares its signal with an expirable row, but never its batch.
+        let batches = plan(&Section::default(), &Section::default(), Some(&queued));
+        let previewed: Vec<_> = batches.iter().filter(|b| b.preview.is_some()).collect();
+        assert_eq!(previewed.len(), 1);
+        assert_eq!(previewed[0].ids, ["req_lost"]);
+        let batch = batches.iter().find(|b| b.ids == ["req_held"]).unwrap();
+        assert_eq!(batch.delivery, Some(Delivery::NotRecorded));
+        assert!(batch.manual.contains("handoff card"), "{}", batch.manual);
     }
 
     #[test]

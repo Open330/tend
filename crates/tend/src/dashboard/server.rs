@@ -1363,6 +1363,7 @@ fn collaboration_query_from_http(
             window: None,
             until,
             request_id: non_empty_collaboration_filter("id", http.id)?,
+            request_ids: None,
             search: non_empty_collaboration_filter("q", http.q)?,
             search_bodies: false,
             since,

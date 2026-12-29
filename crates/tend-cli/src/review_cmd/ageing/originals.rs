@@ -206,7 +206,7 @@ pub(super) fn render(originals: &Originals) -> String {
             "  {} ({}): {}",
             group.status.label(),
             group.count,
-            listed(&rows),
+            listed(&rows, " "),
         );
         let _ = writeln!(out, "    next: {}", super::clean(&group.next));
     }
@@ -353,5 +353,19 @@ mod tests {
         assert_eq!(failed.groups.len(), 1);
         assert_eq!(failed.groups[0].status, Status::Unavailable);
         assert_eq!(failed.groups[0].count, 4);
+    }
+
+    #[test]
+    fn rows_are_separated_by_a_space_and_cut_with_a_count() {
+        let links: Vec<Linked> = (1..=6).map(|n| link(n, &format!("rq_{n}"))).collect();
+        let asked = to_ask(&links);
+        let out = render(&classify(links, &asked, None));
+        assert!(
+            out.contains(
+                "(6): rv_1 (request rq_1) rv_2 (request rq_2) rv_3 (request rq_3) \
+                 rv_4 (request rq_4) rv_5 (request rq_5) (+1 more in --json)\n"
+            ),
+            "{out}"
+        );
     }
 }

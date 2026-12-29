@@ -38,9 +38,10 @@ enum Relation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Basis {
-    /// Same target and summary; no copy records evidence to compare.
+    /// Same target, summary and [`Recorded`] details; no copy has evidence
+    /// pointers to compare.
     TargetSummary,
-    /// Same target, summary and recorded evidence pointers.
+    /// The same, with equal evidence pointers.
     TargetSummaryEvidence,
     /// Same task alias, higher pipeline generation, filed later.
     PipelineGeneration,
@@ -49,7 +50,7 @@ enum Basis {
 impl Basis {
     fn label(self) -> &'static str {
         match self {
-            Self::TargetSummary => "same target and summary; no evidence recorded to compare",
+            Self::TargetSummary => "same target and summary; no evidence pointers to compare",
             Self::TargetSummaryEvidence => "same target, summary and evidence pointers",
             Self::PipelineGeneration => "same task and alias, later pipeline run",
         }
@@ -76,10 +77,11 @@ pub(super) struct Lifecycle {
     /// Open results that have waited long enough to be judged.
     old_results: usize,
     findings: Vec<Finding>,
-    /// Sets with the same target and summary but a different question or
-    /// different evidence; the differing ones are not called duplicates.
+    /// Sets with the same target and summary but different [`Recorded`]
+    /// details; the differing ones are not called duplicates.
     evidence_differs: usize,
-    /// Old results with no anchor, evidence or tend check on the card.
+    /// Old results with no anchor, evidence pointer or tend check on the
+    /// card. A complete filed patch is not on the card, so one may exist.
     no_evidence_ids: Vec<String>,
     /// Old results whose filed patch is incomplete.
     patch_incomplete_ids: Vec<String>,
@@ -97,21 +99,71 @@ fn normalized(summary: &str) -> Option<String> {
 }
 
 /// What the claimer pointed at. A test's output and a commit's checkout path
-/// vary between copies of one result, so they are left out.
+/// vary between copies of one result, so they are left out. A diff keeps its
+/// repo: a range such as `main..HEAD` means something else in each checkout.
 fn pointers(item: &ReviewItem) -> BTreeSet<String> {
     let evidence = item.decision.iter().flat_map(|d| &d.evidence);
     evidence
         .map(|evidence| match evidence {
             Evidence::Commit { sha, .. } => format!("commit:{sha}"),
             Evidence::PullRequest { url } => format!("pr:{url}"),
-            Evidence::Diff { range, .. } => format!("diff:{range}"),
+            Evidence::Diff { range, repo } => format!("diff:{repo:?}:{range}"),
             Evidence::Test {
-                command, passed, ..
-            } => format!("test:{passed:?}:{command}"),
+                command,
+                passed,
+                verified,
+                ..
+            } => format!("test:{passed:?}:{verified}:{command}"),
             Evidence::Path { path } => format!("path:{path}"),
         })
         .chain(item.anchor.iter().map(|anchor| format!("anchor:{anchor}")))
         .collect()
+}
+
+/// One tend check's outcome, without its output.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Check<'a> {
+    command: &'a str,
+    name: Option<&'a str>,
+    passed: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+}
+
+/// What must also match before results with one target and summary are called
+/// copies. When the checks ran is left out: it differs on every filing.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Recorded<'a> {
+    question: Option<&'a str>,
+    options: &'a [String],
+    recommendation: Option<&'a str>,
+    pointers: BTreeSet<String>,
+    /// `None` when tend ran no checks, which is not the same as passing.
+    checks: Option<(bool, Vec<Check<'a>>)>,
+    patch_incomplete: Option<&'a str>,
+}
+
+impl<'a> Recorded<'a> {
+    fn of(item: &'a ReviewItem) -> Self {
+        let decision = item.decision.as_ref();
+        Self {
+            question: decision.and_then(|d| d.needed.as_deref()),
+            options: decision.map(|d| d.options.as_slice()).unwrap_or_default(),
+            recommendation: decision.and_then(|d| d.recommendation.as_deref()),
+            pointers: pointers(item),
+            checks: item.verification.as_ref().map(|verification| {
+                let checks = verification.checks.iter().map(|check| Check {
+                    command: &check.command,
+                    name: check.name.as_deref(),
+                    passed: check.passed,
+                    exit_code: check.exit_code,
+                    timed_out: check.timed_out,
+                });
+                (verification.passed, checks.collect())
+            }),
+            patch_incomplete: item.patch_incomplete.as_deref(),
+        }
+    }
 }
 
 fn ids(items: &[&ReviewItem]) -> Vec<String> {
@@ -167,16 +219,15 @@ pub(super) fn classify(queue: &PendingQueue, days: u16, now: OffsetDateTime) -> 
     }
 }
 
-/// Copies of one result, and how many same-summary sets differ in question
-/// or evidence.
+/// Copies of one result, and how many same-summary sets differ in their
+/// [`Recorded`] details.
 fn duplicate_sets(
     open: &[&ReviewItem],
     is_old: impl Fn(&ReviewItem) -> bool,
 ) -> (Vec<Finding>, usize) {
-    type Recorded = (Option<String>, BTreeSet<String>);
-    let mut sets: BTreeMap<(String, String), BTreeMap<Recorded, Vec<&ReviewItem>>> =
+    let mut sets: BTreeMap<(String, String), BTreeMap<Recorded<'_>, Vec<&ReviewItem>>> =
         BTreeMap::new();
-    for item in open {
+    for &item in open {
         // The whole target: another pipeline run or attempt is another result.
         let (Some(summary), Ok(target)) = (
             normalized(&item.summary),
@@ -184,10 +235,9 @@ fn duplicate_sets(
         ) else {
             continue;
         };
-        let question = item.decision.as_ref().and_then(|d| d.needed.clone());
         sets.entry((target, summary))
             .or_default()
-            .entry((question, pointers(item)))
+            .entry(Recorded::of(item))
             .or_default()
             .push(item);
     }
@@ -199,18 +249,19 @@ fn duplicate_sets(
         .into_values()
         .flatten()
         .filter(|(_, copies)| copies.len() > 1 && copies.iter().any(|item| is_old(item)))
-        .map(|((_, pointers), copies)| Finding {
+        .map(|(recorded, copies)| Finding {
             relation: Relation::DuplicateCandidate,
-            basis: if pointers.is_empty() {
+            basis: if recorded.pointers.is_empty() {
                 Basis::TargetSummary
             } else {
                 Basis::TargetSummaryEvidence
             },
-            next: vec![show(&copies[0].id), show(&copies[copies.len() - 1].id)],
+            next: copies.iter().map(|item| show(&item.id)).collect(),
             ids: ids(&copies),
             newer_id: None,
-            then: "compare them; if they are one result, keep the newest and withdraw each \
-                   other: tend review withdraw ID",
+            then: "inspect every id; filing order does not say which to keep. Nothing is closed \
+                   for you: withdraw one only after confirming another covers it: \
+                   tend review withdraw ID",
         })
         .collect();
     (findings, differs)
@@ -250,26 +301,32 @@ fn later_runs(open: &[&ReviewItem], is_old: impl Fn(&ReviewItem) -> bool) -> Vec
                 })
                 .map(|(_, item)| *item)
                 .collect();
-            let oldest = followed.first()?;
+            if followed.is_empty() {
+                return None;
+            }
             Some(Finding {
                 relation: Relation::LaterRunFiled,
                 basis: Basis::PipelineGeneration,
-                next: vec![show(&oldest.id), show(&newer.id)],
+                next: std::iter::once(newer)
+                    .chain(followed.iter().copied())
+                    .map(|item| show(&item.id))
+                    .collect(),
                 ids: ids(&followed),
                 newer_id: Some(newer.id.clone()),
-                then: "review the later run first; withdraw an older result only if the later \
-                       one covers it: tend review withdraw ID",
+                then: "inspect every id, the later run first. Nothing is closed for you: withdraw \
+                       an older result only after confirming the later one covers it: \
+                       tend review withdraw ID",
             })
         })
         .collect()
 }
 
-pub(super) fn listed(ids: &[String]) -> String {
-    let mut out: Vec<String> = ids.iter().take(TEXT_IDS).map(|id| clean(id)).collect();
-    if ids.len() > TEXT_IDS {
-        out.push(format!("(+{} more in --json)", ids.len() - TEXT_IDS));
+pub(super) fn listed(entries: &[String], separator: &str) -> String {
+    let mut out: Vec<String> = entries.iter().take(TEXT_IDS).map(|e| clean(e)).collect();
+    if entries.len() > TEXT_IDS {
+        out.push(format!("(+{} more in --json)", entries.len() - TEXT_IDS));
     }
-    out.join(" ")
+    out.join(separator)
 }
 
 /// The text section; empty when no result is old enough to judge.
@@ -289,7 +346,7 @@ pub(super) fn render(lifecycle: &Lifecycle) -> String {
         },
     );
     for finding in lifecycle.findings.iter().take(TEXT_FINDINGS) {
-        let ids = listed(&finding.ids);
+        let ids = listed(&finding.ids, " ");
         let _ = match (&finding.relation, &finding.newer_id) {
             (Relation::LaterRunFiled, Some(newer)) => write!(
                 out,
@@ -300,7 +357,7 @@ pub(super) fn render(lifecycle: &Lifecycle) -> String {
             _ => write!(out, "  possible duplicates ({}): {ids}", finding.ids.len()),
         };
         let _ = writeln!(out, " [{}]", finding.basis.label());
-        let _ = writeln!(out, "    next: {}", clean(&finding.next.join("  ·  ")));
+        let _ = writeln!(out, "    next: {}", listed(&finding.next, "  ·  "));
         let _ = writeln!(out, "    then: {}", finding.then);
     }
     if lifecycle.findings.len() > TEXT_FINDINGS {
@@ -310,16 +367,20 @@ pub(super) fn render(lifecycle: &Lifecycle) -> String {
     if lifecycle.evidence_differs > 0 {
         let _ = writeln!(
             out,
-            "  same summary, different question or evidence: {} sets (not called duplicates)",
+            "  same summary, different question, evidence, checks or patch state: {} sets \
+             (differing results are not called duplicates)",
             lifecycle.evidence_differs,
         );
     }
     for (label, ids) in [
-        ("no evidence on the card", &lifecycle.no_evidence_ids),
+        (
+            "no evidence pointer or tend check on the card, filed patch not looked up",
+            &lifecycle.no_evidence_ids,
+        ),
         ("filed patch incomplete", &lifecycle.patch_incomplete_ids),
     ] {
         if !ids.is_empty() {
-            let _ = writeln!(out, "  {label} ({}): {}", ids.len(), listed(ids));
+            let _ = writeln!(out, "  {label} ({}): {}", ids.len(), listed(ids, " "));
         }
     }
     for gap in &lifecycle.not_checked {
@@ -464,6 +525,123 @@ mod tests {
         }
     }
 
+    /// Two old results alike but for what `change` does to the second.
+    fn pair(first: ReviewItem, change: impl FnOnce(&mut ReviewItem)) -> Lifecycle {
+        let mut second = first.clone();
+        second.id = "rv_2".into();
+        second.generation += 1;
+        change(&mut second);
+        judge(vec![first, second])
+    }
+
+    #[test]
+    fn a_different_decision_check_patch_state_or_diff_repo_blocks_a_match() {
+        let mut first = pointing(
+            result("rv_1", 20, 1, work(None), "done"),
+            &json!([
+                {"kind": "diff", "range": "main..HEAD", "repo": "/a"},
+                {"kind": "test", "command": "cargo test", "passed": true},
+            ]),
+        );
+        let decision = first.decision.as_mut().unwrap();
+        decision.options = vec!["merge".into(), "hold".into()];
+        decision.recommendation = Some("merge".into());
+        first.verification = serde_json::from_value(json!({
+            "passed": true, "ran_at": "2026-12-01T00:00:00Z",
+            "checks": [{"command": "just test", "passed": true, "exit_code": 0, "tail": "1s"}],
+        }))
+        .unwrap();
+        first.patch_incomplete = Some("too large".into());
+
+        let same = pair(first.clone(), |item| {
+            let verification = item.verification.as_mut().unwrap();
+            verification.ran_at += time::Duration::days(1);
+            verification.checks[0].tail = "2s".into();
+        });
+        assert_eq!(same.findings.len(), 1, "run time and output vary");
+        assert_eq!(same.evidence_differs, 0);
+
+        let changes: [(&str, fn(&mut ReviewItem)); 10] = [
+            ("options", |item| {
+                item.decision.as_mut().unwrap().options.pop();
+            }),
+            ("recommendation", |item| {
+                item.decision.as_mut().unwrap().recommendation = Some("hold".into());
+            }),
+            ("diff repo", |item| {
+                item.decision.as_mut().unwrap().evidence[0] =
+                    Evidence::parse("diff:main..HEAD", Some("/b")).unwrap();
+            }),
+            ("unknown diff repo", |item| {
+                item.decision.as_mut().unwrap().evidence[0] =
+                    Evidence::parse("diff:main..HEAD", None).unwrap();
+            }),
+            ("test run by tend", |item| {
+                if let Evidence::Test { verified, .. } =
+                    &mut item.decision.as_mut().unwrap().evidence[1]
+                {
+                    *verified = true;
+                }
+            }),
+            ("no verification", |item| item.verification = None),
+            ("verdict", |item| {
+                item.verification.as_mut().unwrap().passed = false;
+            }),
+            ("check", |item| {
+                item.verification.as_mut().unwrap().checks[0].exit_code = None;
+            }),
+            ("patch complete", |item| item.patch_incomplete = None),
+            ("patch reason", |item| {
+                item.patch_incomplete = Some("no checkout".into());
+            }),
+        ];
+        for (what, change) in changes {
+            let found = pair(first.clone(), change);
+            assert!(found.findings.is_empty(), "{what}: {found:?}");
+            assert_eq!(found.evidence_differs, 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn checked_copies_without_pointers_are_not_said_to_lack_evidence() {
+        let mut first = result("rv_1", 20, 1, work(None), "done");
+        first.verification = serde_json::from_value(json!({
+            "passed": true, "ran_at": "2026-12-01T00:00:00Z", "checks": [],
+        }))
+        .unwrap();
+        let found = pair(first, |_| ());
+        assert_eq!(found.findings[0].basis, Basis::TargetSummary);
+        assert!(found.no_evidence_ids.is_empty());
+        let out = render(&found);
+        assert!(out.contains("no evidence pointers to compare"), "{out}");
+        assert!(!out.contains("no evidence recorded"), "{out}");
+    }
+
+    #[test]
+    fn every_id_is_inspected_and_none_is_preferred_for_being_newest() {
+        let copies = judge(
+            (1..=3u64)
+                .map(|n| result(&format!("rv_{n}"), 20, n, work(None), "done"))
+                .collect(),
+        );
+        let shows = ["rv_1", "rv_2", "rv_3"].map(show);
+        assert_eq!(copies.findings[0].next, shows);
+        let out = render(&copies);
+        assert!(out.contains("inspect every id"), "{out}");
+        assert!(out.contains("Nothing is closed for you"), "{out}");
+        assert!(!out.contains("newest"), "{out}");
+        for command in shows {
+            assert!(out.contains(&command), "{out}");
+        }
+
+        let runs = judge(vec![
+            result("rv_1", 30, 1, work(Some(1)), "done"),
+            result("rv_2", 20, 2, work(Some(2)), "done"),
+            result("rv_3", 10, 3, work(Some(3)), "done"),
+        ]);
+        assert_eq!(runs.findings[0].next, ["rv_3", "rv_1", "rv_2"].map(show));
+    }
+
     #[test]
     fn only_a_later_pipeline_run_marks_older_results() {
         let found = judge(vec![
@@ -532,12 +710,25 @@ mod tests {
         assert!(partial.not_checked.contains(&PARTIAL));
         let out = render(&partial);
         assert!(
-            out.contains("no evidence on the card (1): rv_bare"),
+            out.contains("tend check on the card, filed patch not looked up (1): rv_bare"),
             "{out}"
         );
+        assert!(!out.contains("no evidence on the card"), "{out}");
         assert!(out.contains(PARTIAL), "{out}");
         assert!(!out.contains("private reason"), "{out}");
         assert_eq!(render(&judge(Vec::new())), "");
+    }
+
+    #[test]
+    fn listed_joins_with_the_given_separator_and_counts_what_it_cuts() {
+        let entries: Vec<String> = (1..=TEXT_IDS + 1).map(|n| format!("e{n}")).collect();
+        assert_eq!(listed(&[], " "), "");
+        assert_eq!(listed(&entries[..1], "  ·  "), "e1");
+        assert_eq!(listed(&entries[..TEXT_IDS], " "), "e1 e2 e3 e4 e5");
+        assert_eq!(
+            listed(&entries, "  ·  "),
+            "e1  ·  e2  ·  e3  ·  e4  ·  e5  ·  (+1 more in --json)"
+        );
     }
 
     #[test]
@@ -558,6 +749,11 @@ mod tests {
             out.contains("possible duplicates (7): rv_1 rv_2 rv_3 rv_4 rv_5 (+2 more in --json)"),
             "{out}"
         );
+        assert!(
+            out.contains("tend review show rv_5  ·  (+2 more in --json)"),
+            "{out}"
+        );
+        assert_eq!(json["findings"][0]["next"].as_array().unwrap().len(), 7);
         for text in [json.to_string(), out] {
             assert!(!text.contains("secret"), "{text}");
         }
