@@ -710,6 +710,11 @@ final class FleetDecisionDraft: ObservableObject {
     func choose(_ option: String) {
         owner?.choose(option, for: id)
     }
+
+    /// Accepting without an option: the note stays, the choice goes.
+    func clearOption() {
+        if option != nil { option = nil }
+    }
 }
 
 /// Every card's answer, with one open at a time across Home and the Review
@@ -1496,7 +1501,7 @@ struct FleetDecisionCard: View {
                     }
                 }
                 if !decision.isHumanRequest {
-                    Text("Your choice goes to the agent that asked. Tend does not merge or publish anything itself.")
+                    Text("Tend records your choice. Accepting may close this task. It does not merge or publish changes.")
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1536,7 +1541,11 @@ struct FleetDecisionCard: View {
 
     private func acceptPlainly() {
         guard case .review(let item) = decision.source else { return }
-        if item.patchIncomplete != nil { compose(.answer) } else { Task { _ = await decide(.accepted, nil) } }
+        if item.patchIncomplete != nil {
+            // An option chosen before is not part of a plain accept.
+            if sharesDraft { draft.clearOption() } else { localOption = nil }
+            if composing == nil || composerMode != .answer { compose(.answer) }
+        } else { Task { _ = await decide(.accepted, nil) } }
     }
 
     /// Accepting without one of the asker's options.

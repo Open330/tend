@@ -35,9 +35,9 @@ import Testing
         #expect(evidence.unavailableText == "The source host could not be reached.")
         let bare = try JSONDecoder().decode(TendReviewEvidence.self, from: Data(#"{"review_id":"rv_3","status":"unavailable","reason":"no_revision"}"#.utf8))
         #expect(bare.unavailableText == "no_revision")
-        // A result without code is no fault; a host out of reach is one.
-        #expect(bare.hasNoCode)
-        #expect(!evidence.hasNoCode)
+        // A result without a patch is no fault; a host out of reach is one.
+        #expect(bare.hasNoPatch)
+        #expect(!evidence.hasNoPatch)
     }
 }
 

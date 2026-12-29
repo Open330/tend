@@ -91,22 +91,22 @@
         }
       }
     },
-    "Your choice goes to the agent that asked. Tend does not merge or publish anything itself." : {
+    "Tend records your choice. Accepting may close this task. It does not merge or publish changes." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "고른 답은 물어본 에이전트에게 전해집니다. Tend가 직접 병합하거나 공개하지는 않습니다."
+            "value" : "고른 답은 Tend에 기록됩니다. 수락하면 이 작업이 닫힐 수 있습니다. 변경을 병합하거나 공개하지는 않습니다."
           }
         }
       }
     },
-    "No code changes came with this result." : {
+    "No verified patch is available." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 결과에는 코드 변경이 없습니다."
+            "value" : "확인된 패치가 없습니다."
           }
         }
       }

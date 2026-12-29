@@ -502,6 +502,7 @@ struct TaskResultSection: View {
     /// A reported result says itself whether code came with it; "its folder
     /// is not a git repository" under it answers nothing.
     private var changesAreMoot: Bool {
+        if case .unreadable = record.start { return false }
         guard !results.isEmpty, case .unavailable(let failure) = summary.phase else { return false }
         switch failure {
         case .noPath, .notRepository: return true

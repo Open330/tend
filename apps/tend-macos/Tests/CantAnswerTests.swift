@@ -448,6 +448,30 @@ private func pendingQueue(_ json: String) throws -> TendPendingQueue {
         schedule.noteRead(.remote, at: start.addingTimeInterval(10))
         #expect(schedule.due(.remote) == start.addingTimeInterval(25))
     }
+
+    @Test func theMenuBarReadsOnceWhileNothingElseDoes() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var schedule = FleetDecisionSchedule()
+        schedule.requestOnce(.local)
+        schedule.requestOnce(.remote)
+        #expect(schedule.start(at: start).reads == [.local, .remote])
+        schedule.finish(.local)
+        schedule.finish(.remote)
+        #expect(schedule.due(.local) == nil, "paused again after the one read")
+        // Opened again at once: it waits the least gap, then reads once.
+        schedule.requestOnce(.local)
+        #expect(schedule.due(.local) == start.addingTimeInterval(FleetDecisionSchedule.minimumGap))
+    }
+
+    @Test func aPlainAcceptDropsTheOptionAndKeepsTheNote() {
+        let drafts = FleetDecisionDrafts()
+        let draft = drafts.row(for: "review")
+        draft.choose("Ship it")
+        draft.update("after the demo")
+        draft.clearOption()
+        #expect(draft.option == nil)
+        #expect(draft.value == "after the demo")
+    }
 }
 
 // A question answered from here never comes back from a queue read before

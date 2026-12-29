@@ -142,6 +142,8 @@ struct TendMenuBarContent: View {
             .padding(16)
             .frame(width: 360)
             .preferredColorScheme(TendAppearance(rawValue: appearance)?.colorScheme)
+            // No window may be reading the count this shows.
+            .onAppear { model.homeBoard.refreshDecisionsOnce() }
         }
     }
 
@@ -325,7 +327,5 @@ private struct TendMenuBarTurnLine: View {
                 .buttonStyle(.plain).help("Open Home")
             }
         }
-        // Home reads this slowly while no window shows it.
-        .onAppear { model.homeBoard.requestDecisions([.local]) }
     }
 }
