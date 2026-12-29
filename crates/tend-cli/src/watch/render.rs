@@ -4,13 +4,14 @@ use super::{
     render_board_screen, render_broadcast_report_overlay, render_collab_screen,
     render_collaboration_composer, render_collaboration_mailbox, render_footer,
     render_message_skill_editor, render_preview, render_rename_overlay, render_spawn, render_swarm,
-    render_table, render_topology_inspector, render_tree_table, render_work_composer_overlay,
-    render_work_table, rows_have_active_spinner, selected_tree_target_from, skew_banner,
-    sort_label, state_age_label, state_summary_spans, tree_node_states, truncate_chars,
-    watch_theme, wrap_input_rows, AgentState, App, Block, Borders, Clear, Color, Constraint,
-    Direction, Frame, Layout, Line, Modifier, OffsetDateTime, Paragraph, PreviewMode, Rect,
-    SessionNode, Span, SpawnComposer, Spinner, Style, TopologyNodeKey, TreeTarget, WatchEventKind,
-    WatchLayout, WatchRow, WatchScreen, WatchThemeSpec, WatchView,
+    render_table, render_topology_inspector, render_tree_table, render_waiting,
+    render_waiting_header, render_work_composer_overlay, render_work_table,
+    rows_have_active_spinner, selected_tree_target_from, skew_banner, sort_label, state_age_label,
+    state_summary_spans, tree_node_states, truncate_chars, watch_theme, wrap_input_rows,
+    AgentState, App, Block, Borders, Clear, Color, Constraint, Direction, Frame, Layout, Line,
+    Modifier, OffsetDateTime, Paragraph, PreviewMode, Rect, SessionNode, Span, SpawnComposer,
+    Spinner, Style, TopologyNodeKey, TreeTarget, WatchEventKind, WatchLayout, WatchRow,
+    WatchScreen, WatchThemeSpec, WatchView,
 };
 
 fn tree_has_active_spinner(app: &App, targets: &[TreeTarget]) -> bool {
@@ -33,24 +34,31 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
     // Sorting/filtering the canonical hierarchy is the most expensive pure
     // render calculation. Build it once and share it across header, table,
     // inspector, and footer instead of rebuilding it for every surface.
-    let tree_targets = app.uses_tree().then(|| app.tree_targets());
+    let waiting = app.watch_cfg.screen == WatchScreen::Waiting;
+    let tree_targets = (app.uses_tree() && !waiting).then(|| app.tree_targets());
     let tree_targets = tree_targets.as_deref();
     app.visible_spinner_active = if let Some(targets) = tree_targets {
         tree_has_active_spinner(app, targets)
     } else {
-        rows_have_active_spinner(&app.rows)
+        !waiting && rows_have_active_spinner(&app.rows)
     };
+    let alert = alert_line(app);
+    let header_height = if waiting && alert.is_none() { 2 } else { 3 };
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(header_height),
             Constraint::Min(3),
             Constraint::Length(1),
         ])
         .split(area);
 
-    render_header(f, chunks[0], app, tree_targets);
+    if waiting {
+        render_waiting_header(f, chunks[0], app, alert);
+    } else {
+        render_header(f, chunks[0], app, tree_targets);
+    }
     match app.preview.as_ref().map(|p| p.mode) {
         Some(PreviewMode::Fullscreen) => {
             render_preview(f, chunks[1], app);
@@ -75,12 +83,9 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
     // help (handled by `handle_event`'s mode gates) so we render
     // whichever is active without worrying about z-order between them.
     if app.help_open {
-        // The help body is the complete keybinding matrix. Size it by
-        // the actual line count so new bindings don't silently clip the
-        // final rows on common terminal heights.
-        let popup_area = help_popup_rect(chunks[1]);
-        f.render_widget(Clear, popup_area);
-        render_help(f, popup_area, app);
+        render_help(f, chunks[1], app);
+    } else {
+        app.help_scroll = 0;
     }
     if app.event_inbox_open {
         let popup_area = centered_rect(76, 72, chunks[1]);
@@ -207,44 +212,75 @@ fn render_command_palette(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// Render the `?` help overlay — a centred popup with one line per
-/// keybinding. Body comes from `help_overlay_text()` so the snapshot
-/// test can pin the exact contents.
-fn render_help(f: &mut Frame, area: Rect, app: &App) {
+/// Render the `?` help overlay over `body`: as wide as its longest line when
+/// that fits, wrapped when it does not, and scrolled when it is too tall.
+fn render_help(f: &mut Frame, body: Rect, app: &mut App) {
+    use unicode_width::UnicodeWidthStr;
+
     let theme = watch_theme(app.watch_cfg.theme.unwrap_or_default());
-    let block = Block::default()
+    let text = help_overlay_text();
+    let longest = text.iter().map(|line| line.width()).max().unwrap_or(0);
+    let width = u16::try_from(longest + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.width);
+    let lines = help_lines(&text, usize::from(width.saturating_sub(2)));
+    let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let area = centered_rect_by_size(width, total.saturating_add(2), body);
+    let shown = area.height.saturating_sub(2);
+    app.help_scroll = app.help_scroll.min(total.saturating_sub(shown));
+
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme.border_style())
         .border_type(theme.border_type)
-        // The exit keys live in the border, not in the matrix: the body
-        // is sized to its line count and clipped by the terminal, so a
-        // row added here could push "how to leave" off a short screen —
-        // which is exactly what adding the ask bindings did.
+        // The exit keys live in the border, so they stay on screen however
+        // far the body is scrolled.
         .title(Span::styled(
             " help · ?/F1/Esc closes · q/Ctrl-C quits watch ",
             theme.accent_badge(),
         ));
-    let lines: Vec<Line> = help_overlay_text()
-        .into_iter()
-        .map(|s| {
-            // Section headers are bare (no leading space); body lines
-            // are indented with two spaces. Bolding the headers gives
-            // the overlay a scannable shape without adding ad-hoc
-            // styling per line.
-            if s.is_empty() {
-                Line::from("")
-            } else if s.starts_with("  ") {
-                Line::from(s)
-            } else {
-                Line::from(Span::styled(
-                    s,
-                    Style::default().add_modifier(Modifier::BOLD),
-                ))
+    if shown < total {
+        let last = app.help_scroll.saturating_add(shown);
+        block = block.title_bottom(Span::styled(
+            format!(" j/k scroll · {last} of {total} lines "),
+            theme.accent_badge(),
+        ));
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((app.help_scroll, 0)),
+        area,
+    );
+}
+
+/// The help text wrapped to `width`: a key row's description continues under
+/// itself, and section headers (no indent) are bold.
+fn help_lines(text: &[&str], width: usize) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+
+    // Where the descriptions start, unless that leaves them no room.
+    let indent = if width >= 40 { 17 } else { 4 };
+    let mut out = Vec::new();
+    for source in text {
+        let style = if source.starts_with("  ") {
+            Style::default()
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
+        let mut line = String::new();
+        // `split_inclusive` keeps the padding that aligns the key column.
+        for word in source.split_inclusive(' ') {
+            if !line.trim().is_empty() && line.width() + word.trim_end().width() > width {
+                out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
+                line = " ".repeat(indent);
             }
-        })
-        .collect();
-    let paragraph = Paragraph::new(lines).block(block);
-    f.render_widget(paragraph, area);
+            line.push_str(word);
+        }
+        out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
+    }
+    out
 }
 
 fn render_event_inbox(f: &mut Frame, area: Rect, app: &App) {
@@ -458,13 +494,6 @@ fn centered_rect_by_size(width: u16, height: u16, r: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn help_popup_rect(r: Rect) -> Rect {
-    let width = r.width.saturating_mul(60) / 100;
-    let body_height = u16::try_from(help_overlay_text().len()).unwrap_or(u16::MAX);
-    let height = body_height.saturating_add(2);
-    centered_rect_by_size(width, height, r)
-}
-
 /// Full-screen detail view for the agent / pane the user pinned with `o` or
 /// `Alt-P`.
 ///
@@ -507,6 +536,38 @@ fn header_state_summary_spans(
     }
 }
 
+/// What is wrong with the data on screen, if anything.
+///
+/// The skew bar outranks the raw daemon error. When the daemon is stale, the
+/// error text is a symptom the reader cannot act on ("protocol mismatch:
+/// server=4 client=6" names no remedy and no culprit), while the bar names
+/// both. When there is no error at all, the bar is the only thing that will
+/// ever mention the skew.
+fn alert_line(app: &App) -> Option<Line<'static>> {
+    if let Some(banner) = skew_banner(app) {
+        return Some(Line::from(Span::styled(
+            banner,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    let error = app.last_error.as_ref()?;
+    // The NotConnected variant already reads as a complete sentence
+    // ("daemon not reachable at … — is `tendd` running? …"), so a
+    // `daemon error: ` prefix would just stutter. Other IO errors
+    // benefit from the prefix to mark them as daemon-related.
+    let text = if error.self_describing {
+        error.message.clone()
+    } else {
+        format!("daemon error: {}", error.message)
+    };
+    Some(Line::from(Span::styled(
+        text,
+        Style::default().fg(Color::Red),
+    )))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn render_header(
     f: &mut Frame,
@@ -545,7 +606,8 @@ pub(super) fn render_header(
         Span::raw(match app.watch_cfg.screen {
             WatchScreen::Topology => "  Explore › Watch  ",
             WatchScreen::Collab => "  Explore › Messages  ",
-            WatchScreen::Board => "  ",
+            // The waiting screen draws its own header.
+            WatchScreen::Board | WatchScreen::Waiting => "  ",
         }),
     ];
 
@@ -658,29 +720,8 @@ pub(super) fn render_header(
         title
     };
 
-    // The skew bar outranks the raw daemon error. When the daemon is stale,
-    // the error text is a symptom the reader cannot act on ("protocol
-    // mismatch: server=4 client=6" names no remedy and no culprit), while the
-    // bar names both. When there is no error at all, the bar is the only thing
-    // that will ever mention the skew.
-    let status_line = if let Some(banner) = skew_banner(app) {
-        Line::from(Span::styled(
-            banner,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-    } else if let Some(e) = app.last_error.as_ref() {
-        // The NotConnected variant already reads as a complete sentence
-        // ("daemon not reachable at … — is `tendd` running? …"), so a
-        // `daemon error: ` prefix would just stutter. Other IO errors
-        // benefit from the prefix to mark them as daemon-related.
-        let text = if e.self_describing {
-            e.message.clone()
-        } else {
-            format!("daemon error: {}", e.message)
-        };
-        Line::from(Span::styled(text, Style::default().fg(Color::Red)))
+    let status_line = if let Some(alert) = alert_line(app) {
+        alert
     } else if app.explicit_search || !app.search_query.is_empty() || app.attention_only {
         let visible = if app.uses_tree() {
             tree_targets.map_or(0, <[TreeTarget]>::len)
@@ -702,8 +743,13 @@ pub(super) fn render_header(
             Style::default().fg(theme.accent),
         ))
     } else {
+        let keys = if app.watch_cfg.screen == WatchScreen::Topology {
+            "Tab who waits for you  ·  j/k move  ·  / filter  ·  : commands  ·  ? help"
+        } else {
+            "j/k move  ·  / filter  ·  : commands  ·  ? help"
+        };
         Line::from(Span::styled(
-            "j/k move  ·  / filter  ·  : commands  ·  ? help",
+            keys,
             theme.dim_style().add_modifier(Modifier::DIM),
         ))
     };
@@ -720,6 +766,13 @@ pub(super) fn render_header(
 /// Dispatch the main body according to presentation; granularity remains a
 /// separate [`WatchView`] concern.
 fn render_body(f: &mut Frame, area: Rect, app: &mut App, tree_targets: Option<&[TreeTarget]>) {
+    app.waiting.preview_visible = false;
+    if app.watch_cfg.screen == WatchScreen::Waiting {
+        app.inspector_visible = false;
+        app.window_capture_target = None;
+        render_waiting(f, area, app);
+        return;
+    }
     let split_inspector = app.inspector_enabled
         // The inspector describes the selected *pane*, and the collab screen's
         // cursor is on a request. Halving the table to show an unrelated pane

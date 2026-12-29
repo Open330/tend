@@ -145,12 +145,29 @@ fn candidates<'a>(agents: &'a [Agent], panes: &[PaneInfo]) -> Vec<Candidate<'a>>
 /// rehydrate) break by spatial key so the pick is stable across back-to-back
 /// invocations.
 fn longest_waiting<'c>(cands: &'c [Candidate<'_>]) -> Option<&'c Candidate<'c>> {
-    cands.iter().min_by(|a, b| {
-        agent_attention_rank(a.agent)
-            .cmp(&agent_attention_rank(b.agent))
-            .then_with(|| a.agent.state_entered_at.cmp(&b.agent.state_entered_at))
-            .then_with(|| a.key.cmp(&b.key))
-    })
+    cands.iter().min_by(|a, b| by_urgency(a, b))
+}
+
+/// The one order of the attention queue: what [`longest_waiting`] picks
+/// first, `--list` prints first, and `tend watch` lists first.
+fn by_urgency(a: &Candidate<'_>, b: &Candidate<'_>) -> std::cmp::Ordering {
+    agent_attention_rank(a.agent)
+        .cmp(&agent_attention_rank(b.agent))
+        .then_with(|| a.agent.state_entered_at.cmp(&b.agent.state_entered_at))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
+/// The waiting agents with a pane, in the order `tend go` would visit them,
+/// and how many more wait without one. `panes` must be the canonical list
+/// `tend go` ranks with, so the first row here is the pane it jumps to.
+pub(crate) fn waiting_queue<'a>(
+    agents: &'a [Agent],
+    panes: &[PaneInfo],
+) -> (Vec<&'a Agent>, usize) {
+    let mut ranked = candidates(agents, panes);
+    ranked.sort_by(by_urgency);
+    let paneless = paneless_waiters(agents).len();
+    (ranked.into_iter().map(|c| c.agent).collect(), paneless)
 }
 
 /// Cycle target: the first candidate positioned strictly after `current` in
@@ -241,12 +258,7 @@ fn print_queue(cands: &[Candidate<'_>], panes: &[PaneInfo]) {
     let (loc_width, kind_width) = attend_queue_widths(terminal_width);
 
     let mut ranked: Vec<&Candidate<'_>> = cands.iter().collect();
-    ranked.sort_by(|a, b| {
-        agent_attention_rank(a.agent)
-            .cmp(&agent_attention_rank(b.agent))
-            .then_with(|| a.agent.state_entered_at.cmp(&b.agent.state_entered_at))
-            .then_with(|| a.key.cmp(&b.key))
-    });
+    ranked.sort_by(|a, b| by_urgency(a, b));
 
     let n = ranked.len();
     println!(

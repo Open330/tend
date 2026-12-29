@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `tend watch` opens on who waits for you: the agents that wait, longest first as in `tend go`, what each one asks, and the live screen of the selected one. Enter goes there and Tab shows every session, window and pane as before. A `view`, `layout` or `screen` under `[watch]` in config.toml still opens the tree. The `?` help is no longer cut off on a short terminal.
+
 ## [0.10.99] - 2026-12-30
 
 ### Added

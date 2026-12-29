@@ -583,7 +583,9 @@ fn push_footer(
         );
     }
     if your_turn {
-        out.push_str("Answer: `tend go` jumps to the agent; `tend watch` (key e) answers an ask\n");
+        out.push_str(
+            "Answer: `tend go` jumps to the agent; `tend watch` lists who waits (M, then e, answers an ask)\n",
+        );
     }
     for source in &decisions.unavailable {
         let _ = writeln!(out, "unavailable: {source}");

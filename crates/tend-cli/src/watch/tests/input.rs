@@ -555,8 +555,8 @@ fn help_overlay_lists_every_binding() {
         .contains("a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete"));
     assert!(body.contains("C / n / w / R  shell window / agent pane / work up / rename the row"));
     // The exit keys deliberately live in the overlay's border rather
-    // than the matrix — the body is clipped by terminal height, and
-    // "how to leave" must not be the row that falls off.
+    // than the matrix — the body scrolls, and "how to leave" must not be
+    // the row that is out of view.
     assert!(!body.contains("q/Ctrl-C quits"));
 }
 
@@ -1331,11 +1331,9 @@ fn confirm_popup_renders_without_panic_and_includes_message() {
 
 #[test]
 fn help_popup_renders_without_panic_and_includes_keybindings() {
-    // Terminal sized generously so the 60 × 90 % help popup has
-    // room for the full keybinding matrix; smaller terminals
-    // would clip the bottom sections and the test would fail
-    // for cosmetic rather than logical reasons.
-    let backend = TestBackend::new(140, 40);
+    // Tall enough for the whole keybinding matrix at once; a shorter
+    // terminal scrolls it (see the waiting tests).
+    let backend = TestBackend::new(140, 50);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = app_with_paneless_and_pane();
     app.help_open = true;

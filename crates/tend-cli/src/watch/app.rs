@@ -320,6 +320,8 @@ pub(crate) struct App {
     /// the one on show — an operator surface has no business polling every
     /// room in the daemon to render a topology tree.
     pub(crate) collab: CollabScreen,
+    /// Who waits for the person: the screen watch opens on.
+    pub(crate) waiting: super::waiting::WaitingView,
     /// The Work board, populated only while its screen is on show: building
     /// it scans every multiplexer and reads the Work records.
     pub(crate) board: BoardScreen,
@@ -388,6 +390,8 @@ pub(crate) struct App {
     /// popup listing every keybinding — the same pattern as `confirm`,
     /// just with a static body and no follow-up dispatch.
     pub help_open: bool,
+    /// First help line shown; the render clamps it to what does not fit.
+    pub(super) help_scroll: u16,
     pub(super) demo_available: bool,
     /// Transient footer hint set after a quick action runs. The
     /// renderer hides the default keybinding strip while this is fresh
@@ -687,6 +691,7 @@ impl App {
             previous_layout: WatchLayout::Tree,
             collab,
             board,
+            waiting: super::waiting::WaitingView::default(),
             board_refresher: BoardRefresher::default(),
             board_pending: None,
             board_stats: BoardStats::default(),
@@ -716,6 +721,7 @@ impl App {
             ask_agent: "claude".into(),
             command_palette: None,
             help_open: false,
+            help_scroll: 0,
             demo_available: std::env::var_os("TMUX").is_none() && which::which("tmux").is_ok(),
             footer_hint: None,
         }
@@ -890,6 +896,7 @@ impl App {
         // gives every tree action a collision-free target.
         self.topology = build_watch_topology(&agents, &panes, &sessions, &self.pipeline_runs);
         self.reconcile_tree_expansion(&previous_topology_keys);
+        self.waiting.refresh(&agents, &panes, &self.topology);
 
         // Filter out paneless agents up front when the user has opted in
         // (the default). They can't be attached to from the picker — Enter

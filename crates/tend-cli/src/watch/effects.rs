@@ -965,7 +965,15 @@ pub(crate) fn apply_outcome_to_app(app: &mut App, outcome: ActionOutcome) {
 /// canonical reference.
 pub(crate) fn help_overlay_text() -> Vec<&'static str> {
     vec![
-        "Filter & navigation",
+        "Who waits for you (first screen)",
+        "  Enter           go to the agent and answer it there",
+        "  j k             move",
+        "  Tab             every session, window and pane as a tree; Tab again comes back",
+        "  /               find an agent",
+        "  M               mailbox, where e answers an ask",
+        "  q               quit",
+        "",
+        "All panes: filter & navigation",
         "  /               filter rows; any key types into it once armed",
         "  Backspace/C-W   edit filter / delete previous word",
         "  Ctrl-U / Esc    clear filter; Esc again backs out / quits",
@@ -974,9 +982,6 @@ pub(crate) fn help_overlay_text() -> Vec<&'static str> {
         "  gg/G · Home/End first / last selectable row",
         "  PgUp/PgDn       page; Ctrl-U/Ctrl-D half page",
         "  Enter          attach via active window/pane or exact pane",
-        // One line, not two: the overlay is sized to its line count and
-        // clipped by the terminal, so a row added here pushes the last
-        // binding off a short screen.
         "  C / n / w / R  shell window / agent pane / work up / rename the row",
         "  a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete",
         "",

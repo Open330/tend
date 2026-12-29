@@ -23,14 +23,14 @@ use super::{
     Client, CollaborationMailboxTab, ConfirmAction, CrosstermBackend, DaemonError,
     DisableBracketedPaste, DisableMouseCapture, Duration, EnableBracketedPaste, EnableMouseCapture,
     EnterAlternateScreen, Event, Future, HashMap, HintLevel, HumanInteractionKind,
-    LeaveAlternateScreen, MissedTickBehavior, OffsetDateTime, PaneInfo, PathBuf, PreviewContent,
-    PreviewMode, PreviewState, QuickAction, RealEffects, Result, RuntimeError, SessionActivity,
-    SessionInfo, SortContext, Stdout, Terminal, WatchConfig, WatchLayout, WatchOpenTarget,
-    WatchRow, WatchScreen, WatchView, WindowKey, WorkComposer, WorkRow, BOARD_COLLAB_INTERVAL,
-    BOARD_REFRESH_INTERVAL, BOARD_STATS_INTERVAL, BOARD_WORKERS_INTERVAL, BOARD_WORKER_IDLE_SECS,
-    IDLE_REDRAW_INTERVAL, INPUT_POLL, OUTCOME_CAPACITY, POLL_INTERVAL, RESUBSCRIBE_MAX_DELAY,
-    RESUBSCRIBE_MIN_DELAY, STREAMING_FALLBACK_INTERVAL, SWARM_REDRAW_INTERVAL,
-    TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
+    LeaveAlternateScreen, MissedTickBehavior, OffsetDateTime, PaneInfo, PaneKey, PathBuf,
+    PreviewContent, PreviewMode, PreviewState, QuickAction, RealEffects, Result, RuntimeError,
+    SessionActivity, SessionInfo, SortContext, Stdout, Terminal, WatchConfig, WatchLayout,
+    WatchOpenTarget, WatchRow, WatchScreen, WatchView, WindowKey, WorkComposer, WorkRow,
+    BOARD_COLLAB_INTERVAL, BOARD_REFRESH_INTERVAL, BOARD_STATS_INTERVAL, BOARD_WORKERS_INTERVAL,
+    BOARD_WORKER_IDLE_SECS, IDLE_REDRAW_INTERVAL, INPUT_POLL, OUTCOME_CAPACITY, POLL_INTERVAL,
+    RESUBSCRIBE_MAX_DELAY, RESUBSCRIBE_MIN_DELAY, STREAMING_FALLBACK_INTERVAL,
+    SWARM_REDRAW_INTERVAL, TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
 };
 
 /// Restore the terminal to a sane state on drop.
@@ -124,6 +124,16 @@ pub(crate) struct FullRefresh {
     pub session_activity: Vec<SessionActivity>,
     pub error: Option<DaemonError>,
     pub pipeline_runs: Vec<tend::pipeline_run::PipelineRun>,
+}
+
+/// `(pane id, socket, host, command target)` of a live capture of one pane.
+fn exact_capture_target(key: &PaneKey) -> (String, Option<String>, tend::HostKind, String) {
+    (
+        key.pane_id.clone(),
+        Some(key.window.session.endpoint.socket.clone()),
+        key.window.session.endpoint.host,
+        pane_capture_target(key),
+    )
 }
 
 pub(crate) struct MessageComposerConfig {
@@ -1383,6 +1393,7 @@ pub async fn run(
                 Action::SetScreen(screen) => {
                     app.apply_screen(screen);
                     let label = match screen {
+                        WatchScreen::Waiting => "waiting",
                         WatchScreen::Topology => "topology",
                         WatchScreen::Collab => "collab",
                         WatchScreen::Board => "board",
@@ -1860,8 +1871,8 @@ pub async fn run(
             }
         }
 
-        // Live pane capture: the modal live preview and the wide-screen
-        // inspector share one cache. When either is visible and the cache is
+        // Live pane capture: the modal live preview, the waiting screen and
+        // the wide-screen inspector share one cache. When either is visible and the cache is
         // missing or stale (>500 ms), call into
         // the active backend on a worker thread. Bounded by the
         // existing 500 ms TTL so we never fork more than ~2 Hz,
@@ -1884,29 +1895,17 @@ pub async fn run(
                             preview.pane_id.clone(),
                         )
                     },
-                    |key| {
-                        (
-                            key.pane_id.clone(),
-                            Some(key.window.session.endpoint.socket.clone()),
-                            key.window.session.endpoint.host,
-                            pane_capture_target(key),
-                        )
-                    },
+                    exact_capture_target,
                 )
             })
+            .or_else(|| app.waiting.capture_pane().map(exact_capture_target))
             .or_else(|| {
                 if !app.inspector_visible {
                     return None;
                 }
                 if app.uses_tree() {
-                    app.selected_exact_pane().map(|pane| {
-                        (
-                            pane.key.pane_id.clone(),
-                            Some(pane.key.window.session.endpoint.socket.clone()),
-                            pane.key.window.session.endpoint.host,
-                            pane_capture_target(&pane.key),
-                        )
-                    })
+                    app.selected_exact_pane()
+                        .map(|pane| exact_capture_target(&pane.key))
                 } else {
                     app.selected_pane().map(|pane_id| {
                         let host = tend::backend::pane_id_host_kind(&pane_id)

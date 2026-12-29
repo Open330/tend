@@ -5,12 +5,13 @@ use super::{
     collab_attach_action, handle_ask_composer_event, handle_ask_panel_event,
     handle_collaboration_composer_event, handle_collaboration_mailbox_event,
     handle_message_skill_editor_event, handle_preview_event, handle_rename_event,
-    handle_spawn_event, handle_work_composer_event, insert_str_at, io, mpsc, onboarding_empty,
-    quick_abort_action, quick_copy_action, quick_kill_action, quick_prompt_action, request_refresh,
-    App, BoardPending, CollabLayout, CollaborationOrigin, CommandPalette, ConfirmAction,
-    ConfirmPopup, Duration, Event, HintLevel, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    PaneKey, QuickAction, RenameComposer, RenameLevel, SessionKey, SpawnAgent, SpawnComposer,
-    TopologyNodeKey, WatchLayout, WatchScreen, WatchSortPreset, WatchView,
+    handle_spawn_event, handle_waiting_key, handle_work_composer_event, insert_str_at, io, mpsc,
+    onboarding_empty, quick_abort_action, quick_copy_action, quick_kill_action,
+    quick_prompt_action, request_refresh, App, BoardPending, CollabLayout, CollaborationOrigin,
+    CommandPalette, ConfirmAction, ConfirmPopup, Duration, Event, HintLevel, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, PaneKey, QuickAction, RenameComposer, RenameLevel, SessionKey,
+    SpawnAgent, SpawnComposer, TopologyNodeKey, WatchLayout, WatchScreen, WatchSortPreset,
+    WatchView,
 };
 
 pub(super) fn interaction_session(
@@ -268,6 +269,10 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "show sessions, windows and panes",
     },
     CommandSpec {
+        command: "screen waiting",
+        description: "show who waits for you and what they ask",
+    },
+    CommandSpec {
         command: "screen collab",
         description: "show collaboration across every room",
     },
@@ -386,6 +391,7 @@ pub(super) fn execute_palette_command(app: &mut App, input: &str) -> Action {
         "view session" | "view sessions" => Action::SetView(WatchView::Session),
         "view window" | "view windows" => Action::SetView(WatchView::Window),
         "view pane" | "view panes" => Action::SetView(WatchView::Pane),
+        "screen waiting" | "waiting" => Action::SetScreen(WatchScreen::Waiting),
         "screen topology" | "topology" => Action::SetScreen(WatchScreen::Topology),
         "screen collab" | "collab" => Action::SetScreen(WatchScreen::Collab),
         "screen board" | "board" => Action::SetScreen(WatchScreen::Board),
@@ -569,6 +575,20 @@ fn board_palette_allows(command: &str) -> bool {
         .any(|prefix| command.starts_with(prefix))
 }
 
+/// Help is a fixed text: these move it, and the render stops it at its end.
+fn scroll_help(code: KeyCode, app: &mut App) {
+    const PAGE: u16 = 10;
+    app.help_scroll = match code {
+        KeyCode::Down | KeyCode::Char('j') => app.help_scroll.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => app.help_scroll.saturating_sub(1),
+        KeyCode::PageDown | KeyCode::Char(' ') => app.help_scroll.saturating_add(PAGE),
+        KeyCode::PageUp => app.help_scroll.saturating_sub(PAGE),
+        KeyCode::Home => 0,
+        KeyCode::End => u16::MAX,
+        _ => app.help_scroll,
+    };
+}
+
 #[allow(clippy::too_many_lines)] // one ordered input-mode dispatcher keeps modal precedence explicit
 fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
     // Bracketed paste arrives as one event carrying the whole payload.
@@ -611,6 +631,8 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
         } else if let Some(command) = app.command_palette.as_mut() {
             command.insert_str(&pasted.replace(['\r', '\n'], " "));
         } else if app.preview.is_none()
+            // No filter on this screen: a paste would edit the hidden tree's.
+            && app.watch_cfg.screen != WatchScreen::Waiting
             && !app.help_open
             && !app.event_inbox_open
             && !app.collaboration_mailbox.open
@@ -713,7 +735,10 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
             KeyCode::F(1) | KeyCode::Esc | KeyCode::Char('q' | '?') => {
                 Action::Quick(QuickAction::ShowHelp)
             }
-            _ => Action::None,
+            _ => {
+                scroll_help(code, app);
+                Action::None
+            }
         };
     }
 
@@ -739,6 +764,14 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
 
     if app.preview.is_some() {
         return handle_preview_event(code, app);
+    }
+
+    // Before every other browse key: those act on the tree's cursor, which
+    // this screen does not show.
+    if app.watch_cfg.screen == WatchScreen::Waiting {
+        if let Some(action) = handle_waiting_key(code, modifiers, app) {
+            return action;
+        }
     }
 
     if modifiers.contains(KeyModifiers::ALT) {
@@ -830,6 +863,12 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
             Action::TryDemo
         }
         KeyCode::Enter => quick_prompt_action(app),
+        KeyCode::Tab
+            if app.watch_cfg.screen == WatchScreen::Topology && app.browse_keys_active() =>
+        {
+            app.apply_screen(WatchScreen::Waiting);
+            Action::None
+        }
         KeyCode::Down => {
             app.move_down();
             Action::None

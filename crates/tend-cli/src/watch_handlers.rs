@@ -4,6 +4,7 @@ use super::{
     onboarding, paths, watch, Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig,
     WatchLayoutArg, WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
 };
+use tend::config::{WatchScreen, WatchStart};
 
 /// Jump to (or list) the agent that needs you. `attend::run` picks the
 /// pane and endpoint — reusing the same selection that drives `--list` — and we perform
@@ -254,6 +255,24 @@ pub(crate) struct WatchInvocation {
     pub(crate) caller_pane: Option<String>,
 }
 
+/// The list this run opens on. `--screen` wins. Otherwise who waits for you,
+/// unless the config file or a flag shaped the tree: then the tree, which is
+/// what was asked for.
+fn start_screen(cfg: &WatchConfig, invocation: &WatchInvocation) -> WatchScreen {
+    if let Some(screen) = invocation.screen {
+        return screen.into();
+    }
+    let shapes_tree = invocation.view.is_some()
+        || invocation.layout.is_some()
+        || invocation.sort.is_some()
+        || invocation.include_paneless;
+    match (shapes_tree, cfg.start) {
+        (true, _) if cfg.screen == WatchScreen::Waiting => WatchScreen::Topology,
+        (true, _) | (false, WatchStart::Configured) => cfg.screen,
+        (false, WatchStart::Waiting) => WatchScreen::Waiting,
+    }
+}
+
 pub(crate) async fn cmd_fleet_watch(
     client: &Client,
     cfg: Config,
@@ -305,11 +324,12 @@ pub(crate) async fn cmd_watch(
     config_path: Option<PathBuf>,
     invocation: WatchInvocation,
 ) -> Result<()> {
+    let screen = start_screen(&cfg.watch, &invocation);
     let WatchInvocation {
         include_paneless,
         view,
         layout,
-        screen,
+        screen: _,
         sort,
         theme,
         caller_pane,
@@ -323,13 +343,11 @@ pub(crate) async fn cmd_watch(
     // invocation without touching the user's ~/.config/tend/config.toml.
     let mut watch_cfg = WatchConfig {
         hide_paneless: cfg.watch.hide_paneless && !include_paneless,
+        screen,
         ..cfg.watch
     };
     if let Some(view) = view {
         watch_cfg.view = view.into();
-    }
-    if let Some(screen) = screen {
-        watch_cfg.screen = screen.into();
     }
     if let Some(layout) = layout {
         watch_cfg.layout = layout.into();
@@ -426,6 +444,57 @@ pub(super) async fn cmd_dashboard(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn watch_opens_on_who_waits_unless_the_tree_was_asked_for() {
+        let plain = WatchInvocation::default();
+        let cfg = WatchConfig::default();
+        assert_eq!(start_screen(&cfg, &plain), WatchScreen::Waiting);
+
+        // `[watch] view`/`layout` in the file, then each `screen` value.
+        let chosen = |screen| WatchConfig {
+            start: WatchStart::Configured,
+            screen,
+            ..WatchConfig::default()
+        };
+        for screen in [
+            WatchScreen::Topology,
+            WatchScreen::Collab,
+            WatchScreen::Board,
+            WatchScreen::Waiting,
+        ] {
+            assert_eq!(start_screen(&chosen(screen), &plain), screen);
+        }
+
+        for tree in [
+            WatchInvocation {
+                view: Some(WatchViewArg::Pane),
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                layout: Some(WatchLayoutArg::Work),
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                include_paneless: true,
+                ..WatchInvocation::default()
+            },
+        ] {
+            assert_eq!(start_screen(&cfg, &tree), WatchScreen::Topology);
+            assert_eq!(
+                start_screen(&chosen(WatchScreen::Waiting), &tree),
+                WatchScreen::Topology
+            );
+        }
+        let flag = WatchInvocation {
+            screen: Some(WatchScreenArg::Waiting),
+            ..WatchInvocation::default()
+        };
+        assert_eq!(
+            start_screen(&chosen(WatchScreen::Topology), &flag),
+            WatchScreen::Waiting
+        );
+    }
 
     fn pane(id: &str, session_id: &str) -> tend::tmux::PaneInfo {
         tend::tmux::PaneInfo {

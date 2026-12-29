@@ -4,6 +4,8 @@
 //! live-updating table of tracked agents. Input is handled via crossterm
 //! events:
 //!
+//! - First screen: who waits for you (`waiting`). Enter goes to the selected
+//!   agent and Tab switches to the tree, where the keys below apply.
 //! - Filtering: `/` arms the filter and printable characters narrow the row
 //!   set from there. A bare letter is always a binding, never the first
 //!   character of a query. Backspace edits and Esc clears before quitting.
@@ -73,14 +75,17 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
+use crate::attend::humanize_since;
 use crate::board_screen::{self, BoardScreen};
 pub use crate::collab_screen::CollabLayout;
 use crate::collab_screen::{self, CollabRow, CollabScreen, SequenceRow};
+use crate::collaboration_output::sanitize_terminal;
 use crate::message_skill::{
     insert_prompt as insert_message_skill_prompt, matching_skills, remove as remove_message_skill,
     upsert as upsert_message_skill, validate_name as validate_message_skill_name,
     Palette as MessageSkillPalette,
 };
+use crate::truncate_cell;
 
 /// Polling cadence when no streaming `Subscribe` is active. We still
 /// fall back to this if the daemon doesn't speak the streaming
@@ -177,6 +182,7 @@ mod rows;
 mod runtime;
 mod theme;
 mod topology;
+mod waiting;
 
 use app::{capture_tmux_window, char_to_byte_idx, pane_capture_target};
 use background::{
@@ -276,6 +282,8 @@ use topology::{
     tree_pane_relevant, tree_session_relevant, tree_window_relevant, visible_tree_parent_key,
     window_is_earlier, SortContext, TopologySortFacts,
 };
+
+use waiting::{handle_waiting_key, render_waiting, render_waiting_footer, render_waiting_header};
 
 pub(crate) use app::App;
 pub use app::CapturedPane;

@@ -372,7 +372,12 @@ enum Cmd {
     Peek(peek::Args),
     /// Persistent left/right agent tree, with sidebar-aware focus zoom.
     Sidebar(sidebar::Args),
-    /// Open Explore in its live Watch layout.
+    /// Show who waits for you and what they ask; Tab shows every pane.
+    ///
+    /// Enter goes to the selected agent, the one `tend go` would pick first.
+    /// A `[watch]` view, layout or screen in config.toml, or one of
+    /// `--view`, `--layout`, `--sort`, `--include-paneless`, `--all` and
+    /// `--fold-earlier`, opens the full tree instead.
     #[command(visible_alias = "explore")]
     Watch {
         /// Open watch in a popup on the current tmux or rmux server.
@@ -405,8 +410,9 @@ enum Cmd {
         /// This is independent from the topology `--layout`.
         #[arg(long, value_parser = parse_watch_collab_layout)]
         collab_layout: Option<watch::CollabLayout>,
-        /// Which list to open on: the topology (default), collaboration
-        /// across every room the daemon holds, or the Work board.
+        /// Which list to open on: who waits for you (default), every
+        /// session, window and pane (`topology`), collaboration across every
+        /// room the daemon holds, or the Work board.
         #[arg(long, value_enum)]
         screen: Option<WatchScreenArg>,
         /// Work board order: attention (default), activity, busy, or name.
@@ -1340,6 +1346,7 @@ pub(crate) enum WatchLayoutArg {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum WatchScreenArg {
+    Waiting,
     Topology,
     Collab,
     Board,
@@ -1348,6 +1355,7 @@ pub(crate) enum WatchScreenArg {
 impl From<WatchScreenArg> for tend::config::WatchScreen {
     fn from(value: WatchScreenArg) -> Self {
         match value {
+            WatchScreenArg::Waiting => Self::Waiting,
             WatchScreenArg::Topology => Self::Topology,
             WatchScreenArg::Collab => Self::Collab,
             WatchScreenArg::Board => Self::Board,

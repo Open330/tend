@@ -269,6 +269,8 @@ pub(super) async fn main(args: Args) -> Result<()> {
             let mut cfg = cfg;
             if all || fold_earlier {
                 cfg.watch.show_earlier = all;
+                // Folding is about the tree, so asking for it opens the tree.
+                cfg.watch.start = tend::config::WatchStart::Configured;
             }
             if let Some(board_sort) = board_sort {
                 cfg.watch.board_sort = board_sort;
