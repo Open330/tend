@@ -479,11 +479,16 @@ struct TendNewAgentPresentation: ViewModifier {
             .sheet(isPresented: $launcher.isPresenting) {
                 NewAgentView(model: model, launcher: launcher)
             }
-            .onChange(of: launcher.pendingEditor) { selection in
-                guard let selection else { return }
-                launcher.pendingEditor = nil
-                openEditor(selection)
-            }
+            .onChange(of: launcher.pendingEditor) { open($0) }
+            // Asked for before this window existed (the Welcome Guide with
+            // the workbench closed): there was no change to see.
+            .onAppear { open(launcher.pendingEditor) }
+    }
+
+    private func open(_ selection: TendSidebarSelection?) {
+        guard let selection else { return }
+        launcher.pendingEditor = nil
+        openEditor(selection)
     }
 }
 

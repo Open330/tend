@@ -480,8 +480,9 @@ enum OnboardingFirstAgent {
 
 // MARK: - Who is waiting
 
-/// What the guide's first page says about the agents it found: the ones
-/// waiting, those with a pane here first (Answer opens it), and how many run.
+/// What the guide's first page says about the agents it found: the ones that
+/// ask the person something, those this Mac can type to first, and how many
+/// run. A failed or capped agent asks nothing and is not listed.
 struct OnboardingAgents {
     static let limit = 3
     let waiting: [TendHostedAgent]
@@ -489,10 +490,15 @@ struct OnboardingAgents {
 
     var shown: [TendHostedAgent] { Array(waiting.prefix(Self.limit)) }
 
-    init(_ hosted: [TendHostedAgent]) {
+    init(_ hosted: [TendHostedAgent], canAnswer: (TendHostedAgent) -> Bool) {
         let live = hosted.filter { $0.agent.state != "stopped" }
         running = live.count
-        let asking = live.filter { $0.agent.status.needsAttention && !$0.agent.status.isLimited }
-        waiting = asking.filter { $0.host.local && $0.pane != nil } + asking.filter { !($0.host.local && $0.pane != nil) }
+        let asking = live.filter {
+            switch $0.agent.status {
+            case .needsInput, .asked: true
+            default: false
+            }
+        }
+        waiting = asking.filter(canAnswer) + asking.filter { !canAnswer($0) }
     }
 }

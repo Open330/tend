@@ -761,16 +761,28 @@ private struct FleetPaneWorkspace: View {
         // attached at once, and the terminal takes the keyboard.
         // Waits for the one attach slot when another attach is in flight;
         // a failed attach stays failed until Try Again on the bar.
-        .task(id: "\(model.dialogHandoffPane.map { "\($0)" } ?? "")|\(model.isAttachingPane)|\(handoffAttachFailed)") {
+        .task(id: "\((model.dialogHandoffPane ?? model.typingPane).map { "\($0)" } ?? "")|\(model.isAttachingPane)|\(handoffAttachFailed)") {
             if model.dialogHandoffPane != pane.id { handoffAttachFailed = false }
             if TendDialogHandoff.shouldAttach(
                 handoffPane: model.dialogHandoffPane, pane: pane.id, attached: attachedSessionID != nil,
                 inFlight: attachTask != nil, slotBusy: model.isAttachingPane, failed: handoffAttachFailed
             ) {
                 attachInPanel()
+            } else if TendDialogHandoff.shouldAttach(
+                handoffPane: model.typingPane, pane: pane.id, attached: attachedSessionID != nil,
+                inFlight: attachTask != nil, slotBusy: model.isAttachingPane, failed: false
+            ) {
+                // Once: a failed attach shows its error and is not retried.
+                model.typingPane = nil
+                attachInPanel()
+            } else if model.typingPane == pane.id, attachedSessionID != nil {
+                model.typingPane = nil
             }
         }
-        .onDisappear(perform: stopPanelAttach)
+        .onDisappear {
+            stopPanelAttach()
+            if model.typingPane == pane.id { model.typingPane = nil }
+        }
         // WS-D: ⌃⇧G Show Changes
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
             if ChangesShowRequest.matches(note.object, pane: pane, watchSelection: model.watchSelection) {

@@ -138,7 +138,7 @@ struct OnboardingView: View {
             OnboardingScrollPage {
                 OnboardingWelcomePage(model: model) { hosted in
                     TendWorkbenchPresenter.present()
-                    model.answerProviderDialog(hosted)
+                    model.openWaitingAgent(hosted)
                     finish()
                 }
             }
@@ -297,8 +297,14 @@ private struct OnboardingWelcomePage: View {
     @ObservedObject var model: AppModel
     let answer: (TendHostedAgent) -> Void
 
+    /// Agents are known only after the first read of the fleet, which lists
+    /// at least this Mac; rows from before a lost connection open nothing.
+    private var isLoaded: Bool { model.isConnected && !model.fleetHosts.isEmpty }
+
     var body: some View {
-        let agents = OnboardingAgents(model.hostedAgents)
+        let hosted = isLoaded ? model.hostedAgents : []
+        let typable = Set(hosted.filter { FleetBlockerAction.canControl($0, model: model) }.map(\.id))
+        let agents = OnboardingAgents(hosted) { typable.contains($0.id) }
         VStack(alignment: .leading, spacing: TendSpace.xxl) {
             HStack(alignment: .center, spacing: TendSpace.l) {
                 Image(nsImage: NSApp.applicationIconImage)
@@ -307,7 +313,7 @@ private struct OnboardingWelcomePage: View {
                 VStack(alignment: .leading, spacing: TendSpace.s) {
                     Text("See which agent is waiting for you")
                         .font(TendType.page)
-                    Text("Tend finds the agents already running in your terminals and tells you when one stops for an answer.")
+                    Text("Tend watches your coding agents and tells you when one stops for an answer.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -316,8 +322,9 @@ private struct OnboardingWelcomePage: View {
             VStack(alignment: .leading, spacing: TendSpace.m) {
                 headline(agents)
                     .font(TendType.section)
+                    .fixedSize(horizontal: false, vertical: true)
                 ForEach(agents.shown) { hosted in
-                    OnboardingWaitingRow(hosted: hosted) { answer(hosted) }
+                    OnboardingWaitingRow(hosted: hosted, canAnswer: typable.contains(hosted.id)) { answer(hosted) }
                 }
                 if agents.waiting.count > agents.shown.count {
                     Text("\(agents.waiting.count - agents.shown.count) more on Home")
@@ -326,23 +333,34 @@ private struct OnboardingWelcomePage: View {
                 }
             }
 
-            Text("Answer opens the agent's own terminal. Reply there as you always do, and it leaves the list.")
-                .font(TendType.detail)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if agents.shown.contains(where: { typable.contains($0.id) }) {
+                Text("Answer opens the agent's own terminal. Reply there as you always do, and it leaves the list.")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
     private func headline(_ agents: OnboardingAgents) -> Text {
-        if !model.isConnected { return Text("Looking for your agents…") }
+        switch model.connectionState {
+        case .failed, .upgradeRequired:
+            return Text("Tend cannot list your agents yet. The last page shows what to fix.")
+        case .connecting:
+            return Text("Looking for your agents…")
+        case .connected:
+            break
+        }
+        if !isLoaded { return Text("Looking for your agents…") }
         if !agents.waiting.isEmpty { return Text("Waiting for you now: \(agents.waiting.count)") }
         if agents.running > 0 { return Text("Agents found: \(agents.running). None is waiting for you.") }
-        return Text("No agent is running yet. Start one in any terminal and it shows up here.")
+        return Text("No agent is listed yet. Start Claude Code or Codex in a tmux pane, or start a task on Home.")
     }
 }
 
 private struct OnboardingWaitingRow: View {
     let hosted: TendHostedAgent
+    let canAnswer: Bool
     let answer: () -> Void
 
     var body: some View {
@@ -353,16 +371,23 @@ private struct OnboardingWaitingRow: View {
                 .frame(width: 22)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: TendSpace.xs) {
-                Text(verbatim: work.title)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                Text(verbatim: work.headline)
+                HStack(spacing: TendSpace.s) {
+                    Text(verbatim: work.title)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                    if !hosted.host.local {
+                        Text(verbatim: hosted.host.alias)
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(verbatim: FleetBoard.question(for: hosted.agent, now: Date()))
                     .font(TendType.detail)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
             Spacer(minLength: 12)
-            Button("Answer", action: answer)
+            Button(canAnswer ? "Answer" : "Open Agent", action: answer)
                 .buttonStyle(.tendSecondary)
         }
         .onboardingPanel(padding: 12)

@@ -262,6 +262,9 @@ final class AppModel: ObservableObject {
     /// The pane a provider-dialog handoff attaches and focuses
     /// (`answerProviderDialog`, a task's Start).
     @Published var dialogHandoffPane: TendWatchPaneIdentity?
+    /// The pane to attach once when its page comes up, for an agent whose
+    /// question the person chose to answer (`openWaitingAgent`).
+    @Published var typingPane: TendWatchPaneIdentity?
     /// The handoff being followed; read every few hundred ms, so not
     /// published.
     var dialogHandoff: TendDialogHandoff?

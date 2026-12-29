@@ -120,10 +120,12 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
         return TendHostedAgent(host: host, agent: agent, pane: pane)
     }
 
-    let none = OnboardingAgents([])
+    let here = { (hosted: TendHostedAgent) in hosted.host.local }
+
+    let none = OnboardingAgents([], canAnswer: here)
     #expect(none.running == 0 && none.waiting.isEmpty)
 
-    let quiet = OnboardingAgents([try hosted("a", state: "working"), try hosted("b", state: "stopped")])
+    let quiet = OnboardingAgents([try hosted("a", state: "working"), try hosted("b", state: "stopped")], canAnswer: here)
     #expect(quiet.running == 1 && quiet.waiting.isEmpty)
 
     let busy = OnboardingAgents([
@@ -132,8 +134,10 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
         try hosted("b", state: "waiting_input"),
         try hosted("c", state: "waiting_input"),
         try hosted("d", state: "working"),
-    ])
-    #expect(busy.running == 5)
+        // A failed agent asks nothing.
+        try hosted("e", state: "error"),
+    ], canAnswer: here)
+    #expect(busy.running == 6)
     #expect(busy.waiting.map(\.agent.agentSessionID) == ["a", "b", "c", "remote"])
     #expect(busy.shown.map(\.agent.agentSessionID) == ["a", "b", "c"])
 }
