@@ -1598,7 +1598,7 @@ private struct FleetWorkInspector: View {
                     if work.lane == .finished {
                         HStack(spacing: 8) {
                             if decidesFirst {
-                                Label("Finished · waiting for your decision", systemImage: "checkmark.circle")
+                                Label("Waiting for your decision", systemImage: "exclamationmark.circle")
                             } else {
                                 Label("Finished", systemImage: "checkmark.circle")
                             }
@@ -1622,10 +1622,13 @@ private struct FleetWorkInspector: View {
                         finish: finishRow
                     )
                     if decidesFirst { now }
-                    section("Stages") {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(work.stages.enumerated()), id: \.offset) { index, stage in
-                                FleetStageRow(stage: stage, isLast: index == work.stages.count - 1)
+                    // One stage is the agent listed right below.
+                    if work.stages.count > 1 {
+                        section("Stages") {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(work.stages.enumerated()), id: \.offset) { index, stage in
+                                    FleetStageRow(stage: stage, isLast: index == work.stages.count - 1)
+                                }
                             }
                         }
                     }
@@ -1659,13 +1662,17 @@ private struct FleetWorkInspector: View {
         case .finished: .green
         }
         VStack(alignment: .leading, spacing: 10) {
-            Text(laneTitle)
-                .font(TendType.label.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(finishedSilently ? String(localized: "Its turn ended without a message.") : FleetScreenQuestions.headline(work))
-                .font(TendType.body.weight(work.lane == .needsYou ? .semibold : .regular))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            // Under the result it reported, that it said nothing else only
+            // reads as if there were no result.
+            if !(decidesFirst && finishedSilently) {
+                Text(laneTitle)
+                    .font(TendType.label.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(finishedSilently ? String(localized: "Its turn ended without a message.") : FleetScreenQuestions.headline(work))
+                    .font(TendType.body.weight(work.lane == .needsYou ? .semibold : .regular))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             if work.lane == .needsYou, let focus = work.focus {
                 FleetAskedContext(agent: focus.agent)
             }
@@ -1988,17 +1995,28 @@ struct FleetEmptyBoard: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TendSpace.xl) {
-                Text("No tasks yet")
-                    .font(TendType.page)
-                MacUsageGuideButton()
-                    .buttonStyle(.link)
-                if showSessions {
-                    FleetExistingSessions(model: model)
-                    Button("Take the tour") {
-                        openWindow(id: OnboardingPreferences.windowID)
-                        NSApp.activate(ignoringOtherApps: true)
+                VStack(alignment: .leading, spacing: TendSpace.s) {
+                    Text("Nothing here yet")
+                        .font(TendType.page)
+                    Text("Run Claude Code or Codex in a terminal session and it appears here by itself. There is nothing to connect. Or start your first agent here:")
+                        .font(TendType.body)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Start task") { model.presentStartTask() }
+                        .buttonStyle(.tendPrimary)
+                        .disabled(!model.isConnected || model.isStartingWork)
+                }
+                if showSessions { FleetExistingSessions(model: model) }
+                HStack(spacing: TendSpace.l) {
+                    if showSessions {
+                        Button("Take the tour") {
+                            openWindow(id: OnboardingPreferences.windowID)
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                        .buttonStyle(.link)
                     }
-                    .buttonStyle(.link)
+                    MacUsageGuideButton()
+                        .buttonStyle(.link)
                 }
             }
             .frame(maxWidth: 620, alignment: .leading)

@@ -26,6 +26,10 @@ struct WatchLivePanePanel: View {
         pane.host.local || pane.host.mode == "control"
     }
 
+    private var offersChoice: Bool {
+        !screenUnread && pane.hosted.map { FleetScreenQuestion.isChoice($0, screenLine: screenLine) } == true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
@@ -43,17 +47,20 @@ struct WatchLivePanePanel: View {
                     .font(TendType.monoSmall)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text(attachedSessionID == nil ? "Read-only" : "Fitted · Interactive")
-                    .font(TendType.meta.weight(.medium))
-                    .foregroundStyle(attachedSessionID == nil ? Color.secondary : Color.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                    .help(
-                        attachedSessionID == nil
-                            ? "The preview preserves the pane's current tmux dimensions"
-                            : "This pane is temporarily zoomed and follows the Live Pane size; tmux settings are restored on detach"
-                    )
+                // Beside Type Here the word contradicted the button.
+                if attachedSessionID != nil || !canAttach {
+                    Text(attachedSessionID == nil ? "Read-only" : "Fitted · Interactive")
+                        .font(TendType.meta.weight(.medium))
+                        .foregroundStyle(attachedSessionID == nil ? Color.secondary : Color.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .help(
+                            attachedSessionID == nil
+                                ? "The preview preserves the pane's current tmux dimensions"
+                                : "This pane is temporarily zoomed and follows the Live Pane size; tmux settings are restored on detach"
+                        )
+                }
                 Spacer(minLength: 4)
                 if model.isAttachingPane {
                     ProgressView().controlSize(.mini)
@@ -64,7 +71,8 @@ struct WatchLivePanePanel: View {
                     } label: {
                         Label("Type Here", systemImage: "keyboard")
                     }
-                    .buttonStyle(.tendPrimary)
+                    // The answers above come first when there are any.
+                    .buttonStyle(TendButtonStyle(kind: offersChoice ? .secondary : .primary))
                     .controlSize(.small)
                     .disabled(model.isAttachingPane || !canAttach)
                     .help(canAttach ? "Attach this pane here and enable keyboard input" : "This host is available in observe mode only")
@@ -882,7 +890,7 @@ struct FleetPaneInspector: View {
     /// Under a waiting agent's question, only what it said besides it.
     private var hasOverview: Bool {
         guard let agent = pane.agent, FleetScreenQuestion.waits(agent) else { return true }
-        return agent.recap?.nonEmpty != nil || agent.lastResponse?.nonEmpty != nil || latestActivity(agent) != nil
+        return agent.recap?.nonEmpty != nil || agent.lastResponse?.nonEmpty != nil
     }
 
     @ViewBuilder

@@ -811,8 +811,15 @@ private struct FleetPaneWorkspace: View {
                 TendAgentActionBar(model: model, target: target)
             }
             // WS-D: the Changes tab carries the pending review comment count.
-            TendTextTabs(items: PaneModule.allCases, selection: $module) {
+            TendTextTabs(items: PaneModule.allCases.filter { $0 != .collaborate || module == .collaborate }, selection: $module) {
                 $0 == .changes ? ChangesTab.title(for: pane, drafts: reviewDrafts) : $0.title
+            }
+            if module != .collaborate {
+                Button { module = .collaborate } label: {
+                    Label("Collaborate", systemImage: "person.2")
+                }
+                .buttonStyle(.tendIcon)
+                .help("Collaborate")
             }
             Button {
                 Task { await model.refresh() }

@@ -80,21 +80,8 @@ struct WorkDetailView: View {
                     }
                 }
 
-                WorkPromptComposer(work: work, model: model)
-
-                WorkResultSection(
-                    work: work,
-                    model: model,
-                    feed: model.homeBoard.decisionFeed,
-                    openRevision: { revisionTarget = $0 },
-                    viewChanges: { start in
-                        changesStart = start
-                        tab = .changes
-                    }
-                )
-
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Collaborators")
+                    Text("Agents")
                         .font(TendType.cardTitle)
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
                         ForEach(work.participants) { participant in
@@ -126,6 +113,19 @@ struct WorkDetailView: View {
                         }
                     }
                 }
+
+                WorkResultSection(
+                    work: work,
+                    model: model,
+                    feed: model.homeBoard.decisionFeed,
+                    openRevision: { revisionTarget = $0 },
+                    viewChanges: { start in
+                        changesStart = start
+                        tab = .changes
+                    }
+                )
+
+                WorkPromptComposer(work: work, model: model)
             }
             .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -484,11 +484,11 @@ struct FleetAgentDetailView: View {
                             Button {
                                 model.openInLiveWatch(participant)
                             } label: {
-                                Label("Open in Watch", systemImage: "rectangle.on.rectangle")
+                                Label("Open in Explore", systemImage: "rectangle.on.rectangle")
                             }
                             .buttonStyle(.tendSecondary)
                             .disabled(participant.pane == nil)
-                            .help("Follow this agent's pane in Watch")
+                            .help("Follow this agent's pane in Explore")
                         }
                         // Whatever the enabled modules offer for this agent;
                         // nothing at all when none is switched on.

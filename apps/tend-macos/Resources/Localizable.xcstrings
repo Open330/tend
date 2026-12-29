@@ -51,6 +51,16 @@
         }
       }
     },
+    "Agents that need you · %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인이 필요한 에이전트 · %lld"
+          }
+        }
+      }
+    },
     "Agents working in the same task" : {
       "localizations" : {
         "ko" : {
@@ -91,12 +101,22 @@
         }
       }
     },
-    "Finished · waiting for your decision" : {
+    "Follow this agent's pane in Explore" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "완료 · 결정을 기다리는 중"
+            "value" : "이 에이전트의 페인을 탐색에서 봅니다"
+          }
+        }
+      }
+    },
+    "How far back to look" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "얼마나 이전까지 볼지 정합니다"
           }
         }
       }
@@ -161,6 +181,46 @@
         }
       }
     },
+    "Nothing here yet" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 아무것도 없습니다"
+          }
+        }
+      }
+    },
+    "Open in Explore" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "탐색에서 열기"
+          }
+        }
+      }
+    },
+    "Pick an answer" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "답을 고르세요"
+          }
+        }
+      }
+    },
+    "Pick your answers" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "답을 모두 고르세요"
+          }
+        }
+      }
+    },
     "Press Type Here there to answer in its terminal" : {
       "localizations" : {
         "ko" : {
@@ -221,12 +281,32 @@
         }
       }
     },
+    "Run Claude Code or Codex in a terminal session and it appears here by itself. There is nothing to connect. Or start your first agent here:" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "터미널 세션에서 Claude Code나 Codex를 실행하면 여기에 저절로 나타납니다. 따로 연결할 것은 없습니다. 여기에서 첫 에이전트를 시작해도 됩니다:"
+          }
+        }
+      }
+    },
     "Tend could not read its screen." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "화면을 읽지 못했습니다."
+          }
+        }
+      }
+    },
+    "Tend sees these terminal sessions and leaves them as they are." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend는 이 터미널 세션을 보기만 하고 바꾸지 않습니다."
           }
         }
       }
@@ -287,6 +367,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 작업이 닫힐 수 있습니다."
+          }
+        }
+      }
+    },
+    "Waiting for your decision" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결정을 기다리는 중"
           }
         }
       }
@@ -2061,16 +2151,6 @@
         }
       }
     },
-    "Follow this agent's pane in Watch" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "모니터링에서 이 에이전트의 페인을 따라갑니다"
-          }
-        }
-      }
-    },
     "Shift+E toggles idle sessions in CLI Watch." : {
       "localizations" : {
         "ko" : {
@@ -2321,16 +2401,6 @@
         }
       }
     },
-    "No tasks yet" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "아직 작업이 없습니다"
-          }
-        }
-      }
-    },
     "New task" : {
       "localizations" : {
         "ko" : {
@@ -2377,16 +2447,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "메시지 열기"
-          }
-        }
-      }
-    },
-    "Open in Watch" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "모니터링에서 열기"
           }
         }
       }
@@ -7077,16 +7137,6 @@
         }
       }
     },
-    "Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tend는 이 터미널 세션을 보기만 하고 그대로 둡니다. 여기서 에이전트를 시작하면 홈에 저절로 나타납니다."
-          }
-        }
-      }
-    },
     "tendd sent changes this app cannot read" : {
       "localizations" : {
         "ko" : {
@@ -7413,16 +7463,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "대기 중: 작업에 에이전트가 여러 개 있습니다. 하나를 지정하세요"
-          }
-        }
-      }
-    },
-    "Watch" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "모니터링"
           }
         }
       }
@@ -8494,16 +8534,6 @@
         }
       }
     },
-    "Ask tend's Ask provider to organize these results" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tend의 Ask 제공자에게 결과 정리를 맡깁니다"
-          }
-        }
-      }
-    },
     "Ask a headless agent a question. You can return to this conversation and continue it later." : {
       "localizations" : {
         "ko" : {
@@ -9052,16 +9082,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "카드"
-          }
-        }
-      }
-    },
-    "Choice on screen" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "화면의 선택지"
           }
         }
       }
@@ -9645,16 +9665,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 윈도우의 협업"
-          }
-        }
-      }
-    },
-    "Collaborators" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "협업자"
           }
         }
       }

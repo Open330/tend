@@ -101,7 +101,7 @@ struct FleetChoicePanel<Fallback: View>: View {
     private var choiceBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Choice on screen")
+                Text(dialog?.isMultipleSelection == true ? "Pick your answers" : "Pick an answer")
                     .font(TendType.label.weight(.semibold))
                     .foregroundStyle(.orange)
                 Spacer()

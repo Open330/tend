@@ -51,14 +51,14 @@ struct InboxAgentRequestCard: View {
                 }
                 Spacer(minLength: 8)
                 Button(action: openInLiveWatch) {
-                    Label("Open in Watch", systemImage: "rectangle.on.rectangle")
+                    Label("Open in Explore", systemImage: "rectangle.on.rectangle")
                 }
                 .buttonStyle(.tendPrimary)
                 .disabled(participant.pane == nil)
                 .help(
                     participant.pane == nil
                         ? "This agent is not attached to a pane"
-                        : "Follow this agent's pane in Watch"
+                        : "Follow this agent's pane in Explore"
                 )
             }
 

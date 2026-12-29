@@ -89,6 +89,8 @@ struct DesignCaptureTests {
     private func workbench(_ model: AppModel, scheme: ColorScheme) async throws {
         let window = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: CGSize(width: 1440, height: 900))
         defer { window.close() }
+        // Its status bar says "Connecting" for its first seconds.
+        try await window.settle(seconds: 4)
         for (layout, name) in [(FleetCardLayout.focus, "home"), (.emphasis, "home-board"), (.compact, "home-compact")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             model.select(.workBoard)
@@ -149,6 +151,9 @@ struct DesignCaptureTests {
         // review filed for it, its changes) beside the board.
         if let unit = model.homeBoard.works.first(where: { $0.agents.contains { $0.agent.agentSessionID == "s-billing" } })
             ?? model.homeBoard.works.first {
+            // In the list Home opens with, not the board.
+            UserDefaults.standard.set(FleetCardLayout.focus.rawValue, forKey: TendPreferences.homeCardLayoutKey)
+            defer { UserDefaults.standard.set(FleetCardLayout.emphasis.rawValue, forKey: TendPreferences.homeCardLayoutKey) }
             let inspector = OffscreenWindow(FleetHomeView(model: model, homeBoard: model.homeBoard, selecting: unit.id).environmentObject(model),
                                             scheme: scheme, size: CGSize(width: 1440, height: 900))
             defer { inspector.close() }
@@ -172,6 +177,9 @@ struct DesignCaptureTests {
         var details: [(TendSidebarSelection, String)] = []
         if let agent = model.hostedAgents.first { details.append((.agent(agent.id), "detail-agent")) }
         if let host = model.fleetHosts.first { details.append((.host(host.id), "detail-host")) }
+        // Opened from Explore, whose side bar stays beside it.
+        model.select(.watch)
+        try await window.settle(seconds: 1)
         for (selection, name) in details {
             model.select(selection)
             try await window.settle(seconds: 2)
