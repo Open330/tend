@@ -97,6 +97,15 @@ fn reason(agent: &Agent) -> Option<&'static str> {
         {
             Some("approval_required")
         }
+        AgentState::WaitingChoice
+            if agent.kind == AgentKind::ClaudeCode
+                && agent
+                    .last_notification
+                    .as_deref()
+                    .is_some_and(|note| note.starts_with(crate::screen::SCREEN_QUESTION)) =>
+        {
+            Some("input_required")
+        }
         AgentState::WaitingInput if agent.last_notification.is_some() => Some("input_required"),
         _ => None,
     }
@@ -1000,6 +1009,16 @@ mod tests {
         expired.state = AgentState::WaitingChoice;
         expired.last_notification = Some(crate::provider_approval::OPEN_AGENT.into());
         assert_eq!(reason(&expired), Some("approval_required"));
+        // A question Claude asks holds the request too, as input.
+        expired.last_notification = Some("Claude asks: Which database?".into());
+        assert_eq!(reason(&expired), Some("input_required"));
+        // A rule written for what an agent reports never reads its words.
+        assert_eq!(
+            crate::automation::AutomationSubject::from_agent(&expired)
+                .last_notification
+                .as_deref(),
+            Some("waiting on AskUserQuestion")
+        );
     }
 
     #[tokio::test]

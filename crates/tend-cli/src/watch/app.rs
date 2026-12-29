@@ -817,8 +817,7 @@ impl App {
                 );
                 let summary = tend::prompt_headline(
                     agent
-                        .last_notification
-                        .as_deref()
+                        .current_notice()
                         .or(agent.last_response.as_deref())
                         .or(agent.last_prompt.as_deref())
                         .unwrap_or(""),

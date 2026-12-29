@@ -161,11 +161,6 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
             // The row already names the agent and marks a question.
             let note = note
                 .strip_prefix(tend::screen::SCREEN_QUESTION)
-                .filter(|_| {
-                    agent
-                        .session_id
-                        .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
-                })
                 .unwrap_or(note);
             return format!("{}{note}", if marked { "⚠ " } else { "? " });
         }
@@ -934,7 +929,7 @@ mod tests {
         assert!(few.contains("? Which database 4?"), "{few}");
         let mut hooked = agent("h", AgentState::WaitingInput, Duration::minutes(4), "go");
         hooked.last_notification = Some("Claude asks: Deploy?".into());
-        assert_eq!(row_text(&hooked, false), "? Claude asks: Deploy?");
+        assert_eq!(row_text(&hooked, false), "? Deploy?");
         let many = render(FEW_WAITS + 1);
         assert!(many.contains("shop · local (6)"), "{many}");
         assert!(!many.contains("Which database"), "{many}");

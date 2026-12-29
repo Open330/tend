@@ -96,8 +96,7 @@ fn inspector_rule(width: u16, theme: WatchThemeSpec) -> Line<'static> {
 pub(super) fn inspector_agent_summary(agent: &Agent) -> String {
     tend::prompt_headline(
         agent
-            .last_notification
-            .as_deref()
+            .current_notice()
             .or(agent.summary_text())
             .or(agent.last_prompt.as_deref())
             .unwrap_or("—"),

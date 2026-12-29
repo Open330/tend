@@ -33,3 +33,16 @@ private func agent(_ fields: [String: Any]) throws -> TendAgent {
     #expect(InboxAgentRequestCard.waitingText(longAsk) == long)
     #expect(FleetAgentDetailView.summaryBelowCard(longAsk, cardShown: true) == nil)
 }
+
+/// An answered question stays in the row's last notification; only a state
+/// that waits or failed shows it.
+@Test func anAnsweredQuestionIsNoLongerWhatTheAgentSays() throws {
+    for state in ["working", "idle"] {
+        let answered = try agent(["state": state, "last_notification": "Claude asks: Which database?",
+                                  "last_response": "Using Postgres."])
+        #expect(answered.currentNotice == nil)
+        #expect(agentActivity(answered) == "Using Postgres.")
+    }
+    let asking = try agent(["state": "waiting_choice", "last_notification": "Claude asks: Which database?"])
+    #expect(asking.currentNotice == "Claude asks: Which database?")
+}

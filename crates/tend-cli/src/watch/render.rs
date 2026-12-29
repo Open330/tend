@@ -837,8 +837,7 @@ fn render_inspector(f: &mut Frame, area: Rect, app: &App, tree_targets: Option<&
         ]));
         let summary = tend::prompt_headline(
             agent
-                .last_notification
-                .as_deref()
+                .current_notice()
                 .or(agent.last_prompt.as_deref())
                 .unwrap_or("—"),
         )

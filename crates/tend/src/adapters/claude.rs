@@ -21,6 +21,7 @@ use crate::event::{
     AgentEvent, AgentId, AgentKind, NotificationLevel, RateLimitScope, RateLimitSource,
     SubagentSpec,
 };
+use crate::screen::SCREEN_QUESTION;
 use serde::Deserialize;
 use std::path::PathBuf;
 use time::OffsetDateTime;
@@ -158,6 +159,45 @@ pub fn interruptible_choice(message: &str) -> bool {
         || message
             .strip_prefix("waiting on ")
             .is_some_and(is_user_blocking_tool)
+        || message.starts_with(SCREEN_QUESTION)
+}
+
+/// Whether `message` is Claude's own notice of the question the row already
+/// shows (`shown`). It comes seconds after the tool call, and says only that
+/// Claude needs permission.
+pub(crate) fn repeats_question(shown: Option<&str>, message: &str) -> bool {
+    shown.is_some_and(|shown| shown.starts_with(SCREEN_QUESTION))
+        && message
+            .strip_prefix(APPROVAL_NOTIFICATION_PREFIX)
+            .is_some_and(|rest| {
+                matches!(
+                    rest,
+                    "Claude needs your permission"
+                        | "Claude needs your permission to use AskUserQuestion"
+                )
+            })
+}
+
+/// The notice for a question Claude puts to the person: its words, from the
+/// tool's input, worded as when they are read off the screen
+/// ([`crate::screen::claude_question`]).
+#[must_use]
+pub fn question_notice(tool_input: Option<&serde_json::Value>) -> String {
+    let questions = tool_input
+        .and_then(|input| input.get("questions"))
+        .and_then(serde_json::Value::as_array);
+    let first = questions
+        .and_then(|questions| questions.first()?.get("question")?.as_str())
+        .map(|question| question.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|question| !question.is_empty());
+    let Some(first) = first else {
+        return format!("waiting on {ASK_USER_QUESTION}");
+    };
+    let more = match questions.map_or(0, Vec::len) {
+        0 | 1 => String::new(),
+        n => format!(" (1 of {n})"),
+    };
+    format!("{SCREEN_QUESTION}{}{more}", truncate(first, 200))
 }
 
 pub struct ClaudeAdapter;
@@ -257,7 +297,25 @@ pub struct ToolInput {
     /// it with the command shown in the permission dialog.
     #[serde(default)]
     pub command: Option<String>,
+    /// `AskUserQuestion` only. Any shape is accepted: another tool may use
+    /// the same key for something else.
+    #[serde(default)]
+    pub questions: Option<serde_json::Value>,
 }
+
+impl ToolInput {
+    fn question_notice(input: Option<&Self>) -> String {
+        let questions = input.and_then(|input| input.questions.as_ref());
+        question_notice(
+            questions
+                .map(|questions| serde_json::json!({ "questions": questions }))
+                .as_ref(),
+        )
+    }
+}
+
+/// Claude's tool for putting a question with choices to the person.
+pub const ASK_USER_QUESTION: &str = "AskUserQuestion";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Event {
@@ -349,10 +407,14 @@ impl HookAdapter for ClaudeAdapter {
                 id,
                 level: NotificationLevel::NeedsChoice,
                 // Claude's own `Notification` wording for the same dialog.
-                message: format!(
-                    "{APPROVAL_NOTIFICATION_PREFIX}Claude needs your permission to use {}",
-                    input.tool_name.as_deref().unwrap_or("a tool")
-                ),
+                message: if input.tool_name.as_deref() == Some(ASK_USER_QUESTION) {
+                    ToolInput::question_notice(input.tool_input.as_ref())
+                } else {
+                    format!(
+                        "{APPROVAL_NOTIFICATION_PREFIX}Claude needs your permission to use {}",
+                        input.tool_name.as_deref().unwrap_or("a tool")
+                    )
+                },
                 at,
             },
             Event::Stop => {
@@ -462,7 +524,11 @@ fn pre_tool_event(
         AgentEvent::NotificationFired {
             id,
             level: NotificationLevel::NeedsChoice,
-            message: format!("waiting on {tool_name}"),
+            message: if tool_name == ASK_USER_QUESTION {
+                ToolInput::question_notice(tool_input.as_ref())
+            } else {
+                format!("waiting on {tool_name}")
+            },
             at,
         }
     } else {
@@ -498,7 +564,7 @@ fn pre_tool_event(
 /// closed-set on purpose: an unknown tool default-routes to the
 /// "agent is working" path so we don't accidentally over-flip.
 fn is_user_blocking_tool(name: &str) -> bool {
-    matches!(name, "AskUserQuestion" | "ExitPlanMode")
+    matches!(name, ASK_USER_QUESTION | "ExitPlanMode")
 }
 
 // ---------------------------------------------------------------------------
@@ -714,6 +780,7 @@ mod tests {
             subagent_type: None,
             description: Some("Run tests".into()),
             command: Some("npm test".into()),
+            questions: None,
         });
         match ClaudeAdapter::normalize(Event::PreToolUse, input, None) {
             AgentEvent::ToolStarted { command, .. } => {
@@ -726,6 +793,7 @@ mod tests {
             subagent_type: None,
             description: None,
             command: Some("not a shell".into()),
+            questions: None,
         });
         match ClaudeAdapter::normalize(Event::PreToolUse, edit, None) {
             AgentEvent::ToolStarted { command, .. } => assert_eq!(command, None),
@@ -767,6 +835,54 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_quoted_from_its_tool_call() {
+        let asked = |event, questions: serde_json::Value| {
+            let raw = serde_json::json!({
+                "session_id": "s", "tool_name": "AskUserQuestion",
+                "tool_input": {"questions": questions},
+            });
+            let input: Input = serde_json::from_value(raw).unwrap();
+            match ClaudeAdapter::normalize(event, input, None) {
+                AgentEvent::NotificationFired { level, message, .. } => {
+                    assert_eq!(level, NotificationLevel::NeedsChoice);
+                    assert!(interruptible_choice(&message), "{message}");
+                    message
+                }
+                other => panic!("expected NotificationFired, got {other:?}"),
+            }
+        };
+        for event in [Event::PreToolUse, Event::PermissionNotice] {
+            assert_eq!(
+                asked(
+                    event,
+                    serde_json::json!([{"question": "Which\n database?"}])
+                ),
+                "Claude asks: Which database?"
+            );
+            assert_eq!(
+                asked(
+                    event,
+                    serde_json::json!([{"question": "Which?"}, {"question": "When?"}])
+                ),
+                "Claude asks: Which? (1 of 2)"
+            );
+            for odd in [
+                serde_json::json!("text"),
+                serde_json::json!([]),
+                serde_json::json!([{"question": " "}]),
+                serde_json::json!([{"question": 3}]),
+            ] {
+                assert_eq!(asked(event, odd), "waiting on AskUserQuestion");
+            }
+        }
+        // Another tool's own `questions` never fails the hook.
+        let other = serde_json::json!({
+            "session_id": "s", "tool_name": "Bash", "tool_input": {"questions": 4},
+        });
+        assert!(serde_json::from_value::<Input>(other).is_ok());
+    }
+
+    #[test]
     fn pre_tool_use_for_exit_plan_mode_also_blocks() {
         let ev = ClaudeAdapter::normalize(Event::PreToolUse, pretool_input("ExitPlanMode"), None);
         assert!(matches!(
@@ -803,6 +919,7 @@ mod tests {
             subagent_type: Some("Explore".into()),
             description: Some("map the codebase".into()),
             command: None,
+            questions: None,
         });
         let ev = ClaudeAdapter::normalize(Event::PreToolUse, input, None);
         match ev {

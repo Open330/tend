@@ -206,7 +206,7 @@ private struct WorkParticipantCard: View {
         participant.agent.lastResponse
             ?? participant.agent.recap
             ?? participant.agent.aiTitle
-            ?? participant.agent.lastNotification
+            ?? participant.agent.currentNotice
             ?? participant.agent.lastPrompt
     }
 
@@ -429,7 +429,7 @@ struct FleetAgentDetailView: View {
     /// card above already shows that text (or, once it shows the prompt, the
     /// prompt). Each fact is said once on this screen.
     static func summaryBelowCard(_ agent: TendAgent, cardShown: Bool) -> String? {
-        let candidates = [agent.lastResponse, agent.recap, agent.lastNotification, agent.aiTitle, agent.lastPrompt]
+        let candidates = [agent.lastResponse, agent.recap, agent.currentNotice, agent.aiTitle, agent.lastPrompt]
         guard let summary = candidates.lazy.compactMap({ $0 }).first(where: { !$0.isEmpty }) else { return nil }
         guard cardShown else { return summary }
         if summary == InboxAgentRequestCard.waitingText(agent) || summary == agent.lastPrompt { return nil }
@@ -1003,7 +1003,7 @@ private struct WindowAgentReportCard: View {
     private var summary: String? {
         presentText(pane.agent?.lastResponse)
             ?? presentText(pane.agent?.recap)
-            ?? presentText(pane.agent?.lastNotification)
+            ?? presentText(pane.agent?.currentNotice)
             ?? presentText(pane.agent?.lastPrompt)
     }
 
@@ -1343,7 +1343,7 @@ private func fleetPaneDisplayTitle(_ pane: TendWatchPane) -> String {
 private func fleetPaneSummary(_ pane: TendWatchPane) -> String? {
     presentText(pane.agent?.lastResponse)
         ?? presentText(pane.agent?.recap)
-        ?? presentText(pane.agent?.lastNotification)
+        ?? presentText(pane.agent?.currentNotice)
         ?? presentText(pane.agent?.lastPrompt)
         ?? presentText(pane.pane.currentPath)
 }

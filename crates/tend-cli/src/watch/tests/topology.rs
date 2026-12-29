@@ -1203,6 +1203,27 @@ fn window_summary_aggregates_all_child_agent_activity() {
     assert_eq!(summary, "2 agents · review auth / edit auth");
 }
 
+/// The row of an answered agent kept saying what it had asked.
+#[test]
+fn a_row_quotes_a_question_only_while_it_waits() {
+    for (state, shown) in [
+        (AgentState::WaitingChoice, "Claude asks: Which database?"),
+        (AgentState::Working, "add the orders table"),
+        (AgentState::Idle, "add the orders table"),
+    ] {
+        let panes = vec![fake_topology_pane(
+            "default", "$1", "shop", "@1", "api", 0, "%1", 0,
+        )];
+        let mut agent = topology_agent("one", "%1", "default", state, "add the orders table", 1);
+        agent.last_notification = Some("Claude asks: Which database?".into());
+        let app = topology_watch(WatchView::Pane, vec![agent], panes);
+        for layout in [WatchLayout::Tree, WatchLayout::Swarm] {
+            let summary = window_node_summary(&app.topology.sessions[0].windows[0], layout);
+            assert!(summary.contains(shown), "{state:?} {summary}");
+        }
+    }
+}
+
 #[test]
 fn window_summary_folds_duplicate_activity_and_handles_bare_panes() {
     let panes = vec![

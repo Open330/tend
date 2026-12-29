@@ -301,8 +301,8 @@ struct NowBox: View {
         let label = agent.status.needsAttention ? String(localized: "Needs your decision")
             : agent.running ? String(localized: "Now") : String(localized: "Last result")
         let text = agent.status.needsAttention
-            ? (agent.lastNotification ?? String(localized: "Waits for your answer in its pane."))
-            : (agent.running ? (agent.recap ?? agent.lastNotification ?? agent.lastPrompt) : (agent.lastResponse ?? agent.recap))
+            ? (agent.currentNotice ?? String(localized: "Waits for your answer in its pane."))
+            : (agent.running ? (agent.recap ?? agent.lastPrompt) : (agent.lastResponse ?? agent.recap))
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text(label.uppercased()).font(TendType.section).tracking(0.4).foregroundStyle(tint)

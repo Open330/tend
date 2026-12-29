@@ -1076,16 +1076,18 @@ pub struct AutomationSubject {
 /// presses a key on such words was written for what an agent reports, so for
 /// that row it stays the generic wait it always was. The text itself says
 /// where it came from, whatever the row's state or model has become since.
+/// The same goes for a question quoted from Claude's tool call
+/// ([`crate::adapters::claude::question_notice`]).
 fn actionable_notification(agent: &Agent) -> Option<String> {
     let message = agent.last_notification.as_deref()?;
+    let question = message.starts_with(crate::screen::SCREEN_QUESTION);
     let read_off_screen = agent
         .session_id
-        .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX)
-        && message.starts_with(crate::screen::SCREEN_QUESTION);
-    Some(if read_off_screen {
-        "claude is waiting".to_owned()
-    } else {
-        message.to_owned()
+        .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX);
+    Some(match (question, read_off_screen) {
+        (true, true) => "claude is waiting".to_owned(),
+        (true, false) => format!("waiting on {}", crate::adapters::claude::ASK_USER_QUESTION),
+        (false, _) => message.to_owned(),
     })
 }
 
