@@ -9,6 +9,8 @@ the daemon counts every command and byte the relay really sends and receives,
 and each poll must stay within its own budget, so one bad poll cannot hide in
 a total. The budgets are counts and sizes, never elapsed time. No SSH, network
 or multiplexer.
+
+The same daemon then answers exact request id reads (`check_request_ids`).
 """
 import collections
 import contextlib
@@ -40,6 +42,9 @@ FIXED_LIMITS = {("request bytes", "hello"): 256, ("request bytes", "decision_que
                 ("reply bytes", "hello"): 8 * 1024}
 # Two full pages, and what a card may carry besides its summary.
 COLD_BYTES = 2 * LIMIT * (SUMMARY_BYTES + 1024)
+
+REQUEST_IDS_CAPABILITY = "collaboration_request_ids_v1"
+MAX_REQUEST_IDS = 100  # In one read; tendd matches nothing past it.
 
 
 class Traffic:
@@ -232,6 +237,48 @@ def file_review(host, number):
         "requested_by": {"kind": "agent"}})["review_item"]["id"]
 
 
+def check_request_ids(ipc):
+    """The request behind a filed review is found by exact id, without its text.
+
+    Read over IPC as `tend review aging` does; the command itself lists only
+    results at least a day old, which none filed here can be.
+    """
+    assert REQUEST_IDS_CAPABILITY in ipc("hello")["capabilities"], f"tendd lacks {REQUEST_IDS_CAPABILITY}"
+    filed = ipc("review_create", review={
+        "target": {"kind": "request", "request_id": "ordinary-card"},
+        "summary": "Result of a request", "requested_by": {"kind": "agent"}})["review_item"]["id"]
+    linked = ipc("review_get", id=filed)["review_item"]["target"]["request_id"]
+
+    def read(metadata_only=True, **query):
+        answer = ipc("collaboration_list", origin={"pane": "", "console": True}, mailbox="all", scope="all",
+                     metadata_only=metadata_only, query={"limit": MAX_REQUEST_IDS, **query})
+        return answer, {request["id"]: request for request in answer["collaboration_page"]["requests"]}
+
+    # Both requests are there to be mixed up, with text that could leak.
+    _, everything = read(metadata_only=False)
+    for card in (linked, "external-card"):
+        assert everything[card]["body"] == f"Synthetic {card}?", f"{card} was not seeded with its text"
+
+    unknown = [f"unknown-{number}" for number in range(MAX_REQUEST_IDS)]
+    for label, ids, expected in (
+            ("one id", [linked], [linked]),
+            ("two ids", [linked, "external-card"], ["external-card", linked]),
+            ("repeated and unknown ids", [linked, linked, unknown[0]], [linked]),
+            ("only unknown ids", unknown, []),
+            ("no ids", [], []),
+            ("as many ids as allowed", [linked, *unknown[1:]], [linked]),
+            ("one id too many", [linked, *unknown], [])):
+        answer, found = read(request_ids=ids)
+        page = answer["collaboration_page"]
+        shown = [request["id"] for request in page["requests"]]
+        assert (sorted(shown), page["total"], page["has_more"]) == (expected, len(expected), False), (
+            f"{label}: found {shown[:3]}, total {page['total']}, more {page['has_more']}, expected {expected}")
+        for card, request in found.items():
+            assert request["status"] == "queued", f"{label}: {card} is {request['status']}"
+        assert "Synthetic" not in json.dumps(answer), f"{label}: a metadata read carried a request's text"
+    print("Requests were found by exact id only, without their text.")
+
+
 def main():
     tend, tendd = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     # Unwind on termination too, so the daemon and scratch home always go.
@@ -252,6 +299,7 @@ def main():
                 relay.finish()
                 late = [key for key in traffic.take() if key[0] in ("commands", "frames")]
                 assert not late, f"Traffic after the last poll: {late}"
+            check_request_ids(host.ipc)  # Past the meter, once nothing is counted.
 
 
 if __name__ == "__main__":

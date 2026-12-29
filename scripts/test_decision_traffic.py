@@ -102,6 +102,41 @@ class BudgetTests(unittest.TestCase):
                     console.take([dict(answer, decision_queue_unchanged=True)] * 3)
 
 
+class RequestIdsTests(unittest.TestCase):
+    def check(self, fault=None):
+        def ipc(kind, **body):
+            if kind == "hello":
+                return {"capabilities": [] if fault == "no capability" else [check.REQUEST_IDS_CAPABILITY]}
+            if kind != "collaboration_list":
+                return {"review_item": {"id": "review", "target": {"request_id": "ordinary-card"}}}
+            ids = body["query"].get("request_ids")
+            if fault == "filter ignored" or (fault == "empty is no filter" and ids == []):
+                ids = None
+            elif ids and len(ids) > check.MAX_REQUEST_IDS and fault != "unbounded":
+                ids = []
+            hidden = body["metadata_only"] and fault != "text leaked"
+            rows = [{"id": card, "status": "queued", "body": "" if hidden else f"Synthetic {card}?"}
+                    for card in ("external-card", "ordinary-card") if ids is None or card in ids]
+            total = 2 if fault == "unfiltered total" else len(rows)
+            return {"collaboration_page": {"requests": rows, "total": total, "has_more": False}}
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            check.check_request_ids(ipc)
+
+    def test_an_exact_bounded_filter_passes_and_each_fault_fails(self):
+        self.check()
+        for fault, message in {
+            "no capability": "tendd lacks collaboration_request_ids_v1",
+            "filter ignored": "^one id: found",
+            "unfiltered total": "^one id: found .* total 2",
+            "text leaked": "^one id: a metadata read carried",
+            "empty is no filter": "^no ids: found",
+            "unbounded": "^one id too many: found",
+        }.items():
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                self.check(fault)
+
+
 class MeterTests(unittest.TestCase):
     def test_the_meter_counts_exact_bytes_and_changes_none(self):
         class Daemon(socketserver.StreamRequestHandler):
