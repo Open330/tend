@@ -2400,7 +2400,7 @@ async fn work_confirmed_absence_after_resend_window_slows_readback() {
 }
 
 #[tokio::test]
-async fn expired_absent_legacy_send_keeps_alert_and_final_read_without_resending() {
+async fn expired_absent_send_is_read_daily_and_keeps_its_alert_without_resending() {
     let rig = rig(json!([agent("s1", "%3", "idle")])).await;
     rig.host.lock().unwrap().fail_send = true;
     let (_, receipt) = rig.send(&key(), "s1", "check").await;
@@ -2412,12 +2412,26 @@ async fn expired_absent_legacy_send_keeps_alert_and_final_read_without_resending
     assert_eq!(row().next_check_at, Some(row().updated_at + day));
     rig.state.devices.age_followups(120);
     rig.reconcile_due().await;
-    assert!(row().outcome.alert.is_some());
+    let alert = row().outcome.alert.clone();
+    assert!(alert.is_some());
+    let wait = row().next_check_at.unwrap() - super::now_unix();
+    assert!((day - 60..=day).contains(&wait), "{wait}");
+    // Not asked again before then.
+    let next = row().next_check_at;
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(row().next_check_at, next);
+    // On its own schedule the day after, then no later than the last read.
+    rig.state.devices.age_followups(day + 1);
+    super::followup::reconcile(&rig.state).await;
+    assert!(row().next_check_at > next.map(|at| at - day));
     assert!(!row().outcome.final_read);
+    rig.state.devices.age_followups(3 * day + day / 2);
+    super::followup::reconcile(&rig.state).await;
     assert_eq!(row().next_check_at, Some(row().updated_at + 6 * day));
-    rig.state.devices.age_followups(5 * day);
-    rig.reconcile_due().await;
+    rig.state.devices.age_followups(day);
+    super::followup::reconcile(&rig.state).await;
     assert!(row().outcome.final_read);
+    assert_eq!(row().outcome.alert, alert);
     assert_eq!(stored(&rig, &receipt["id"])["state"], "unknown");
     assert_eq!(rig.attempts(), 1);
 }
@@ -2451,7 +2465,8 @@ async fn assigned_or_unreachable_followups_keep_intermediate_checks() {
             .followup(receipt["id"].as_str().unwrap())
             .unwrap();
         assert_eq!(row.work.is_some(), assigned);
-        assert!(row.next_check_at.unwrap() < row.updated_at + 2 * 24 * 3600);
+        let wait = row.next_check_at.unwrap() - super::now_unix();
+        assert!(wait > 0 && wait <= 8 * 3600, "{wait}");
         assert!(!row.outcome.final_read);
         assert_eq!(rig.attempts(), 1);
     }

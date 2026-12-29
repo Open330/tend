@@ -2002,24 +2002,26 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             && now - after.updated_at >= UNKNOWN_HOLDS_ORDER
         {
             let last = after.updated_at + outcome::LATE_REPLY_KEPT;
-            // A legacy send with no work owner cannot be offered again after
-            // expiry. After a day, a definite miss needs only the final read.
-            // Keep checking assigned work, held requests and silent hosts.
-            let day = after.updated_at + UNKNOWN_KEPT_ASKING;
+            // A send with no work owner cannot be offered again after expiry.
+            // After a day, a definite miss is read once a day until the final
+            // read: a send that still arrives late is seen within a day.
+            // Assigned work, held requests and silent hosts keep their checks.
+            let day = UNKNOWN_KEPT_ASKING;
+            let first_day = after.updated_at + day;
             let next = if after.work.is_none()
                 && after.outcome.tracked
                 && after.reason.is_none()
                 && after.text.is_none()
                 && now >= after.expires_at
-                && now >= day
+                && now >= first_day
                 && after.checks >= 2
             {
-                last
+                (now + day).min(last)
             } else {
                 let next = now + backoff(1, (6 * 3600, 6 * 3600));
                 // Do not delay the first unconfirmed alert past its deadline.
-                if now < day {
-                    next.min(day)
+                if now < first_day {
+                    next.min(first_day)
                 } else {
                     next.min(last)
                 }
