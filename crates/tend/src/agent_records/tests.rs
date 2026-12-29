@@ -1125,3 +1125,221 @@ fn redaction_upgrade_rebuilds_and_purges_previously_cached_plaintext() {
     drop(conn);
     assert!(store.connect().is_err());
 }
+
+fn sample_event(text: &str) -> Event {
+    Event {
+        event_id: "e1".into(),
+        provider: "claude".into(),
+        session_id: "s".into(),
+        cwd: Some("/p".into()),
+        timestamp: Some("2026-10-22T02:00:00Z".into()),
+        kind: "user".into(),
+        text: text.into(),
+        tool_name: None,
+        call_id: Some("c".into()),
+        is_error: Some(false),
+        path: "/p/a.jsonl".into(),
+        line: 3,
+        byte_offset: 42,
+        part: 1,
+        truncated: false,
+    }
+}
+
+#[test]
+fn stored_metadata_omits_text_and_restores_it_from_the_text_column() {
+    for (display, column) in [
+        ("plain 한글 🎉".to_owned(), "plain 한글 🎉".to_owned()),
+        ("a\\nb 한글".to_owned(), "a\\nb 한글\na\nb 한글".to_owned()),
+        (String::new(), String::new()),
+        ("ends with\n".to_owned(), "ends with\n".to_owned()),
+    ] {
+        let mut event = sample_event(&display);
+        let metadata = stored_metadata(&mut event).unwrap();
+        assert_eq!(event.text, display);
+        let value: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(value["text"], "");
+        assert_eq!(value["text_len"], display.len());
+        let restored = stored_event(&metadata, column).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&event).unwrap()
+        );
+    }
+    // Schema 4 rows keep the text in metadata and still read as before.
+    let event = sample_event("old 한글");
+    let old = serde_json::to_string(&event).unwrap();
+    let restored = stored_event(&old, "old 한글\nignored".into()).unwrap();
+    assert_eq!(restored.text, "old 한글");
+    // A length that does not end the displayed text is refused, not guessed.
+    let mut event = sample_event("abc");
+    let metadata = stored_metadata(&mut event).unwrap();
+    assert!(stored_event(&metadata, "abcd".into()).is_err());
+}
+
+fn indexed_texts(store: &RecordStore) -> Vec<(String, String)> {
+    let conn = store.connect().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT metadata,text FROM events ORDER BY rowid")
+        .unwrap();
+    let rows = stmt
+        .query_map([], event_row)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.event_id, e.text)
+        })
+        .collect();
+    rows
+}
+
+/// Rewrites rows to the schema 4 form, with the text duplicated in metadata.
+fn downgrade_rows(store: &RecordStore, every: usize) {
+    let conn = store.connect().unwrap();
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT rowid,metadata,text FROM events ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (i, (rowid, metadata, text)) in rows.into_iter().enumerate() {
+        if i % every == 0 {
+            let event = stored_event(&metadata, text).unwrap();
+            conn.execute(
+                "UPDATE events SET metadata=? WHERE rowid=?",
+                params![serde_json::to_string(&event).unwrap(), rowid],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn indexed_events_store_text_once_and_read_back_exactly() {
+    let (dir, store, roots) = fixture();
+    let path = roots.join("dedup.jsonl");
+    let escaped = "dedup-probe first\\nsecond\\tthird 한글 🎉";
+    write(
+        &path,
+        &[
+            claude("user", json!(escaped), "2026-10-22T02:00:00Z"),
+            claude(
+                "assistant",
+                json!("dedup-probe 평문 답"),
+                "2026-10-22T02:00:01Z",
+            ),
+        ],
+    );
+    let result = store.search(&request("dedup-probe")).unwrap();
+    assert_eq!(result.matches.len(), 2);
+    let conn = store.connect().unwrap();
+    let (metadata, column): (String, String) = conn
+        .query_row(
+            "SELECT metadata,text FROM events WHERE kind='user'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(!metadata.contains("dedup-probe"));
+    assert!(column.starts_with(escaped) && column.len() > escaped.len());
+    let texts = indexed_texts(&store);
+    assert_eq!(texts[0].1, escaped);
+    assert_eq!(texts[1].1, "dedup-probe 평문 답");
+    let hit = result
+        .matches
+        .iter()
+        .find(|h| h.event.kind == "user")
+        .unwrap();
+    assert_eq!(hit.event.text, escaped);
+    let read = store
+        .read(&ReadRequest {
+            event_id: hit.event.event_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(read.events.len(), 2);
+    assert_eq!(read.events[0].text, escaped);
+    assert_eq!(read.events[1].text, "dedup-probe 평문 답");
+    drop(dir);
+}
+
+#[test]
+fn schema_4_cache_migrates_in_place_without_reindexing() {
+    let (dir, store, roots) = fixture();
+    let path = roots.join("migrate.jsonl");
+    let rows: Vec<_> = (0..300)
+        .map(|i| {
+            claude(
+                "user",
+                json!(format!(
+                    "migrate-probe-{i} {} \\n 한글",
+                    "payload ".repeat(500)
+                )),
+                "2026-10-22T02:00:00Z",
+            )
+        })
+        .collect();
+    write(&path, &rows);
+    let mut search = request("migrate-probe");
+    search.limit = 100;
+    let ids = |r: &SearchResult| {
+        r.matches
+            .iter()
+            .map(|h| (h.event.event_id.clone(), h.event.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = ids(&store.search(&search).unwrap());
+    let texts = indexed_texts(&store);
+    // Interrupted migration: both row forms read identically.
+    downgrade_rows(&store, 2);
+    assert_eq!(indexed_texts(&store), texts);
+    downgrade_rows(&store, 1);
+    let mut conn = store.connect().unwrap();
+    let duplicated = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE json_extract(metadata,'$.text')!=''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // No budget: nothing is rewritten and the cache stays at version 4.
+    assert!(!migrate_v4(&mut conn, Duration::ZERO).unwrap());
+    // A saved position is honored: rows before it are not visited again.
+    conn.execute(
+        "INSERT INTO schema5_progress SELECT max(rowid) FROM events",
+        [],
+    )
+    .unwrap();
+    assert!(migrate_v4(&mut conn, MIGRATION_BUDGET).unwrap());
+    assert_eq!(duplicated(&conn), 300);
+    conn.execute_batch("DROP TABLE schema5_progress;").unwrap();
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    conn.execute_batch("VACUUM;PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    let cache = dir.path().join("cache/index.sqlite");
+    let v4_size = fs::metadata(&cache).unwrap().len();
+    let after = store.search(&search).unwrap();
+    assert_eq!(after.coverage.index_bytes, 0, "migration must not reindex");
+    assert_eq!(ids(&after), before);
+    assert_eq!(indexed_texts(&store), texts);
+    let conn = store.connect().unwrap();
+    let version: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, CACHE_SCHEMA_VERSION);
+    assert_eq!(duplicated(&conn), 0);
+    let progress: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='schema5_progress'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(progress, 0);
+    drop(conn);
+    let v5_size = fs::metadata(&cache).unwrap().len();
+    assert!(v5_size * 4 < v4_size * 3, "{v4_size} -> {v5_size}");
+}
