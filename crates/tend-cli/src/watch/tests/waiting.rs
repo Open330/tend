@@ -385,7 +385,7 @@ fn help_starts_with_the_first_screen_and_is_never_clipped() {
             let _ = press_key(&mut app, KeyCode::Char('j'));
             seen.push_str(&draw(&mut app, width, height));
         }
-        for word in help_overlay_text()
+        for word in help_overlay_text(app.watch_cfg.screen)
             .iter()
             .flat_map(|line| line.split_whitespace())
         {
@@ -490,7 +490,7 @@ fn search_on_an_empty_install_opens_the_tree_first() {
 
 #[test]
 fn help_keeps_words_wider_than_the_window() {
-    let text = help_overlay_text();
+    let text = help_overlay_text(WatchScreen::Topology);
     let letters = |line: &str| line.split_whitespace().collect::<String>();
     for width in [6, 14, 25, 38, 60] {
         let lines = super::super::render::help_lines(&text, width);

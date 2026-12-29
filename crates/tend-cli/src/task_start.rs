@@ -176,8 +176,7 @@ fn checkout_choice(args: &Args, selected: &std::path::Path) -> CheckoutChoice {
     match task_start::default_checkout(selected) {
         Ok(task_start::DefaultCheckout::Worktree { base }) => {
             eprintln!(
-                "tend: {base} is the default branch, so the task runs in a separate worktree on a branch of its own. \
-                 Pass --here to run in this checkout."
+                "tend: you are on {base}, so the task gets a worktree and a branch of its own (--here works in this folder)."
             );
             CheckoutChoice::Worktree
         }
@@ -211,13 +210,6 @@ async fn ensure_hooks(
     // Claude takes the hooks for this session alone (`carries_hooks`):
     // nothing of the person's is edited, so there is nothing to ask.
     if crate::agent_launch::carries_hooks(program, &config.launch_options(program.label(), None)) {
-        if !args.json {
-            eprintln!(
-                "tend: your {} settings stay as they are; this task reports to Tend by itself. \
-                 For the ones you start yourself: `tend init`.",
-                program.label()
-            );
-        }
         return Ok(true);
     }
     if args.json || !crate::start::interactive() {

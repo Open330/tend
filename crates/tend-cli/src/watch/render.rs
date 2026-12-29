@@ -212,7 +212,7 @@ fn render_help(f: &mut Frame, body: Rect, app: &mut App) {
     use unicode_width::UnicodeWidthStr;
 
     let theme = watch_theme(app.watch_cfg.theme.unwrap_or_default());
-    let text = help_overlay_text();
+    let text = help_overlay_text(app.watch_cfg.screen);
     let longest = text.iter().map(|line| line.width()).max().unwrap_or(0);
     let width = u16::try_from(longest + 2)
         .unwrap_or(u16::MAX)

@@ -963,17 +963,23 @@ pub(crate) fn apply_outcome_to_app(app: &mut App, outcome: ActionOutcome) {
 /// without going through ratatui. Keep this in sync with the actual
 /// keybinding matrix in `handle_event` — the overlay is the user's
 /// canonical reference.
-pub(crate) fn help_overlay_text() -> Vec<&'static str> {
+/// The first screen has its own short text: its keys are few, and the others
+/// do nothing there.
+pub(crate) fn help_overlay_text(screen: WatchScreen) -> Vec<&'static str> {
+    if screen == WatchScreen::Waiting {
+        return vec![
+            "Who waits for you",
+            "  Enter           go to the agent and answer it there",
+            "  j k             move",
+            "  /               find an agent",
+            "  M               mailbox, where e answers an ask",
+            "  Tab             all panes, and back; ? there lists its keys",
+            "  q               quit",
+        ];
+    }
     vec![
-        "Who waits for you (first screen)",
-        "  Enter           go to the agent and answer it there",
-        "  j k             move",
-        "  Tab             every session, window and pane as a tree; Tab again comes back",
-        "  /               find an agent",
-        "  M               mailbox, where e answers an ask",
-        "  q               quit",
-        "",
         "All panes: filter & navigation",
+        "  Tab             back to who waits for you",
         "  /               filter rows; any key types into it once armed",
         "  Backspace/C-W   edit filter / delete previous word",
         "  Ctrl-U / Esc    clear filter; Esc again backs out / quits",

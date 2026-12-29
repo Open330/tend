@@ -201,9 +201,7 @@ fn choose(cwd: &std::path::Path, language: UiLanguage) -> Result<&'static str> {
 /// to get there.
 pub(crate) fn go_to_waiting_pane(pane: &str) {
     if interactive() {
-        println!(
-            "Opening it now. When you are done, detach with Ctrl-b d (tmux's prefix, then d)."
-        );
+        println!("Opening it. To come back here: Ctrl-b, then d.");
         crate::navigation::jump_to_pane(pane);
     } else {
         println!("Go there with: {}", route_to_pane(pane));

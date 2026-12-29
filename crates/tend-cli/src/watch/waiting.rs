@@ -203,11 +203,15 @@ fn agent_name(agent: &Agent, topology: &TopologySnapshot) -> String {
     let located = locate(agent, topology);
     let name = located
         .map(|(session, window, pane)| {
-            [Some(window.name.as_str()), pane.agent_alias.as_deref()]
-                .into_iter()
-                .flatten()
-                .find(|name| !name.trim().is_empty())
-                .unwrap_or(session)
+            let given = crate::status_triage::is_given_name(&window.name, &pane.current_command);
+            [
+                given.then_some(window.name.as_str()),
+                pane.agent_alias.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|name| !name.trim().is_empty())
+            .unwrap_or(session)
         })
         .or(agent.pane.as_deref())
         .unwrap_or(&agent.session_id);
