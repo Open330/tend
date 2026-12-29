@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -41,7 +42,9 @@ ALIAS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?")
 METRICS = ("non_queue_calls_per_hour", "error_share", "queue_reads_per_hour", "queue_share")
 STATES = ("disabled", "connecting", "online", "degraded", "offline", "auth_failed", "version_skew")
 NOTIFICATIONS = "org.freedesktop.Notifications"
-MALFORMED = (ValueError, KeyError, TypeError, AttributeError)
+HEALTH_LIMIT = 4096  # bytes; the real reply is under 100
+# JSON can also hold Infinity or nest too deeply, and a traceback must not escape.
+MALFORMED = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
 
 
 class Unavailable(Exception):
@@ -228,16 +231,50 @@ def parse_settings(text):
     return tables
 
 
-def dashboard_answers(host, port, timeout):
-    """Whether HTTP answers there. Sends no token: 401 is an answer too."""
-    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+def is_tend_health(body):
+    """Whether this is Tend's /api/health reply: {ok, version, protocol}."""
     try:
-        connection.request("GET", "/api/health")
-        return connection.getresponse().status < 500
-    except (OSError, http.client.HTTPException):
+        data = json.loads(body)
+        version_of(data["version"])
+        return (data.keys() == {"ok", "version", "protocol"}
+                and data["ok"] is True and type(data["protocol"]) is int)
+    except MALFORMED:
         return False
+
+
+def dashboard_answers(host, port, timeout):
+    """Who answers there: "tend", "guarded", "other" or "nobody".
+
+    Sends no token and follows no redirect. A 401 or 403 does not say whose it is.
+    """
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    deadline = None
+    try:
+        connection.connect()
+        # The socket timeout restarts with every byte, so also cap the whole reply.
+        deadline = threading.Timer(timeout, hang_up, [connection.sock])
+        deadline.start()
+        connection.request("GET", "/api/health")
+        response = connection.getresponse()
+        if response.status in (401, 403):
+            return "guarded"
+        if response.status != 200:
+            return "other"
+        body = response.read(HEALTH_LIMIT + 1)
+        return "tend" if len(body) <= HEALTH_LIMIT and is_tend_health(body) else "other"
+    except (OSError, http.client.HTTPException):
+        return "nobody"
     finally:
+        if deadline:
+            deadline.cancel()
         connection.close()
+
+
+def hang_up(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed
 
 
 def is_local(address):
@@ -269,8 +306,15 @@ def check_dashboard(timeout, settings):
         target = address
     if not is_local(target):
         return result("problem", "on, but its bind address is not on this host", enabled=True)
-    if dashboard_answers(str(target), port, timeout):
+    answer = dashboard_answers(str(target), port, timeout)
+    if answer == "tend":
         return result("ok", "on and answering", enabled=True)
+    if answer == "guarded":
+        return result("unknown", "on, but access is restricted, so Tend could not be verified",
+                      enabled=True)
+    if answer == "other":
+        return result("problem", "on, but its configured address did not return Tend's health reply",
+                      enabled=True)
     # Flags or tendd's environment can supply these, so they only explain a failure.
     reason = ""
     if settings.get("auth", "token") != "none" and not str(settings.get("token", "")).strip():

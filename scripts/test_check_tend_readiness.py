@@ -1,11 +1,13 @@
-"""Readiness monitor regressions. No tend, daemon, desktop or network required."""
+"""Readiness monitor regressions. No tend, daemon or desktop; loopback sockets only."""
 import contextlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -61,7 +63,7 @@ class ReadinessTests(unittest.TestCase):
         self.calls = []
         for patcher in (
                 patch.object(ready, "run", self.fake_run),
-                patch.object(ready, "dashboard_answers", return_value=True),
+                patch.object(ready, "dashboard_answers", return_value="tend"),
                 patch.object(ready.sys, "platform", "linux"),
                 patch.dict(ready.os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=/fake")):
             patcher.start()
@@ -150,7 +152,9 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(self.check("traffic")["status"], status)
 
     def test_unavailable_or_malformed_data_is_never_ok(self):
-        for answer in ("not json " + SECRET, "[]", {}, ready.Unavailable("tend exited with 1", SECRET)):
+        for answer in ("not json " + SECRET, "[]", {}, "[" * 200_000,
+                       traffic(current={"counts": {"calls": float("inf"), "failed": 0}}),
+                       ready.Unavailable("tend exited with 1", SECRET)):
             for key in ("fleet", "config", "health"):
                 with self.subTest(key=key, answer=answer), patch.dict(self.answers, {key: answer}):
                     code, out, err = self.main()
@@ -187,7 +191,7 @@ class ReadinessTests(unittest.TestCase):
             settings = {"enabled": True, "bind": "192.0.2.1:7878"}
             self.assertEqual(ready.check_dashboard(1, settings)["status"], "problem")
             ready.dashboard_answers.assert_not_called()
-        ready.dashboard_answers.return_value = False
+        ready.dashboard_answers.return_value = "nobody"
         self.assertIn("no token", ready.check_dashboard(1, {"enabled": True})["detail"])
 
     def test_wildcard_dashboard_is_probed_on_loopback(self):
@@ -245,6 +249,85 @@ class ReadinessTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             ready.main(["--help"])
         self.assertIn("exit codes:", out.getvalue())
+
+
+class DashboardProbeTests(unittest.TestCase):
+    HEALTH = {"ok": True, "version": "1.2.3", "protocol": 7}
+
+    def probe(self, *chunks, timeout=5, delay=0):
+        """Check a dashboard whose one connection is answered with these chunks."""
+        self.request = b""
+
+        def serve():
+            with contextlib.suppress(OSError):
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(10)
+                    self.request = connection.recv(65536)
+                    for chunk in chunks:
+                        connection.sendall(chunk)
+                        time.sleep(delay)
+                    connection.recv(1)  # stay silent until the probe hangs up
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            answer = ready.check_dashboard(timeout, {
+                "enabled": True, "token": SECRET,
+                "bind": f"127.0.0.1:{listener.getsockname()[1]}"})
+            server.join(10)
+            self.assertFalse(server.is_alive())
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):  # no retry or followed redirect
+                listener.accept()
+        self.assertTrue(self.request.startswith(b"GET /api/health "))
+        self.assertNotIn(b"authorization", self.request.lower())
+        self.assertNotIn(SECRET.encode(), self.request)
+        self.assertNotIn(SECRET, json.dumps(answer))
+        return answer["status"]
+
+    def reply(self, status, body, headers=""):
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return self.probe(f"HTTP/1.1 {status} {SECRET}\r\nContent-Length: {len(body)}\r\n"
+                          f"{headers}\r\n".encode() + body)
+
+    def test_only_a_200_tend_health_reply_is_ok(self):
+        self.assertEqual(self.reply(200, self.HEALTH), "ok")
+        for status in (204, 302, 404, 500):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    self.reply(status, b"" if status == 204 else self.HEALTH,
+                               "Location: /elsewhere\r\n" if status == 302 else ""),
+                    "problem")
+
+    def test_guarded_dashboard_is_unknown(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.assertEqual(self.reply(status, self.HEALTH), "unknown")
+
+    def test_unrelated_or_malformed_200_is_a_problem(self):
+        bodies = [b"", b"<html>" + SECRET.encode(), b"\xff", b"[" * 4000, [], {}, {"ok": True},
+                  json.dumps(self.HEALTH).encode() + b" " * ready.HEALTH_LIMIT]
+        bodies += [{**self.HEALTH, **change} for change in (
+            {"ok": 1}, {"ok": False}, {"version": 1}, {"version": SECRET},
+            {"protocol": True}, {"protocol": "7"}, {"protocol": 7.0}, {"extra": SECRET})]
+        for body in bodies:
+            with self.subTest(body=body[:80] if isinstance(body, bytes) else body):
+                self.assertEqual(self.reply(200, body), "problem")
+
+    def test_non_http_answer_is_a_problem(self):
+        self.assertEqual(self.probe(SECRET.encode() + b"\r\n\r\n"), "problem")
+
+    def test_silent_or_trickling_service_ends_at_the_timeout(self):
+        head = b"HTTP/1.1 200 OK\r\n"
+        cases = {"silent": [], "headers": [head + b"X: "] + [b"a"] * 200,
+                 "body": [head + b"Content-Length: 200\r\n\r\n"] + [b" "] * 200}
+        for name, chunks in cases.items():
+            with self.subTest(name=name):
+                started = time.monotonic()
+                self.assertEqual(self.probe(*chunks, timeout=0.3, delay=0.05), "problem")
+                self.assertLess(time.monotonic() - started, 5)
 
 
 class RunTests(unittest.TestCase):
