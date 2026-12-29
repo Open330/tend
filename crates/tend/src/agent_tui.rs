@@ -1195,25 +1195,28 @@ fn composer_at_bottom(screen: &str, kind: AgentKind) -> bool {
 
 /// Whether the row at `at` of `lines` is one of a menu's: another answer is in
 /// the same unbroken block, however many lines a narrow pane wraps each into.
+/// A numbered list someone is typing reads the same; it is taken for a menu,
+/// since a refused prompt can be sent again and an answer cannot be taken back.
 fn in_menu(lines: &[&str], at: usize) -> bool {
     let Some(own) = lines[at].strip_prefix("› ").and_then(answer_row) else {
         return false;
     };
     let row = |line: &&&str| line.starts_with("  ") && !line.trim().is_empty();
-    let next = |line: &&str| answer_row(line);
-    let above = lines[..at].iter().rev().take_while(row).find_map(next);
-    let below = lines[at + 1..].iter().take_while(row).find_map(next);
-    match own {
-        Some(n) => above == Some(n.checked_sub(1)) || below == Some(n.checked_add(1)),
-        None => above == Some(None) || below == Some(None),
-    }
+    let beside = |line: &&str| match (own, answer_row(line)) {
+        (Some(own), Some(Some(n))) => own.abs_diff(n) == 1,
+        (None, Some(None)) => true,
+        _ => false,
+    };
+    lines[..at].iter().rev().take_while(row).any(beside)
+        || lines[at + 1..].iter().take_while(row).any(beside)
 }
 
 /// The number of an answer row, `Some(None)` for a "Yes" or "No" without one,
 /// or `None` for a line that is no answer.
 fn answer_row(text: &str) -> Option<Option<u32>> {
     let text = text.trim_start();
-    if text.starts_with("Yes") || text.starts_with("No") {
+    let word = text.split(|c: char| !c.is_alphanumeric()).next();
+    if matches!(word, Some("Yes" | "No")) {
         return Some(None);
     }
     let (number, _) = text.split_once('.')?;
@@ -1387,6 +1390,13 @@ mod tests {
         // A list the agent wrote is not beside a draft that answers it.
         let listed = "• Pick one:\n\n  1. Yes, merge it\n  2. No, wait\n\n› 3. Neither\n\n  gpt-5 · ~/shop\n";
         assert!(!dialog_on_screen(listed, AgentKind::Codex));
+        // A wrapped line of a row can start like an answer.
+        for wrapped in ["November release", "No other files"] {
+            let menu = format!(
+                "  Would you like to run the following command?\n\n  1. Yes, proceed (y)\n  2. Yes, and don't ask again for the\n     {wrapped} (p)\n› 3. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+            );
+            assert!(dialog_on_screen(&menu, AgentKind::Codex), "{menu}");
+        }
         // The older approval, whose rows have no numbers.
         let approval = "  Allow command?\n\n› Yes, proceed\n  No, tell Codex what to do\n";
         assert!(dialog_on_screen(approval, AgentKind::Codex));
