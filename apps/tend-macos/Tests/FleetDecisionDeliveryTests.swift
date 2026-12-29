@@ -33,7 +33,7 @@ private func review(generation: Int = 1, work: String? = "proration") throws -> 
 }
 
 @MainActor
-private func reach(_ fields: [String: Any] = [:], host: TendFleetHostIdentity = mini) throws -> FleetDecisionReach {
+private func reach(_ fields: [String: Any] = [:], host: TendFleetHostIdentity = thisMac) throws -> FleetDecisionReach {
     let agent = try agent(fields)
     let pane = try pane()
     return FleetDecisionDelivery.reach(
@@ -79,7 +79,11 @@ private func recipient() throws -> FleetDecisionRecipient {
     let bounded = try #require(FleetDecisionDelivery.message(
         summary: long, choice: .init(disposition: .accepted, option: long, note: long)
     ))
-    #expect(bounded.count < 2_500)
+    #expect(bounded.count < 2_800)
+    // Two options that differ only at their end stay apart.
+    let option = String(repeating: "deploy ", count: 60)
+    let said = ["east", "west"].map { FleetDecisionDelivery.message(summary: "s", choice: .init(disposition: .accepted, option: option + $0)) }
+    #expect(said[0]?.contains("east") == true && said[1]?.contains("west") == true)
     #expect(FleetDecisionDelivery.oneLine(long, limit: 10) == "xxxxxxxxx…")
     #expect(FleetDecisionDelivery.oneLine("병합해 👩‍💻", limit: 10) == "병합해 👩‍💻")
 }
@@ -89,10 +93,11 @@ private func recipient() throws -> FleetDecisionRecipient {
 @MainActor
 @Test func onlyAnAskerAtItsPromptIsTold() throws {
     #expect(try reach().isReady)
-    #expect(try reach(["state": "done"]).isReady)
     #expect(try reach(["awaiting_reply": ["question": "Merge?"]]).isReady)
-    #expect(try reach(["state": "waiting_input", "last_notification": "Claude is waiting for your input"]).isReady)
 
+    // tendd types only at an idle agent.
+    #expect(try !reach(["state": "done"]).isReady)
+    #expect(try !reach(["state": "waiting_input", "last_notification": "Claude is waiting for your input"]).isReady)
     #expect(try !reach(["state": "working"]).isReady)
     #expect(try !reach(["state": "error"]).isReady)
     #expect(try !reach(["state": "waiting_choice"]).isReady)
@@ -101,12 +106,13 @@ private func recipient() throws -> FleetDecisionRecipient {
         #expect(try !reach(["state": "waiting_input", "last_notification": dialog]).isReady, "\(dialog)")
     }
     #expect(try !reach(host: watching).isReady)
+    #expect(try !reach(host: mini).isReady, "only this Mac's tendd checks as it types")
 
     let agent = try agent()
-    let hosted = TendHostedAgent(host: mini, agent: agent, pane: try pane())
+    let hosted = TendHostedAgent(host: thisMac, agent: agent, pane: try pane())
     #expect(!FleetDecisionDelivery.reach(nil, pane: nil).isReady)
     #expect(!FleetDecisionDelivery.reach(hosted, pane: nil).isReady)
-    let replaced = TendWatchPane(host: mini, pane: try pane(), agent: try other())
+    let replaced = TendWatchPane(host: thisMac, pane: try pane(), agent: try other())
     #expect(!FleetDecisionDelivery.reach(hosted, pane: replaced).isReady)
 }
 
@@ -249,4 +255,137 @@ private func other() throws -> TendAgent { try agent(session: "s2") }
 @Test func theMenuCountsTasksOnlyWhenThereAreAny() {
     #expect(TendMenuBarAgentOrder.footer(agents: 19, tasks: 0) == "19 agents")
     #expect(TendMenuBarAgentOrder.footer(agents: 19, tasks: 2) == "19 agents · 2 tasks")
+}
+
+// MARK: - What tendd checks
+
+/// A tendd that answers `send_prompt` and `review_dispose*` with `answer`,
+/// and keeps what it was asked.
+private final class StandInDaemon: @unchecked Sendable {
+    private let lock = NSLock()
+    private var kept: [[String: Any]] = []
+    let capabilities: [String]
+    let answer: [String: Any]
+
+    init(capabilities: [String] = ["decision_submission_v1", "send_prompt_state_gate_v1"], answer: [String: Any]) {
+        self.capabilities = capabilities
+        self.answer = answer
+    }
+
+    var requests: [[String: Any]] { lock.withLock { kept } }
+
+    func client() async throws -> TendIPCClient {
+        let client = TendIPCClient(socketPath: "/tmp/tend-decision-\(UUID().uuidString).sock") { [self] _, payload in
+            let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            if object["kind"] as? String == "hello" {
+                return try JSONSerialization.data(withJSONObject: [
+                    "ok": true, "min_protocol": 1, "max_protocol": 6,
+                    "capabilities": ["session_bytes_v1", "session_attachment_identity_v1", "work_control_v1"] + capabilities,
+                ] as [String: Any])
+            }
+            lock.withLock { kept.append(object) }
+            return try JSONSerialization.data(withJSONObject: answer)
+        }
+        try await client.hello()
+        return client
+    }
+}
+
+@Test func theWordsAreForOneSessionAtItsPrompt() async throws {
+    let daemon = StandInDaemon(answer: ["ok": true, "sent": true, "submitted": true])
+    let client = try await daemon.client()
+    #expect(try await client.sendIfAtPrompt(pane: pane(), session: "s1", text: "go"))
+    let request = try #require(daemon.requests.first)
+    #expect(request["kind"] as? String == "send_prompt")
+    #expect(request["session_id"] as? String == "s1")
+    #expect(request["pane"] as? String == "%1")
+    #expect(request["socket"] as? String == "default")
+    #expect(request["force"] as? Bool == false)
+    #expect(request["submit"] as? Bool == true)
+
+    let typed = try await StandInDaemon(answer: ["ok": true, "sent": true, "submitted": false]).client()
+    #expect(try await !typed.sendIfAtPrompt(pane: pane(), session: "s1", text: "go"), "typed, Return not taken")
+
+    let older = StandInDaemon(capabilities: ["decision_submission_v1"], answer: ["ok": true, "sent": true, "submitted": true])
+    let old = try await older.client()
+    await #expect(throws: (any Error).self) { _ = try await old.sendIfAtPrompt(pane: pane(), session: "s1", text: "go") }
+    #expect(older.requests.isEmpty, "a tendd that cannot check is not asked to type")
+}
+
+@Test func aDecisionNamesItsRoundAndItsKey() async throws {
+    let key = UUID()
+    let daemon = StandInDaemon(answer: ["ok": true])
+    _ = try await daemon.client().decideReview(id: "rv_1", generation: 3, key: key, disposition: .accepted, note: "merge")
+    let request = try #require(daemon.requests.first)
+    #expect(request["kind"] as? String == "review_dispose_submitted")
+    #expect(request["generation"] as? Int == 3)
+    #expect((request["submission"] as? [String: Any])?["key"] as? String == key.uuidString.lowercased())
+
+    let older = StandInDaemon(capabilities: [], answer: ["ok": true])
+    _ = try await older.client().decideReview(id: "rv_1", generation: 3, key: key, disposition: .accepted, note: nil)
+    #expect(older.requests.first?["kind"] as? String == "review_dispose")
+    #expect(older.requests.first?["submission"] == nil)
+
+    let refused = try await StandInDaemon(answer: ["ok": false, "error": "already decided"]).client()
+    await #expect(throws: (any Error).self) {
+        _ = try await refused.decideReview(id: "rv_1", generation: 1, key: key, disposition: .accepted, note: "merge")
+    }
+}
+
+@MainActor
+@Test func aRetryIsTheSameDecisionAndAnotherChoiceIsNot() throws {
+    let feed = FleetDecisionFeed()
+    func key(_ option: String, generation: Int = 1) throws -> UUID {
+        let decision = try review(generation: generation)
+        guard case .review(let item) = decision.source else { throw CocoaError(.featureUnsupported) }
+        return feed.submissionKey(decision, item, .init(disposition: .accepted, option: option))
+    }
+    let first = try key("merge")
+    #expect(try key("merge") == first)
+    #expect(try key("hold") != first)
+    #expect(try key("merge", generation: 2) != first)
+}
+
+@Test func aFailedSendSaysWhetherAnythingWasTyped() {
+    func said(_ error: TendIPCError) -> String { FleetDecisionDelivery.problem(error) }
+    #expect(said(.server("target_not_idle: %1 is working")) == FleetDecisionDelivery.movedOn)
+    #expect(said(.server("session mismatch: unknown pane %1 for the requested session")) == FleetDecisionDelivery.movedOn)
+    #expect(said(.server("send_text failed after the text was sent to the pane; it may have been typed")) == FleetDecisionDelivery.unknown)
+    #expect(said(.posix(operation: "read", code: EAGAIN)) == FleetDecisionDelivery.unknown)
+    #expect(said(.emptyResponse) == FleetDecisionDelivery.unknown)
+    #expect(said(.posix(operation: "connect", code: ECONNREFUSED)) != FleetDecisionDelivery.unknown)
+}
+
+@Test func aResultOfALaunchedTaskKeepsItsAsker() throws {
+    var object: [String: Any] = [
+        "id": "rv_2", "target": ["kind": "work", "workspace": "shop", "work": "proration"], "generation": 1,
+        "summary": "Done", "requested_by": ["kind": "agent"],
+        "bound_by_launch": ["launch_id": "l1", "session_id": "s1", "work": ["workspace_id": "shop", "work_id": "proration"]],
+    ]
+    func asker() throws -> String? {
+        let item = try JSONDecoder().decode(TendReviewItem.self, from: JSONSerialization.data(withJSONObject: object))
+        return FleetDecision(review: item, host: thisMac).askerSessionID
+    }
+    #expect(try asker() == "s1")
+    object["bound_by_launch"] = nil
+    #expect(try asker() == nil)
+}
+
+@Test func wordsNeverGoIntoAChoiceOnScreen() {
+    let options = "Which database?\n\n  1. Postgres\n  2. SQLite\n"
+    let rule = String(repeating: "─", count: 30)
+    // No cursor to see, or the cursor on a row of the dialog's own.
+    #expect(FleetChoiceDialog.blocksWords(options))
+    #expect(FleetChoiceDialog.blocksWords(options + "\nEnter to select · Esc to cancel"))
+    #expect(FleetChoiceDialog.blocksWords("Which?\n❯ 1. A\n  2. B"))
+    #expect(FleetChoiceDialog.blocksWords("Which?\n  1. [ ] A\n  2. [x] B\n❯ Submit"))
+    #expect(FleetChoiceDialog.blocksWords("Which?\n\n  1. A\n  2. B\n\n› Add notes"))
+    #expect(FleetChoiceDialog.blocksWords("  2. B\n  3. C"), "scrolled past its first option")
+    // A list the agent already said, over its input field.
+    #expect(!FleetChoiceDialog.blocksWords("Done:\n  1. A\n  2. B\n\n\(rule)\n❯ \n\(rule)\n  ? for shortcuts"))
+    #expect(!FleetChoiceDialog.blocksWords("Done:\n  1. A\n  2. B\n\n\(rule)\n❯\u{A0}Try \"fix lint\"\n\(rule)"))
+    #expect(!FleetChoiceDialog.blocksWords("Done:\n  1. A\n  2. B\n\n› Ask Codex to do anything\n\n  gpt-5"))
+    #expect(!FleetChoiceDialog.blocksWords("All tests pass.\n\n❯ "))
+    #expect(FleetChoiceDialog.open(options) != nil)
+    #expect(FleetChoiceDialog.open(options + "\n❯ ") == nil)
 }

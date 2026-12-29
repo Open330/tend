@@ -65,6 +65,19 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
     /// nil from an older daemon or for a result that names no task.
     var workClose: WorkClose? = nil
 
+    /// The session that filed a result tendd tied to a launched task: its
+    /// target then names the task, not the session.
+    var boundByLaunch: LaunchBinding? = nil
+
+    /// The agent session that filed it, when the item says which.
+    var filedBySession: String? { target.sessionID ?? boundByLaunch?.sessionID }
+
+    struct LaunchBinding: Decodable, Hashable, Sendable {
+        let sessionID: String?
+
+        enum CodingKeys: String, CodingKey { case sessionID = "session_id" }
+    }
+
     struct WorkClose: Decodable, Hashable, Sendable {
         /// `pending`, `done` or `left_open`.
         let state: String
@@ -132,6 +145,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         case id, target, generation, summary, anchor, decision, disposition, verification
         case patchIncomplete = "patch_incomplete"
         case workClose = "work_close"
+        case boundByLaunch = "bound_by_launch"
         case requestedAt = "requested_at"
         case requestedBy = "requested_by"
         case idempotencyKey = "idempotency_key"
@@ -154,6 +168,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         verification = (try? values.decodeIfPresent(TendLenient<TendVerification>.self, forKey: .verification))?.value
         patchIncomplete = try? values.decodeIfPresent(String.self, forKey: .patchIncomplete)
         workClose = try? values.decodeIfPresent(WorkClose.self, forKey: .workClose)
+        boundByLaunch = try? values.decodeIfPresent(LaunchBinding.self, forKey: .boundByLaunch)
     }
 
     /// A Home action stored in the legacy review format. Its key distinguishes

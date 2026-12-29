@@ -754,7 +754,8 @@ private struct FleetPaneWorkspace: View {
                         startAttach: attachInPanel,
                         stopAttach: stopPanelAttach,
                         sessionExited: panelSessionExited,
-                        screenLine: questions.line(for: pane.hosted)
+                        screenLine: questions.line(for: pane.hosted),
+                        screenUnread: questions.isUnread(pane.hosted)
                     )
                 }
                 .frame(minHeight: 200, idealHeight: 360)
@@ -762,7 +763,7 @@ private struct FleetPaneWorkspace: View {
         }
         .task(id: pane.hosted.map(FleetScreenQuestion.key)) {
             guard let hosted = pane.hosted, FleetScreenQuestion.waits(hosted.agent) else { return }
-            await questions.watch([hosted], client: model.client)
+            await questions.watch([hosted], all: true, client: model.client)
         }
         // A provider-dialog handoff (C9-B) lands here typing: the pane is
         // attached at once, and the terminal takes the keyboard.

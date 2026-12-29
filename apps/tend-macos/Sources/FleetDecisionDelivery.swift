@@ -82,12 +82,17 @@ struct FleetDecisionOutcome: Identifiable, Equatable, Sendable {
 
 enum FleetDecisionDelivery {
     static var unseen: String { String(localized: "Tend can't see it running.") }
+    static var maybeChoice: String { String(localized: "It waits on a choice or a permission of its own.") }
+    static var unknown: String { String(localized: "It may have been typed. Open its pane to check.") }
+    static var unsubmitted: String { String(localized: "It was typed but not submitted. Open its pane and press Return.") }
     static var movedOn: String { String(localized: "The agent moved on. Open its pane to see where it is.") }
 
     // MARK: - The message
 
     static let summaryLimit = 160
-    static let optionLimit = 200
+    /// tendd's own limit, in bytes: an option is never cut, or two could
+    /// read the same.
+    static let optionLimit = 512
     static let noteLimit = 2_000
 
     /// One line for the asking agent, in English (`declinedBody`); nil when
@@ -133,26 +138,40 @@ enum FleetDecisionDelivery {
 
     // MARK: - Who may get it
 
-    /// Whether the asker takes words now: at its pane, on a host this Mac
-    /// types to, at its prompt by Home's own reply rules, and not in a
-    /// choice or a permission request.
+    /// Whether the asker takes words now: at its pane on this Mac, idle at
+    /// its prompt by Home's own reply rules, and not in a choice or a
+    /// permission request. The same as tendd checks when it types.
     @MainActor
     static func reach(_ hosted: TendHostedAgent?, pane: TendWatchPane?, now: Date = .now) -> FleetDecisionReach {
         guard let hosted else { return .away(unseen) }
         guard let pane, let agent = pane.agent, agent.agentSessionID == hosted.agent.agentSessionID else {
             return .away(String(localized: "It has no terminal Tend can type in."))
         }
-        if let blocker = TendNotificationActions.replyBlocker(pane) { return .away(blocker) }
+        // Only this Mac's results are decided here, and only its own daemon
+        // checks the agent as it types.
+        guard hosted.host.local else { return .away(String(localized: "It runs on \(hosted.host.alias).")) }
         let current = TendHostedAgent(host: hosted.host, agent: agent, pane: pane.pane)
         if FleetScreenQuestion.isChoice(current) {
-            return .away(String(localized: "It waits on a choice or a permission of its own."))
+            return .away(maybeChoice)
         }
-        guard let target = FleetBoard.replyTarget(for: FleetBoard.work(for: current, now: now)) else {
+        guard agent.state == "idle", let target = FleetBoard.replyTarget(for: FleetBoard.work(for: current, now: now)) else {
             return .away(agent.state == "working"
                 ? String(localized: "It is working.")
                 : String(localized: "It is not at its prompt."))
         }
         return .ready(FleetDecisionRecipient(target: target, pane: pane.id, name: FleetBoard.kindName(agent.kind)))
+    }
+
+    /// What a failed send means to the person. tendd's refusals say nothing
+    /// was typed; anything else past the request may have been.
+    static func problem(_ error: Error) -> String {
+        guard case TendIPCError.server(let text) = error else {
+            if let error = error as? TendIPCError, error.isReconnectable { return error.localizedDescription }
+            return unknown
+        }
+        if text.hasPrefix("target_not_idle") || text.hasPrefix("session mismatch") { return movedOn }
+        if text.hasPrefix("send_text failed after") { return unknown }
+        return text
     }
 
     /// What the card calls the asker: its kind while Tend sees it, else what
@@ -196,13 +215,12 @@ enum FleetDecisionDelivery {
 
 extension AppModel {
     /// Types `text` into the agent it was written for, after checking that
-    /// the same session is still at its pane (`pane`, when given), at the
-    /// same question. Returns the pane it went to.
+    /// the same session is still at its pane, at the same question. Returns
+    /// the pane it went to.
     @discardableResult
-    func sendWords(_ text: String, to target: FleetReplyTarget, at pane: TendWatchPaneIdentity? = nil) async throws -> TendWatchPane {
+    func sendWords(_ text: String, to target: FleetReplyTarget) async throws -> TendWatchPane {
         guard let hosted = hostedAgent(id: target.agentID),
               let paneID = TendAgentAttentionCenter.paneIdentity(for: hosted),
-              pane == nil || pane == paneID,
               let current = executionSnapshot.watchPane(id: paneID),
               target.matches(current.agent) else {
             throw TendIPCError.server(FleetDecisionDelivery.movedOn)
@@ -227,7 +245,8 @@ extension AppModel {
 
     /// Tells the asker, if it is still as it was when the composer opened.
     /// Its screen is read first: a dialog its state does not tell of must
-    /// not take the words.
+    /// not take the words. tendd then checks the session and the state
+    /// again, with the pane held, as it types.
     func tellAsker(_ text: String, _ recipient: FleetDecisionRecipient) async throws {
         func check() throws {
             switch FleetDecisionReach.current(opened: .ready(recipient), now: decisionReach(agentID: recipient.target.agentID)) {
@@ -240,11 +259,20 @@ extension AppModel {
             throw TendIPCError.server(FleetDecisionDelivery.movedOn)
         }
         let screen = try await client.captureFleetPane(host: pane.host, pane: pane.pane)
-        if screen.screenText.flatMap(FleetChoiceDialog.parse)?.selected != nil {
-            throw TendIPCError.server(String(localized: "It waits on a choice or a permission of its own."))
+        guard let shown = screen.screenText, !shown.isEmpty else {
+            throw TendIPCError.server(String(localized: "Tend could not read its screen."))
+        }
+        guard !FleetChoiceDialog.blocksWords(shown) else {
+            throw TendIPCError.server(FleetDecisionDelivery.maybeChoice)
         }
         try check()
-        try await sendWords(text, to: recipient.target, at: recipient.pane)
+        let submitted: Bool
+        do {
+            submitted = try await client.sendIfAtPrompt(pane: pane.pane, session: recipient.target.sessionID, text: text)
+        } catch {
+            throw TendIPCError.server(FleetDecisionDelivery.problem(error))
+        }
+        guard submitted else { throw TendIPCError.server(FleetDecisionDelivery.unsubmitted) }
     }
 }
 

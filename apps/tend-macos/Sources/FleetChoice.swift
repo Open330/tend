@@ -129,6 +129,37 @@ struct FleetChoiceDialog: Equatable, Sendable {
         return FleetChoiceDialog(question: text, options: options, selected: selected)
     }
 
+    /// The dialog `screen` waits in now: nil when an empty or waiting input
+    /// field is below the last option, which makes the options part of what
+    /// the agent already said.
+    static func open(_ screen: String) -> FleetChoiceDialog? {
+        blocksWords(screen) ? parse(screen) : nil
+    }
+
+    /// Whether words typed at `screen` could land in a choice: it shows
+    /// numbered options with no input field below them. Stricter than
+    /// `parse`, which also needs a question and a full run of numbers.
+    static func blocksWords(_ screen: String) -> Bool {
+        let lines = FleetQuickLookText.plain(screen, lines: 60).components(separatedBy: "\n").map(leftColumn)
+        guard let last = lines.indices.last(where: { optionRow(lines[$0]) != nil }) else { return false }
+        return !lines.indices.contains { $0 > last && isInputField(lines, at: $0) }
+    }
+
+    /// Claude's `❯` between two rules, Codex's `›` after a blank line, or a
+    /// bare prompt. A cursor on a dialog's own row ("❯ Submit",
+    /// "› Add notes") is none.
+    private static func isInputField(_ lines: [String], at index: Int) -> Bool {
+        func text(_ line: String) -> String { line.trimmingCharacters(in: CharacterSet(charactersIn: "│ \u{A0}")) }
+        let line = text(lines[index])
+        guard let glyph = line.first, "❯›>".contains(glyph) else { return false }
+        let words = line.dropFirst().trimmingCharacters(in: .whitespaces).lowercased()
+        if words.isEmpty { return true }
+        guard !["submit", "next", "cancel", "chat about", "type something", "type here", "add notes", "other"]
+            .contains(where: { words.hasPrefix($0) }), index > 0 else { return false }
+        let above = lines[index - 1]
+        return isRule(above) || text(above).hasPrefix("╭") || (glyph == "›" && text(above).isEmpty)
+    }
+
     private static func optionRow(_ line: String) -> (number: Int, label: String, checked: Bool?)? {
         let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: "│ "))
         var rest = Substring(trimmed)

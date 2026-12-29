@@ -239,7 +239,7 @@ struct FleetChoicePanel<Fallback: View>: View {
 
     private func capture(host: TendFleetHostIdentity, pane: TendPaneInfo) async throws -> FleetChoiceDialog? {
         let capture = try await model.client.captureFleetPane(host: host, pane: pane)
-        return capture.screenText.flatMap(FleetChoiceDialog.parse)
+        return capture.screenText.flatMap(FleetChoiceDialog.open)
     }
 
     /// The pane the dialog was read from, as it is now; throws unless it

@@ -84,28 +84,40 @@ final class FleetScreenQuestions: ObservableObject {
         return line
     }
 
+    /// `hosted` waits and its screen was not read yet: whether words could
+    /// land in a choice is not known.
+    func isUnread(_ hosted: TendHostedAgent?) -> Bool {
+        guard let hosted, FleetScreenQuestion.waits(hosted.agent) else { return false }
+        return lines[FleetScreenQuestion.key(hosted)] == nil
+    }
+
     /// Reads those screens every half minute while the list is up: a dialog
-    /// with several questions moves on without a new report.
-    func watch(_ agents: [TendHostedAgent], client: TendIPCClient) async {
+    /// with several questions moves on without a new report. `all` reads
+    /// also the agents whose notice says their question.
+    func watch(_ agents: [TendHostedAgent], all: Bool = false, client: TendIPCClient) async {
         while !Task.isCancelled {
-            await load(agents, client: client)
-            guard agents.contains(where: FleetScreenQuestion.isMissing) else { return }
+            await load(agents, all: all, client: client)
+            guard all || agents.contains(where: FleetScreenQuestion.isMissing) else { return }
             try? await Task.sleep(for: .seconds(30))
         }
     }
 
     /// One at a time; a failed read keeps the line it had.
-    private func load(_ agents: [TendHostedAgent], client: TendIPCClient) async {
+    private func load(_ agents: [TendHostedAgent], all: Bool, client: TendIPCClient) async {
         let live = Set(agents.map(FleetScreenQuestion.key))
         if lines.keys.contains(where: { !live.contains($0) }) { lines = lines.filter { live.contains($0.key) } }
-        for hosted in agents where FleetScreenQuestion.isMissing(hosted) {
+        for hosted in agents where all || FleetScreenQuestion.isMissing(hosted) {
             let key = FleetScreenQuestion.key(hosted)
-            guard let pane = hosted.pane else { continue }
-            guard let capture = try? await client.captureFleetPane(host: hosted.host, pane: pane), !Task.isCancelled else {
-                if Task.isCancelled { return }
+            guard let pane = hosted.pane else {
+                if lines[key] == nil { lines[key] = "" }
                 continue
             }
-            let line = capture.screenText.flatMap(FleetChoiceDialog.parse).map(FleetScreenQuestion.line) ?? ""
+            guard let capture = try? await client.captureFleetPane(host: hosted.host, pane: pane), !Task.isCancelled else {
+                if Task.isCancelled { return }
+                if lines[key] == nil { lines[key] = "" }
+                continue
+            }
+            let line = capture.screenText.flatMap(FleetChoiceDialog.open).map(FleetScreenQuestion.line) ?? ""
             if lines[key] != line { lines[key] = line }
             Self.latest[hosted.id] = (key, line)
         }

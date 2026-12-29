@@ -11,6 +11,8 @@ struct WatchLivePanePanel: View {
     let sessionExited: () -> Void
     /// The question read off the agent's screen, when it shows one.
     var screenLine: String? = nil
+    /// The agent waits and its screen was not read yet.
+    var screenUnread = false
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
     @State private var sending = false
@@ -109,7 +111,7 @@ struct WatchLivePanePanel: View {
 
                 // A choice or a permission is answered above or in the
                 // terminal; words sent here would land in its dialog.
-                if pane.hosted.map({ FleetScreenQuestion.isChoice($0, screenLine: screenLine) }) != true {
+                if !screenUnread, pane.hosted.map({ FleetScreenQuestion.isChoice($0, screenLine: screenLine) }) != true {
                     Divider()
 
                     PanePromptComposer(

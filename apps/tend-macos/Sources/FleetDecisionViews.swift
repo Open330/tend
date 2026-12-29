@@ -631,7 +631,10 @@ final class FleetDecisionFeed: ObservableObject {
             decision, choice,
             record: {
                 await self.record(decision, model: model) {
-                    _ = try await model.client.decideReview(id: item.id, disposition: choice.disposition, note: choice.recordedNote)
+                    _ = try await model.client.decideReview(
+                        id: item.id, generation: item.generation, key: self.submissionKey(decision, item, choice),
+                        disposition: choice.disposition, note: choice.recordedNote
+                    )
                 }
             },
             tell: { try await model.tellAsker($0, $1) }
@@ -645,6 +648,17 @@ final class FleetDecisionFeed: ObservableObject {
     /// Reviews this app recorded: a card still on screen after its record
     /// (a queue read that failed) neither records nor tells again.
     private var recorded: Set<String> = []
+
+    /// One key for one decision of one round, so that a retry after a lost
+    /// answer is the same decision to tendd, and another choice is not.
+    private var submissionKeys: [String: UUID] = [:]
+
+    func submissionKey(_ decision: FleetDecision, _ item: TendReviewItem, _ choice: FleetReviewChoice) -> UUID {
+        let submission = "\(decision.id)|\(item.generation)|\(choice.disposition.rawValue)|\(choice.recordedNote ?? "")"
+        let key = submissionKeys[submission] ?? UUID()
+        submissionKeys[submission] = key
+        return key
+    }
 
     func dismissOutcome(_ id: String) {
         outcomes.removeAll { $0.id == id }
