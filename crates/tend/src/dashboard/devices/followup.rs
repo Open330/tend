@@ -202,7 +202,7 @@ impl Work {
         let changing = head.owner != owner;
         if changing && head.active {
             return refuse(
-                "work already has an owner: wait for all its requests to finish before handoff, or start a new work id if the device that sent them was removed",
+                "work already has an owner: wait for all its requests to finish before handoff, close them on their host, or start a new work id",
             );
         }
         if head.owner_epoch.checked_add(u32::from(changing)) != Some(self.owner_epoch) {
@@ -230,6 +230,10 @@ pub(in crate::dashboard) struct Followup {
     text_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issue_digest: Option<String>,
+    /// How this ended, when the store could not take it. Its work is held
+    /// until it does: written again on each pass.
+    #[serde(skip)]
+    unsaved: Option<Box<Followup>>,
     pub host: String,
     pub session_id: String,
     /// The session's pane when it was accepted, to tell a replacement.
@@ -348,9 +352,29 @@ impl Followup {
         self.state != FollowupState::Accepted
     }
 
+    /// Settled long ago. Never one whose reply is still read back, whose
+    /// alert is still owed or whose work is open.
+    fn prunable(&self, at: i64) -> bool {
+        self.settled()
+            && !(self.work.is_some() && self.holds_work())
+            && at - self.updated_at >= SETTLED_KEPT
+            && !self.open(at)
+            && !outcome::owes_alert(self, at)
+            // Kept a full period after its alert, for the person to read
+            // it back.
+            && self
+                .outcome
+                .alert
+                .as_ref()
+                .is_none_or(|a| at - a.raised_at.unwrap_or(a.at) >= SETTLED_KEPT)
+    }
+
     /// Still to be moved by the reconciler: accepted past its audit line, or
     /// unknown for up to a day.
     pub(super) fn open(&self, now: i64) -> bool {
+        if self.unsaved.is_some() {
+            return true;
+        }
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
             // Read back for a day; a tracked one, alert or not, until its
@@ -422,6 +446,24 @@ impl Followup {
                 (self.created_at, self.accepted_ns, &self.id)
                     < (later.created_at, later.accepted_ns, &later.id)
             }
+    }
+
+    /// The work an older tendd dropped from this row. That one also calls a
+    /// follow-up failed when its session is gone, though its host may still
+    /// deliver it: such a row is asked about again.
+    pub(super) fn restore_work(&mut self, work: Work) {
+        self.work = Some(work);
+        if self.state == FollowupState::Failed
+            && self.pane_key.is_some()
+            && matches!(
+                self.reason,
+                Some(Reason::SessionEnded | Reason::SessionReplaced)
+            )
+        {
+            self.state = FollowupState::Unknown;
+            self.phase = Some(Phase::HandedOff);
+            self.next_check_at = None;
+        }
     }
 
     /// As it is stored. A conflict wait is written with phase `reserving`:
@@ -533,21 +575,7 @@ impl Devices {
             let list = self.followup_list();
             let old: Vec<String> = list
                 .iter()
-                .filter(|f| {
-                    // Never one whose reply is still read back or whose
-                    // alert is still owed.
-                    f.settled()
-                        && !(f.work.is_some() && f.holds_work())
-                        && at - f.updated_at >= SETTLED_KEPT
-                        && !f.open(at)
-                        && !outcome::owes_alert(f, at)
-                        // Kept a full period after its alert, for the
-                        // person to read it back.
-                        && f.outcome
-                            .alert
-                            .as_ref()
-                            .is_none_or(|a| at - a.raised_at.unwrap_or(a.at) >= SETTLED_KEPT)
-                })
+                .filter(|f| f.prunable(at))
                 .map(|f| f.id.clone())
                 .collect();
             if let Some(found) = list.iter().find(|f| {
@@ -597,14 +625,13 @@ impl Devices {
                 return Ok(Reserved::WorkConflict(reason));
             }
         } else if followup.project.is_some()
-            && followup.text_digest.is_some()
             && self.followup_list().iter().any(|f| {
                 f.device == followup.device
                     && f.host == followup.host
                     && f.session_id != followup.session_id
                     && f.project == followup.project
                     && at.saturating_sub(f.created_at) < 60
-                    && (f.text_digest == followup.text_digest
+                    && ((followup.text_digest.is_some() && f.text_digest == followup.text_digest)
                         || (followup.issue_digest.is_some()
                             && f.issue_digest == followup.issue_digest))
                     && f.holds_work()
@@ -679,8 +706,9 @@ impl Devices {
             Err(_) => false,
         };
         // An end the store does not have still holds the work there: keep
-        // the row open, so the next read-back records it again.
+        // the row as it was, and record the end on a later pass.
         if !stored && slot.work.is_some() && slot.holds_work() && !followup.holds_work() {
+            slot.unsaved = Some(Box::new(followup));
             return false;
         }
         let released = stored
@@ -795,6 +823,10 @@ impl Devices {
             .iter_mut()
             .find(|f| f.id == failed.id && f.phase == Some(Phase::Reserving))
         {
+            if slot.work.is_some() {
+                slot.unsaved = Some(Box::new(failed.clone()));
+                return;
+            }
             let resends = slot.outcome.resends;
             *slot = failed.clone();
             slot.outcome.resends = slot.outcome.resends.max(resends);
@@ -1612,6 +1644,13 @@ async fn settle(
         after.next_check_at = after.next_check_at.map(|at| at.min(until));
     }
     state.devices.put_followup(&after);
+    if let Some(kept) = state
+        .devices
+        .followup(&after.id)
+        .filter(|kept| kept.unsaved.is_some())
+    {
+        return kept;
+    }
     if (after.state, after.phase, after.reason) != (before.state, before.phase, before.reason) {
         record(state, &after).await;
     }
@@ -1806,7 +1845,7 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
                 "the device store could not be written; nothing was sent",
             );
             state.devices.fail_reserving_in_memory(&next);
-            return next;
+            return state.devices.followup(&next.id).unwrap_or(next);
         }
     }
     if next.settled() {
@@ -1838,6 +1877,7 @@ fn new_followup(
         issue_digest: turn_offer::issue_key(&text)
             .filter(|id| text.trim_start().starts_with(*id))
             .map(|id| self::fingerprint(&device.id, "issue", id)),
+        unsaved: None,
         host: body.host.clone(),
         session_id: body.session_id.clone(),
         pane: None,
@@ -1925,6 +1965,12 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     let now = now_unix();
     if !before.open(now) {
         return Some(before);
+    }
+    if let Some(end) = before.unsaved.take() {
+        if state.devices.record_followup(&end) {
+            record(state, &end).await;
+        }
+        return state.devices.followup(id);
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
@@ -2529,6 +2575,9 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
 /// the mailbox closed it before either; otherwise waiting in the mailbox.
 fn observe(followup: &mut Followup, request: &crate::collaboration::CollaborationRequest) {
     followup.text = None;
+    // Its session was gone at an earlier look; this one judges again.
+    followup.reason = None;
+    followup.replacement_session_id = None;
     // A reply the agent wrote shows it read the request, even unclaimed.
     let replied = || {
         request
@@ -2695,6 +2744,7 @@ async fn look(
                             followup,
                             "the session is not there now; its host still holds the request and delivers it if the session returns",
                         );
+                        followup.reason = Some(reason);
                         followup.replacement_session_id = replacement;
                         return (true, false);
                     }

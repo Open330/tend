@@ -558,7 +558,7 @@ impl Storage {
                 revision,
                 epoch,
             ) {
-                followup.work = Some(super::followup::Work {
+                followup.restore_work(super::followup::Work {
                     id,
                     revision,
                     owner_epoch,
@@ -623,10 +623,11 @@ impl Storage {
                 [id],
             )
             .map_err(io::Error::other)?;
-            // Finished work far in the past is forgotten; open work never.
+            // Finished work far in the past is forgotten; never the latest
+            // revision of work that is open at an earlier one.
             tx.execute(
-                "DELETE FROM work_revisions WHERE active=0 AND rowid <
-                (SELECT MAX(rowid) FROM work_revisions) - ?1",
+                "DELETE FROM work_revisions WHERE rowid < (SELECT MAX(rowid) FROM work_revisions) - ?1
+                 AND work NOT IN (SELECT work FROM work_revisions WHERE active=1)",
                 [WORK_KEPT],
             )
             .map_err(io::Error::other)?;

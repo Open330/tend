@@ -2112,7 +2112,8 @@ fn history_skips_processless_tmux_panes_only() {
 /// rmux can retain a dead pane's old PID, and a live shell can outlast
 /// its worker. A previous prompt cannot identify either as a running Claude.
 /// Only a pane read whole says that no Claude is there: when it could not be
-/// read, a root process that is `alive` keeps the row.
+/// read and shows no other session, a root process that is `alive` keeps the
+/// row.
 fn claude_history_matches(
     session: &str,
     identity: Option<&tend::process_tree::PaneIdentities>,
@@ -2126,7 +2127,7 @@ fn claude_history_matches(
                     .iter()
                     .any(|(_, kind)| *kind == tend::AgentKind::ClaudeCode))
     });
-    shown || (!identity.is_some_and(|seen| seen.whole) && alive())
+    shown || (identity.is_none_or(|seen| !seen.whole && seen.resumed.is_empty()) && alive())
 }
 
 #[test]
@@ -2137,6 +2138,9 @@ fn history_rejects_dead_rmux_shells_and_replaced_sessions() {
     assert!(claude_history_matches("old", None, || true));
     assert!(!claude_history_matches("old", Some(&seen), || false));
     assert!(claude_history_matches("old", Some(&seen), || true));
+    seen.resumed.push("new".into());
+    assert!(!claude_history_matches("old", Some(&seen), || true));
+    seen.resumed.clear();
     seen.whole = true;
     let claude_history_matches = |session, seen| claude_history_matches(session, seen, || true);
     assert!(!claude_history_matches("old", Some(&seen)));

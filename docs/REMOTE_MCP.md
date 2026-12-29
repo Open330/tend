@@ -311,7 +311,9 @@ to the first instruction.
   unanswered messages block handoff. A stale revision or unsafe transfer
   returns 409 without sending anything and says the current revision, the
   epoch and whether the work is still open. A session that is only missing
-  does not end the work: its host may still deliver the request to it.
+  does not end the work: its host may still deliver the request to it. The
+  follow-up is then `unknown` with reason `session_ended` or
+  `session_replaced`. Close the request on that host to free the work.
 - `get_home.followup_work` shows up to 20 groups from this device's own
   receipts. Pending counts exclude other devices. After automatic tracking
   ends, `get_followup` can still verify a terminal record on the original

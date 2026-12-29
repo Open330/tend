@@ -2359,6 +2359,12 @@ async fn work_legacy_duplicate_filter_has_a_short_window() {
     assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::CONFLICT);
     rig.state.devices.age_followups(61);
     assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::OK);
+    // The length is for the text alone: an issue key counts at any.
+    assert_eq!(rig.send(&key(), "s1", "ABC-7 fix").await.0, StatusCode::OK);
+    assert_eq!(
+        rig.send(&key(), "s2", "ABC-7 test").await.0,
+        StatusCode::CONFLICT
+    );
     // A short word is said to every agent, and `UTF-8` is no issue.
     for text in ["continue", "UTF-8 output, please check"] {
         for session in ["s1", "s2"] {
@@ -2373,7 +2379,7 @@ async fn work_legacy_duplicate_filter_has_a_short_window() {
             assert_eq!(rig.send(&key(), session, &text).await.0, StatusCode::OK);
         }
     }
-    assert_eq!(rig.sends(), 6);
+    assert_eq!(rig.sends(), 7);
     assert_eq!(first["state"], "delivered");
 }
 
@@ -2443,6 +2449,8 @@ async fn work_stays_owned_while_the_host_still_holds_an_unread_request() {
     super::followup::reconcile(&rig.state).await;
     let now = rig.get(&first["id"]).await;
     assert_eq!(now["state"], "unknown", "{now}");
+    assert_eq!(now["reason"], "session_ended", "{now}");
+    assert!(now["handoff"].is_object(), "{now}");
     let (status, refused) = send(instruction(&work, "s2", 2, 2)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(refused
@@ -2505,7 +2513,7 @@ async fn work_survives_an_older_tendd_rewriting_its_receipt() {
     let id = out["id"].as_str().unwrap().to_owned();
     // The older one drops `work`, ends the row and leaves the fence open.
     let mut row = state.devices.followup(&id).unwrap();
-    row.state = super::followup::FollowupState::Failed;
+    row.outcome.closed = Some(crate::collaboration::RequestStatus::Cancelled);
     let storage = state.devices.storage().unwrap().unwrap();
     storage.put_followup_as_older(&row).unwrap();
     let id = uuid::Uuid::parse_str(&work).unwrap();
@@ -2518,4 +2526,73 @@ async fn work_survives_an_older_tendd_rewriting_its_receipt() {
     let state = app_state(config(true), runtime, None, Some(devices));
     let row = state.devices.followup(out["id"].as_str().unwrap()).unwrap();
     assert_eq!(super::followup::view(&row)["work"]["id"], work);
+}
+
+#[tokio::test]
+async fn work_is_not_released_by_an_older_tendd_that_only_missed_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _, host) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    host.lock().unwrap().deliver = false;
+    let work = key();
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (_, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(instruction(&work, "s1", 1, 1)),
+    )
+    .await;
+    assert_eq!(out["phase"], "handed_off", "{out}");
+    let mut row = state.devices.followup(out["id"].as_str().unwrap()).unwrap();
+    row.state = super::followup::FollowupState::Failed;
+    row.reason = Some(super::followup::Reason::SessionEnded);
+    let storage = state.devices.storage().unwrap().unwrap();
+    storage.put_followup_as_older(&row).unwrap();
+    drop((app, state));
+
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let storage = devices.storage().unwrap().unwrap();
+    let id = uuid::Uuid::parse_str(&work).unwrap();
+    assert!(storage.work_head(id).unwrap().unwrap().active);
+}
+
+#[tokio::test]
+async fn work_whose_end_could_not_be_stored_is_held_until_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _, _) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (_, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(instruction(&key(), "s1", 1, 1)),
+    )
+    .await;
+    let id = out["id"].as_str().unwrap();
+    let blocker = rusqlite::Connection::open(&path).unwrap();
+    blocker
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE ON device_followups \
+             BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+    let mut row = state.devices.followup(id).unwrap();
+    row.outcome.closed = Some(crate::collaboration::RequestStatus::Cancelled);
+    state.devices.put_followup(&row);
+    assert!(state.devices.followup(id).unwrap().holds_work());
+    super::followup::reconcile(&state).await;
+    assert!(state.devices.followup(id).unwrap().holds_work());
+    blocker.execute_batch("DROP TRIGGER stop").unwrap();
+    super::followup::reconcile(&state).await;
+    assert!(!state.devices.followup(id).unwrap().holds_work());
 }

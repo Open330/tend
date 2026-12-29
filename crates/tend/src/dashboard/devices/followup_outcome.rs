@@ -357,6 +357,10 @@ pub(in crate::dashboard) fn lost(followup: &mut Followup) {
     }
 }
 
+/// How long a session is gone before a request its host still holds for it
+/// is reported, in seconds.
+const GONE_FOR: i64 = 10 * 60;
+
 /// The alert a tracked follow-up calls for now, read from its state alone
 /// (so a row whose change was stored before its alert, by a tendd that then
 /// stopped, still gets it). `read`: this pass just looked it up on its host
@@ -403,6 +407,15 @@ fn cause(
         FollowupState::Unknown => {
             use super::followup::UNKNOWN_KEPT_ASKING as DAY;
             let age = now - followup.updated_at;
+            // The host has it and its session is gone: said after a while,
+            // so one look between two sessions raises nothing.
+            if let Some(reason) = followup.reason {
+                return (read == Some(true) && age >= GONE_FOR).then(|| {
+                    let what = serde_json::to_value(reason).ok();
+                    let what = what.and_then(|v| v.as_str().map(str::to_owned));
+                    (AlertCause::Failed, what)
+                });
+            }
             let judged = match read {
                 Some(answered) => age >= DAY && (answered || age >= 2 * DAY),
                 None => false,
