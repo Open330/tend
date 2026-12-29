@@ -170,21 +170,26 @@ pub fn is_question(message: &str) -> bool {
         || message.strip_prefix("waiting on ") == Some(ASK_USER_QUESTION)
 }
 
-/// Whether `message` is Claude's own notice of the question the row already
-/// shows (`shown`). It comes seconds after the tool call, and says only that
-/// Claude needs permission or, in newer versions, input.
+/// Whether `message` says again, without its words, that the question the row
+/// already shows (`shown`) is open: Claude's own notice, seconds after the
+/// tool call, or the note of the launch that watched the dialog come up.
 pub(crate) fn repeats_question(shown: Option<&str>, message: &str) -> bool {
+    let launch_note = || {
+        message
+            .strip_prefix(crate::provider_approval::OPEN_AGENT)
+            .is_some_and(|rest| rest.starts_with(": a dialog is waiting for an answer"))
+    };
     shown.is_some_and(is_question)
-        && message
-            .strip_prefix(APPROVAL_NOTIFICATION_PREFIX)
-            .is_some_and(|rest| {
-                matches!(
-                    rest,
-                    "Claude needs your permission"
-                        | "Claude needs your permission to use AskUserQuestion"
-                        | "Claude needs your input"
-                )
-            })
+        && (launch_note()
+            || message
+                .strip_prefix(APPROVAL_NOTIFICATION_PREFIX)
+                .is_some_and(|rest| {
+                    matches!(
+                        rest,
+                        "Claude needs your permission"
+                            | "Claude needs your permission to use AskUserQuestion"
+                    )
+                }))
 }
 
 /// The notice for a question Claude puts to the person: its words, from the

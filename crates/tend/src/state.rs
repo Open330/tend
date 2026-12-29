@@ -1612,11 +1612,15 @@ fn mutate_for_event(
             }
         }
         AgentEvent::NotificationFired { level, message, .. } => {
-            // Claude's own notice of a question it asks names no question; keep
-            // the one its tool call already gave.
+            // Claude's own notice of a question it asks, and the note of the
+            // launch that met it, name no question; keep the one its tool
+            // call already gave, and the choice it waits on.
             let keeps_question = agent.kind == AgentKind::ClaudeCode
                 && agent.state == AgentState::WaitingChoice
-                && *level == NotificationLevel::NeedsChoice
+                && matches!(
+                    level,
+                    NotificationLevel::NeedsChoice | NotificationLevel::NeedsInput
+                )
                 && crate::adapters::claude::repeats_question(
                     agent.last_notification.as_deref(),
                     message,
@@ -1625,6 +1629,7 @@ fn mutate_for_event(
                 agent.last_notification = Some(message.clone());
             }
             match level {
+                _ if keeps_question => {}
                 NotificationLevel::NeedsInput => agent.state = AgentState::WaitingInput,
                 NotificationLevel::NeedsChoice => agent.state = AgentState::WaitingChoice,
                 NotificationLevel::Error => agent.state = AgentState::Error,
@@ -6275,10 +6280,6 @@ mod tests {
                 "Claude asks: Which database?",
             ),
             (
-                "Claude approval required: Claude needs your input",
-                "Claude asks: Which database?",
-            ),
-            (
                 "Claude approval required: Claude needs your permission to use Bash",
                 "Claude approval required: Claude needs your permission to use Bash",
             ),
@@ -6289,6 +6290,20 @@ mod tests {
             assert_eq!(row.last_notification.as_deref(), Some(shown), "{said}");
             assert_eq!(row.current_notice(), Some(shown), "{said}");
         }
+        // `tend new` watches its agent start and notes the dialog it met.
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id: id("c"),
+                level: NotificationLevel::NeedsInput,
+                message: "Open the agent to answer: a dialog is waiting for an answer (esc to \
+                          cancel)"
+                    .into(),
+                at: now,
+            })
+            .await;
+        let row = store.by_session("c").await.unwrap();
+        assert_eq!(row.current_notice(), Some("Claude asks: And now?"));
+        assert_eq!(row.state, AgentState::WaitingChoice);
         // A call that ran beside the question ends; the question is open.
         let done = |tool: &str| AgentEvent::ToolCompleted {
             id: id("c"),
