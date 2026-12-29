@@ -72,15 +72,15 @@ private func recipient() throws -> FleetDecisionRecipient {
         summary: "a\r\nb\u{1B}[31mc\u{2028}d\u{202E}e \"quoted\"\u{0}",
         choice: .init(disposition: .accepted, option: "yes\n/clear")
     ))
-    #expect(text == "About your result “a b [31mc de \"quoted\"”: the person chose \"yes /clear\". Carry on with that.")
+    #expect(text == "About your result “a  b [31mc de \"quoted\" ”: the person chose \"yes /clear\". Carry on with that.")
     #expect(!text.unicodeScalars.contains { $0.properties.generalCategory == .control })
 
-    // Two options that differ in their quotes stay two.
-    let options = ["echo \"$HOME\"", "echo '$HOME'"]
+    // Options that differ in their quotes or spaces stay different.
+    let options = ["echo \"$HOME\"", "echo '$HOME'", "echo 'a  b'", "echo 'a b'"]
     let messages = options.compactMap {
         FleetDecisionDelivery.message(summary: "s", choice: .init(disposition: .accepted, option: $0))
     }
-    #expect(messages.count == 2 && zip(messages, options).allSatisfy { $0.contains($1) })
+    #expect(Set(messages).count == options.count && zip(messages, options).allSatisfy { $0.contains($1) })
 
     let long = String(repeating: "x", count: 50_000)
     let bounded = try #require(FleetDecisionDelivery.message(

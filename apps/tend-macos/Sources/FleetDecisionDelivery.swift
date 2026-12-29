@@ -115,16 +115,16 @@ enum FleetDecisionDelivery {
         }
     }
 
-    /// The text itself is never changed for the quotes around it: `"$HOME"`
-    /// and `'$HOME'` are two different answers.
+    /// The text itself is never changed for the quotes around it, nor its
+    /// spaces: `"$HOME"` and `'$HOME'` are two different answers.
     private static func quoted(_ text: String, limit: Int) -> String {
-        let line = oneLine(text, limit: limit)
+        let line = oneLine(text, limit: limit, keepingSpaces: true)
         return line.contains("\"") ? "“\(line)”" : "\"\(line)\""
     }
 
     /// `text` on one line: control and line-breaking characters become a
     /// space, invisible formatting goes, and what is past `limit` is cut.
-    static func oneLine(_ text: String, limit: Int) -> String {
+    static func oneLine(_ text: String, limit: Int, keepingSpaces: Bool = false) -> String {
         var scalars = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             switch scalar.properties.generalCategory {
@@ -135,7 +135,7 @@ enum FleetDecisionDelivery {
             default: scalars.append(scalar)
             }
         }
-        let line = String(scalars).split(separator: " ").joined(separator: " ")
+        let line = keepingSpaces ? String(scalars) : String(scalars).split(separator: " ").joined(separator: " ")
         return line.count > limit ? String(line.prefix(limit - 1)) + "…" : line
     }
 

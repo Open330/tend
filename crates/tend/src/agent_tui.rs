@@ -1134,8 +1134,8 @@ pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool 
 /// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
 /// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
 /// Whether `screen` shows a choice, a permission or a question of Claude or
-/// Codex in place of its composer. Its text may be one an agent quotes, so a
-/// composer at the bottom says no.
+/// Codex in place of its composer. A draft or a transcript can quote one, so
+/// a composer at the bottom says no, whatever is written in it.
 pub fn dialog_on_screen(screen: &str, kind: AgentKind) -> bool {
     static MANIFESTS: OnceLock<Vec<crate::screen::AgentManifest>> = OnceLock::new();
     let name = match kind {
@@ -1144,28 +1144,65 @@ pub fn dialog_on_screen(screen: &str, kind: AgentKind) -> bool {
         _ => return false,
     };
     let screen = crate::screen::prepare_capture(screen, usize::MAX);
-    if dialog_is_active(&screen) {
-        return true;
+    if composer_at_bottom(&screen, kind) {
+        return false;
     }
-    // Codex's composer: `› ` and words, where a dialog's row has a number or
-    // is its yes or no.
-    let composer = kind == AgentKind::Codex
-        && screen_tail(&screen, 4).lines().any(|line| {
-            line.strip_prefix("› ").is_some_and(|text| {
-                let text = text.trim_start();
-                !text.starts_with(|c: char| c.is_ascii_digit())
-                    && !text.starts_with("Yes")
-                    && !text.starts_with("No")
-            })
-        });
-    !composer
-        && MANIFESTS
+    crate::worker_startup::operator_startup_prompt(kind, &screen).is_some()
+        || dialog_is_active(&screen)
+        || MANIFESTS
             .get_or_init(crate::screen::bundled_manifests)
             .iter()
             .find(|manifest| manifest.name == name)
             .is_some_and(|manifest| {
                 manifest.classify(&screen) == Some(crate::screen::ScreenState::Blocked)
             })
+}
+
+/// Whether the agent's own input line is the last thing on `screen` but its
+/// footer. The selected row of a menu starts with the same mark, and has
+/// another row beside it.
+fn composer_at_bottom(screen: &str, kind: AgentKind) -> bool {
+    /// Lines a footer can take below the input line.
+    const FOOTER: usize = 3;
+    let lines: Vec<&str> = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let answer = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with("Yes")
+            || text.starts_with("No")
+            || text
+                .split_once('.')
+                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    match kind {
+        AgentKind::Codex => {
+            let Some(at) = lines.iter().rposition(|line| line.starts_with("› ")) else {
+                return false;
+            };
+            let beside = [at.checked_sub(1), Some(at + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| lines.get(i))
+                .any(|line| line.starts_with("  ") && answer(line));
+            lines.len() - at <= FOOTER + 1 && !(answer(&lines[at]["› ".len()..]) && beside)
+        }
+        AgentKind::ClaudeCode => {
+            let below = lines
+                .iter()
+                .rev()
+                .position(|line| line.trim().chars().all(|c| c == '─'));
+            below.is_some_and(|below| below <= FOOTER)
+                && claude_composer_rows(&lines).is_some_and(|rows| {
+                    rows.first()
+                        .is_some_and(|row| row.trim_start().starts_with('❯'))
+                        && !(answer(rows[0].trim_start().trim_start_matches('❯'))
+                            && rows.iter().skip(1).any(|row| answer(row)))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn has_needles(tail: &str, dialog: &Dialog) -> bool {
@@ -1274,6 +1311,29 @@ mod tests {
                 assert!(!dialog_on_screen(&quoted, kind), "{name}\n{quoted}");
             }
         }
+        // What a person is typing is theirs, whatever it says.
+        for draft in [
+            "How do I use Esc to cancel?",
+            "Yes, please continue",
+            "1. Yes, the first one",
+            "Press enter to continue",
+        ] {
+            for (kind, screen) in [
+                (
+                    AgentKind::Codex,
+                    format!("• Done.\n\n› {draft}\n\n  gpt-5 · ~/shop\n"),
+                ),
+                (
+                    AgentKind::ClaudeCode,
+                    format!("● Done.\n\n──────────\n❯ {draft}\n──────────\n  ~/shop\n"),
+                ),
+            ] {
+                assert!(!dialog_on_screen(&screen, kind), "{screen}");
+            }
+        }
+        // The older approval, whose rows have no numbers.
+        let approval = "  Allow command?\n\n› Yes, proceed\n  No, tell Codex what to do\n";
+        assert!(dialog_on_screen(approval, AgentKind::Codex));
         let answer = "● Two ways:\n  1. Yes, merge it\n  2. No, wait\n\n──────────\n❯ \n──────────\n  ? for shortcuts\n";
         assert!(!dialog_on_screen(answer, AgentKind::ClaudeCode));
         assert!(!dialog_on_screen("$ \n", AgentKind::Codex));
