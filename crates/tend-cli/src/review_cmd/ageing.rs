@@ -4,7 +4,10 @@
 //! Read-only. It reads the queue once at its maximum limit and asks tendd
 //! what `tend review cleanup` would close (a dry run). Age only selects and
 //! sorts: an item counts as a cleanup candidate or as unanswerable only
-//! because tendd's own rules say so, never because it is old.
+//! because tendd's own rules say so, never because it is old. Old results are
+//! also compared with each other ([`lifecycle`]), from the same read.
+
+mod lifecycle;
 
 use anyhow::Result;
 use serde::Serialize;
@@ -183,6 +186,10 @@ struct Report {
     older: usize,
     buckets: Vec<Bucket>,
     groups: Vec<Group>,
+    /// How the old results relate. Absent from the queue hint, which does
+    /// not compare them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<lifecycle::Lifecycle>,
 }
 
 fn buckets(days: u16) -> Vec<Bucket> {
@@ -276,6 +283,7 @@ fn classify(
         older,
         buckets,
         groups: groups.into_values().collect(),
+        lifecycle: None,
     }
 }
 
@@ -308,6 +316,7 @@ pub(super) async fn run(client: &Client, args: AgeingArgs) -> Result<()> {
     let cleanup = preview_cleanup(client).await;
     let now = OffsetDateTime::now_utc();
     let mut report = classify(&queue, cleanup.as_ref().ok(), args.days, now);
+    report.lifecycle = Some(lifecycle::classify(&queue, args.days, now));
     if let Err(why) = cleanup {
         report.unavailable.push(format!("cleanup preview: {why}"));
     }
@@ -390,6 +399,9 @@ fn render(report: &Report) -> String {
         );
         let _ = writeln!(out, "    next: {}", clean(&group.next.join("  ·  ")));
         let _ = writeln!(out, "    then: {}", group.then);
+    }
+    if let Some(lifecycle) = &report.lifecycle {
+        out.push_str(&lifecycle::render(lifecycle));
     }
     if report.truncated {
         let _ = writeln!(
@@ -652,6 +664,25 @@ mod tests {
         for text in [json.to_string(), out] {
             assert!(!text.contains("private question text"), "{text}");
         }
+    }
+
+    #[test]
+    fn lifecycle_only_adds_to_the_report_and_never_to_the_hint() {
+        let queue = mixed();
+        let mut report = classify(&queue, None, 7, NOW);
+        let before = serde_json::to_value(&report).unwrap();
+        assert!(before.get("lifecycle").is_none());
+        let hint = render_hint(&report);
+
+        report.lifecycle = Some(lifecycle::classify(&queue, 7, NOW));
+        assert_eq!(render_hint(&report), hint);
+        assert!(render(&report).contains("old results compared (1): "));
+        let mut after = serde_json::to_value(&report).unwrap();
+        let added = after.as_object_mut().unwrap().remove("lifecycle").unwrap();
+        assert_eq!(added["no_evidence_ids"], serde_json::json!(["rv_1"]));
+        assert_eq!(after, before, "every existing field is unchanged");
+        assert!(parses("tend review history"));
+        assert!(parses("tend review withdraw rv_1"));
     }
 
     #[test]

@@ -77,8 +77,13 @@ jobs:
       - run: python3 scripts/fleet-queue-wire-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/decision-batch-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/decision-event-check.py target/debug/tend target/debug/tendd
+      # Commands and bytes per poll of a long, mostly unchanged queue. The
+      # budgets never look at elapsed time, so a slow runner cannot fail them.
+      - run: python3 scripts/test_decision_traffic.py
+      - run: python3 scripts/decision-traffic-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/test_collaboration_cost_audit.py
+      - run: python3 scripts/test_check_tend_readiness.py
       # `tend health` on synthetic idle, burst and failure ledgers in a
       # private home; no daemon and no waiting.
       - run: python3 scripts/reliability-check.py target/debug/tend
