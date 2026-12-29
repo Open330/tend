@@ -19,10 +19,14 @@
 //! linked original the page carries no state for stays `unverified`.
 //!
 //! `--plan` also says how far each batch got ([`diagnosis`]) and looks up a
-//! bounded number of parent statuses, again without bodies.
+//! bounded number of parent statuses in one read ([`outcomes`]), again
+//! without bodies.
 
 mod diagnosis;
+mod outcomes;
 mod recovery;
+
+pub(super) use outcomes::request_outcomes;
 
 use anyhow::Result;
 use diagnosis::{Delivery, ParentOutcome, Step};
@@ -799,7 +803,10 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
     let (claims, queued) = request_sections(client, &scope, now, cutoff, live.as_ref()).await;
     let mut planned = args.plan.then(|| plan(&reviews, &claims, queued.as_ref()));
     if let Some(batches) = &mut planned {
-        diagnosis::attach_parents(client, batches, &claims, queued.as_ref()).await;
+        let read = diagnosis::attach_parents(client, batches, &claims, queued.as_ref()).await;
+        if let Err(why) = read {
+            eprintln!("parent outcomes not read: {}", clean(&why));
+        }
     }
     let backlog = Backlog {
         older_than_secs,

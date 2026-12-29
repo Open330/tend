@@ -2,20 +2,18 @@
 //! may already have reached (or been run by) its recipient, which guarded
 //! step that leaves open, and how the request it follows up ended.
 //!
-//! Everything but the parent status is read off the row itself. A parent not
-//! among the rows read is looked up by id on a body-free page, at most
-//! [`PARENT_READS`] per call and only with `--plan`.
+//! Everything but the parent status is read off the row itself. Parents not
+//! among the rows read are looked up by id on one body-free page, at most
+//! [`MAX_IDS`] per call and only with `--plan`.
 
+use super::outcomes::MAX_IDS;
 use super::{
     clean, recovery, shell_word, Batch, ClaimRow, QueuedRow, Section, HOLD_INSPECT, MSG_INSPECT,
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use tend::collaboration::{CollaborationQuery, CollaborationRequest, RequestStatus, WorkMode};
+use tend::collaboration::{CollaborationRequest, RequestStatus, WorkMode};
 use tend::ipc::Client;
-
-/// Most parents one call looks up.
-pub(super) const PARENT_READS: usize = 20;
 
 /// How far a request got, from recorded evidence only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -189,7 +187,7 @@ type Known = HashMap<String, Option<RequestStatus>>;
 fn wanted(links: &[(&str, &str)], known: &Known) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for (_, parent) in links {
-        if ids.len() == PARENT_READS {
+        if ids.len() == MAX_IDS {
             break;
         }
         if !known.contains_key(*parent) && !ids.iter().any(|id| id == parent) {
@@ -224,13 +222,14 @@ fn file(plan: &mut [Batch], links: &[(&str, &str)], known: &Known) {
 }
 
 /// Files each planned row's parent status on its batch. The rows read answer
-/// for themselves; the first failed lookup ends the reads.
+/// for themselves; the rest take one read. When it fails, those parents are
+/// filed as `not_read` and the reason is returned.
 pub(super) async fn attach_parents(
     client: &Client,
     plan: &mut [Batch],
     claims: &Section<ClaimRow>,
     queued: Option<&Section<QueuedRow>>,
-) {
+) -> Result<(), String> {
     let mut known = Known::new();
     let mut links: Vec<(&str, &str)> = Vec::new();
     for row in &claims.items {
@@ -249,19 +248,16 @@ pub(super) async fn attach_parents(
                 .map(|parent| (row.id.as_str(), parent)),
         );
     }
-    for id in wanted(&links, &known) {
-        let query = CollaborationQuery {
-            request_id: Some(id.clone()),
-            limit: Some(1),
-            ..CollaborationQuery::default()
-        };
-        let Ok((page, _)) = super::read_query(client, &query).await else {
-            break;
-        };
-        let status = page.requests.iter().find(|r| r.id == id).map(|r| r.status);
-        known.insert(id, status);
-    }
+    let ids = wanted(&links, &known);
+    let read = super::request_outcomes(client, &ids).await;
+    let result = read.map(|statuses| {
+        known.extend(ids.into_iter().map(|id| {
+            let status = statuses.get(&id).copied();
+            (id, status)
+        }));
+    });
     file(plan, &links, &known);
+    result
 }
 
 /// A status as its wire name.
@@ -274,6 +270,8 @@ pub(super) fn status_name(status: RequestStatus) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::outcomes::tests::{daemon, kinds, page, Log};
     use super::super::{plan, queued_rows, recovery::Actions, render, Backlog};
     use super::*;
     use time::macros::datetime;
@@ -447,12 +445,62 @@ mod tests {
 
     #[test]
     fn parent_lookups_are_distinct_bounded_and_skip_rows_at_hand() {
-        let parents: Vec<String> = (0..PARENT_READS + 5).map(|n| format!("p{n}")).collect();
+        let parents: Vec<String> = (0..MAX_IDS + 5).map(|n| format!("p{n}")).collect();
         let mut links: Vec<(&str, &str)> = vec![("a", "p0"), ("b", "p0"), ("c", "held")];
         links.extend(parents.iter().map(|parent| ("d", parent.as_str())));
         let known = Known::from([("held".to_owned(), Some(RequestStatus::Claimed))]);
         let ids = wanted(&links, &known);
-        assert_eq!(ids, parents[..PARENT_READS]);
+        assert_eq!(ids, parents[..MAX_IDS]);
+    }
+
+    /// Files the parents of `req_a` (`p_done`), `req_b` (`p_gone`) and
+    /// `req_c` (`req_a`, a row at hand) against a tendd answering `page`.
+    #[cfg(unix)]
+    async fn attached(page: serde_json::Value) -> (Result<(), String>, Vec<ParentOutcome>, Log) {
+        let child =
+            |id: &str, parent: &str| row(id, serde_json::json!({"parent_request_id": parent}));
+        let queued = section(&[
+            child("req_a", "p_done"),
+            child("req_b", "p_gone"),
+            child("req_c", "req_a"),
+        ]);
+        let mut batches = plan(&Section::default(), &Section::default(), Some(&queued));
+        assert_eq!(batches.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let (client, log) = daemon(dir.path(), &["collaboration_request_ids_v1"], page);
+        let claims = Section::default();
+        let result = attach_parents(&client, &mut batches, &claims, Some(&queued)).await;
+        (result, batches.remove(0).parents, log)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn all_parents_take_one_read_and_only_a_complete_one_says_not_found() {
+        let outcomes = |parents: &[ParentOutcome]| -> Vec<_> {
+            parents.iter().map(|p| (p.status, p.unavailable)).collect()
+        };
+        let at_hand = (Some(RequestStatus::Queued), None);
+
+        let (result, parents, log) = attached(page(&[("p_done", "completed")], false)).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            outcomes(&parents),
+            [
+                (Some(RequestStatus::Completed), None),
+                (None, Some("not_found")),
+                at_hand,
+            ]
+        );
+        assert_eq!(kinds(&log), ["hello", "collaboration_list"]);
+        assert_eq!(
+            log.lock().unwrap()[1]["query"]["request_ids"],
+            serde_json::json!(["p_done", "p_gone"])
+        );
+
+        let (result, parents, _) = attached(page(&[("p_done", "completed")], true)).await;
+        assert!(result.unwrap_err().contains("incomplete"));
+        let not_read = (None, Some("not_read"));
+        assert_eq!(outcomes(&parents), [not_read, not_read, at_hand]);
     }
 
     #[test]

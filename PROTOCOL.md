@@ -155,7 +155,9 @@ review change on its host with a `keepalive` frame that has a
   advertise the capability. Reviews then carry no signal of their own.
 - **Reuse.** The signal lets a controller reuse some queue pages for longer; see
   [`docs/FLEET.md`](docs/FLEET.md#health-and-consistency). It does not cover
-  changes that are not stored, such as a question becoming unanswerable.
+  changes that are not stored, such as a question becoming unanswerable. A
+  controller needs its own evidence that the asker is live before it reuses a
+  page with a question for longer.
 
 The controller itself is always represented as host `local`. Its snapshot and
 commands use the same `FleetSnapshot`/`FleetOperation` schema and exact pane
@@ -626,6 +628,7 @@ Capability tags currently advertised:
 | `rate_limited`   | server emits the `rate_limited` event type and the `rate_limit_*` fields on `Agent`. |
 | `collaboration_wait` | server accepts event-driven bounded waits for durable request completion. |
 | `collaboration_peek` | exact participant-authorized read without acknowledging a reply; used for incremental progress. |
+| `collaboration_request_ids_v1` | `collaboration_list` accepts `query.request_ids`, an exact filter of up to 100 ids (see [Collaboration mailbox](#collaboration-mailbox)). |
 | `work_control_v1` | server accepts `work_up` / `work_up_status`. |
 | `work_plan_config_revision_v1` | accepts `plan_config_revision` on `work_up` and verifies the Work configuration before resolution. |
 | `work_command_v1` | server accepts `work_command` and the `host` field on `work_up`. |
@@ -879,11 +882,27 @@ Because pre-1.0 older daemons may deserialize and ignore unknown additive
 fields, callers that require causal or Work metadata must upgrade client and
 daemon together and verify the stored response.
 
-`collaboration_list` deliberately retains its unbounded response shape for
-mixed-version CLI/watch/MCP compatibility. The CLI's new list filters and
-offset/limit are applied locally to that newest-first snapshot. Indexed
-keyset queries are currently an in-process store contract used by the
-dashboard, not a new local IPC method.
+`collaboration_list` without a `query` keeps its unbounded response shape for
+mixed-version CLI/watch/MCP compatibility. With an optional `query` (a
+`CollaborationQuery`), it filters and pages newest first and answers with
+`collaboration_page`.
+
+With `collaboration_request_ids_v1`, `query.request_ids` selects requests by
+exact id:
+
+```json
+{ "protocol": 6, "kind": "collaboration_list",
+  "origin": { "pane": "%12", "socket": "default" }, "mailbox": "all",
+  "query": { "request_ids": ["req_1", "req_2"], "status": "completed" } }
+```
+
+- It takes at most 100 ids. Omit the field for no id filter; an empty list
+  matches nothing.
+- It is combined with every other filter by AND, within the caller's `mailbox`
+  and `scope`. An id outside them is left out and grants no access.
+- Paging still applies, so follow `has_more`.
+- Send it only when `hello` lists the capability. An older daemon ignores the
+  field and returns requests that were not asked for.
 
 #### `subscribe`
 

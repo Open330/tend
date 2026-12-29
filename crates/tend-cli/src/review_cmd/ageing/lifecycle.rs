@@ -3,9 +3,10 @@
 //!
 //! Every finding is a candidate for a person to compare, never a verdict. It
 //! is judged only from the page `tend review aging` already read, so what the
-//! page cannot show (decided results, the state of a linked request, task or
-//! session) is listed in `not_checked` instead of guessed. Findings carry ids
-//! and commands, never summaries, questions or evidence text.
+//! page cannot show (decided results, the state of a linked task or session)
+//! is listed in `not_checked` instead of guessed; [`super::originals`] checks
+//! linked requests. Findings carry ids and commands, never summaries,
+//! questions or evidence text.
 
 use super::clean;
 use serde::Serialize;
@@ -22,7 +23,7 @@ const TEXT_IDS: usize = 5;
 
 const DECIDED: &str = "decided results: a completed original is not on this queue \
                        (`tend review history` lists recent ones)";
-const LINKED: &str = "whether the request, task or session behind a result has finished";
+const LINKED: &str = "whether the task or session behind a result has finished";
 const PARTIAL: &str = "results outside the part of the queue that was read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -121,11 +122,8 @@ fn show(id: &str) -> String {
     format!("tend review show {id}")
 }
 
-/// Judge the open results on `queue`. Only sets holding a result that has
-/// waited at least `days` are reported.
-pub(super) fn classify(queue: &PendingQueue, days: u16, now: OffsetDateTime) -> Lifecycle {
-    let is_old =
-        |item: &ReviewItem| now - item.requested_at >= time::Duration::days(i64::from(days));
+/// The open results on `queue`, each once, oldest first.
+pub(super) fn open_results(queue: &PendingQueue) -> Vec<&ReviewItem> {
     let mut seen = HashSet::new();
     let mut open: Vec<&ReviewItem> = queue
         .items
@@ -137,6 +135,15 @@ pub(super) fn classify(queue: &PendingQueue, days: u16, now: OffsetDateTime) -> 
         .filter(|item| item.is_open() && seen.insert(item.id.as_str()))
         .collect();
     open.sort_by_key(|item| (item.requested_at, item.generation, item.id.as_str()));
+    open
+}
+
+/// Judge the open results on `queue`. Only sets holding a result that has
+/// waited at least `days` are reported.
+pub(super) fn classify(queue: &PendingQueue, days: u16, now: OffsetDateTime) -> Lifecycle {
+    let is_old =
+        |item: &ReviewItem| now - item.requested_at >= time::Duration::days(i64::from(days));
+    let open = open_results(queue);
     let old: Vec<&ReviewItem> = open.iter().copied().filter(|item| is_old(item)).collect();
 
     let (mut findings, evidence_differs) = duplicate_sets(&open, is_old);
@@ -257,7 +264,7 @@ fn later_runs(open: &[&ReviewItem], is_old: impl Fn(&ReviewItem) -> bool) -> Vec
         .collect()
 }
 
-fn listed(ids: &[String]) -> String {
+pub(super) fn listed(ids: &[String]) -> String {
     let mut out: Vec<String> = ids.iter().take(TEXT_IDS).map(|id| clean(id)).collect();
     if ids.len() > TEXT_IDS {
         out.push(format!("(+{} more in --json)", ids.len() - TEXT_IDS));

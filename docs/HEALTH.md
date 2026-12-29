@@ -79,8 +79,9 @@ collaboration is disabled in the config.
   `conditional_hit_share` mix mailbox and queue reads, so they do not describe
   queue polling. Use the queue fields below for that.
 - **Unchanged is not free.** It means the queue still matched the caller's
-  copy. The daemon read and compared the whole queue to find out, and the call
-  still happened. At most the reply is smaller; a very small queue is sent in
+  copy. The daemon still built and compared the queue page to find out, though it
+  may have [reused the reviews in it](FLEET.md#health-and-consistency), and the
+  call still happened. At most the reply is smaller; a very small queue is sent in
   full anyway. Coalescing shortens the ledger, not the work. To cut the cost,
   look at `queue_reads_per_hour`, not at a high unchanged share.
 - Calls are IPC operations, including UI polling. They are not model calls or
@@ -107,3 +108,57 @@ Each window has two shares for them, prefixed `queue_` or
 - `outcome_coverage` is `samples / (calls - failed)`, or `null` without a
   successful read. With low coverage, the unchanged share describes only a few
   of the reads.
+
+## Readiness check
+
+From a source checkout, `scripts/check-tend-readiness.py` checks this machine's
+CLI, running tendd, Fleet coverage, dashboard, notifier and the `tend health`
+verdicts. It uses the `tend` on `PATH`. It is read-only: it uses no SSH, starts
+nothing and sends no notification.
+
+```sh
+# Once
+python3 scripts/check-tend-readiness.py --expect-host june-mba
+
+# Every 5 minutes, keeping the latest summary in a file
+python3 scripts/check-tend-readiness.py --expect-host june-mba \
+  --watch 300 --json --save "$HOME/tend-readiness.json"
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every check passed. |
+| `1` | At least one problem was found. |
+| `2` | Bad arguments, or `--save` could not write. |
+| `3` | No problem was found, but some data was unavailable. |
+
+- `--watch` waits that many seconds after each scan and runs until Ctrl-C, then
+  exits with the last scan's code. It does not alert anyone: read the output or
+  the saved file, and check `checked_at` to see that it is still running.
+- `--save` replaces the file atomically. Its directory must exist.
+- A dashboard or notifier that is switched off counts as a problem.
+- `--expect-host` is repeatable, and `--expect-version` requires that version of
+  both the CLI and tendd.
+- The output includes Fleet host aliases. Review it before sharing.
+
+## Queue traffic in CI
+
+`tend health` reports what a live daemon recorded. To catch polling regressions
+before release, CI runs a fixed workload against a private daemon and relay:
+
+```sh
+python3 scripts/decision-traffic-check.py target/debug/tend target/debug/tendd
+```
+
+A simulated console polls three filters, 100 items per page, over 240 reviews.
+After one cold poll it makes 60 more, with a review filed or decided every fifth
+poll. Each poll must:
+
+- return the correct current pages, resending only those that changed;
+- use exactly one `hello`, one `decision_queues` request and one Fleet reply;
+- stay within its byte budgets: 1 KiB per queue reply when nothing changed, and
+  about the size of the cold poll when a page did.
+
+It counts IPC commands and bytes and Fleet reply bytes, not elapsed time, CPU or
+database work. It does not cover SSH, or the controller's reuse window: it polls
+the relay directly.
