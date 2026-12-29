@@ -1123,7 +1123,9 @@ pub fn carries_hooks(agent: AgentProgram, options: &[String]) -> bool {
     agent == AgentProgram::Claude
         && !has_settings_option(options)
         && session_hooks_dir().is_some_and(|directory| {
-            tend::adapters::claude::write_session_hooks(&directory, true).is_ok()
+            [false, true]
+                .into_iter()
+                .all(|cards| tend::adapters::claude::write_session_hooks(&directory, cards).is_ok())
         })
 }
 
