@@ -319,24 +319,12 @@ pub(super) async fn run(client: &Client, args: AgeingArgs) -> Result<()> {
     Ok(())
 }
 
-/// The line the text queue ends with when something in it is old; empty
-/// otherwise. A page cut short is read again at the maximum limit, since its
-/// oldest results may lie past the cut.
-pub(super) async fn hint(client: &Client, page: &PendingQueue, limit: usize) -> String {
-    let full = if page.truncated && limit < MAX_QUEUE_LIMIT {
-        client
-            .decision_queue(&operator_origin(), MAX_QUEUE_LIMIT)
-            .await
-            .ok()
-    } else {
-        None
-    };
-    render_hint(&classify(
-        full.as_ref().unwrap_or(page),
-        None,
-        DEFAULT_DAYS,
-        OffsetDateTime::now_utc(),
-    ))
+/// What the text queue ends with when something in it is old, or when it was
+/// cut short and old items may lie past the cut; empty otherwise. Judges only
+/// the page already read: `tend review aging` does the wider read.
+pub(super) fn hint(page: &PendingQueue) -> String {
+    let now = OffsetDateTime::now_utc();
+    render_hint(&classify(page, None, DEFAULT_DAYS, now))
 }
 
 fn heading(report: &Report) -> String {
@@ -355,19 +343,25 @@ fn heading(report: &Report) -> String {
 }
 
 fn render_hint(report: &Report) -> String {
+    let next = if report.truncated {
+        "partial, this queue was cut short: `tend review aging` gives the full report (read-only)"
+    } else {
+        "`tend review aging` lists the next step for each (read-only)"
+    };
     if report.older == 0 {
-        return String::new();
+        if !report.truncated {
+            return String::new();
+        }
+        let days = report.days;
+        return format!("waiting {days} days or more: none in the part read\n  {next}\n");
     }
     let kinds: Vec<String> = report
         .groups
         .iter()
         .map(|group| format!("{} {}", group.action.label(), group.count))
         .collect();
-    format!(
-        "{}\n  {}\n  `tend review aging` lists the next step for each (read-only)\n",
-        heading(report),
-        kinds.join(" · "),
-    )
+    let (heading, kinds) = (heading(report), kinds.join(" · "));
+    format!("{heading}\n  {kinds}\n  {next}\n")
 }
 
 fn clean(text: &str) -> String {
@@ -661,7 +655,36 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_hint_appears_only_when_something_is_old() {
+    fn a_cut_queue_hint_is_partial_even_when_nothing_old_was_seen() {
+        // Sync and given only the page, so it cannot ask tendd again.
+        let hint: fn(&PendingQueue) -> String = hint;
+        let mut entry = ask("rq_1", 0, "choice");
+        entry.created_at = OffsetDateTime::now_utc();
+        let mut page = queue(vec![entry.clone()]);
+        assert_eq!(hint(&page), "", "a complete, fresh queue needs no hint");
+
+        page.truncated = true;
+        assert_eq!(
+            hint(&page),
+            "waiting 7 days or more: none in the part read\n  \
+             partial, this queue was cut short: \
+             `tend review aging` gives the full report (read-only)\n"
+        );
+
+        entry.created_at -= time::Duration::days(8);
+        let mut page = queue(vec![entry]);
+        page.truncated = true;
+        assert_eq!(
+            hint(&page),
+            "waiting 7 days or more: at least 1 (7-14d 1 · 14-30d 0 · 30d+ 0)\n  \
+             questions 1\n  \
+             partial, this queue was cut short: \
+             `tend review aging` gives the full report (read-only)\n"
+        );
+    }
+
+    #[test]
+    fn a_complete_queue_hint_appears_only_when_something_is_old() {
         let fresh = queue(vec![ask("rq_1", 6, "choice")]);
         assert_eq!(render_hint(&classify(&fresh, None, 7, NOW)), "");
         let old = queue(vec![ask("rq_1", 8, "approval"), ask("rq_2", 33, "choice")]);

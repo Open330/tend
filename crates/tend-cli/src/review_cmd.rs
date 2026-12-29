@@ -1076,7 +1076,7 @@ pub(crate) async fn show_queue(client: &Client, args: QueueArgs) -> Result<()> {
         }
         print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
         if args.filter.is_none() {
-            print!("{}", ageing::hint(client, &queue, args.limit).await);
+            print!("{}", ageing::hint(&queue));
         }
     }
     Ok(())
