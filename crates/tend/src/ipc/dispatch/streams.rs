@@ -13,6 +13,7 @@ pub(super) fn takes_over(body: &RequestBody) -> bool {
             | RequestBody::FleetSubscribe { .. }
             | RequestBody::AskSubscribe
             | RequestBody::CollaborationSubscribe { .. }
+            | RequestBody::DecisionSubscribe
             | RequestBody::SubscribeAgentChanges
             | RequestBody::Subscribe { .. }
     )
@@ -161,6 +162,29 @@ pub(super) async fn takeover(
             .await
             .unwrap_or(Ok(()));
         }
+        RequestBody::DecisionSubscribe => {
+            kind = "decision_subscribe";
+            // Arm both receivers before ACK: a change after it is either in
+            // the caller's first queue read or delivered as an update.
+            let mailbox = collaboration.subscribe();
+            let reviews = ctx.reviews.subscribe();
+            let stream_proto = negotiated.unwrap_or(PROTOCOL_VERSION);
+            let ack_bytes = encode_line(&Response::ok(), stream_proto)?;
+            if !write_subscription_ack(&mut writer, &ack_bytes, &mut stopping).await? {
+                return Ok(());
+            }
+            tracing::debug!(
+                elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                kind,
+                "ipc.handle (decision stream takeover)",
+            );
+            return until_server_shutdown(
+                &mut stopping,
+                stream_decision_updates(writer, mailbox, reviews, stream_proto),
+            )
+            .await
+            .unwrap_or(Ok(()));
+        }
         RequestBody::SubscribeAgentChanges => {
             let protocol = negotiated.unwrap_or(PROTOCOL_VERSION);
             let changes = store.subscribe_changes();
@@ -213,6 +237,41 @@ pub(super) async fn takeover(
             .unwrap_or(Ok(()));
         }
         other => unreachable!("dispatch routed {other:?} to the stream takeover"),
+    }
+}
+
+/// Stream one content-free update per mailbox or review signal. The two
+/// stores count independently, so the revision is this connection's own: it
+/// only ever grows, and says nothing about either store.
+async fn stream_decision_updates(
+    mut writer: WriteHalf,
+    mut mailbox: watch::Receiver<u64>,
+    mut reviews: watch::Receiver<u64>,
+    protocol: u32,
+) -> Result<(), RuntimeError> {
+    let mut keepalive = tokio::time::interval(STREAM_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
+    let mut revision = 0_u64;
+    loop {
+        let signal = tokio::select! {
+            signal = mailbox.changed() => signal,
+            signal = reviews.changed() => signal,
+            _ = keepalive.tick() => {
+                if !write_line_or_closed(&mut writer, b"\n").await? {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        if signal.is_err() {
+            return Ok(());
+        }
+        revision += 1;
+        let bytes = encode_line(&serde_json::json!({ "revision": revision }), protocol)?;
+        if !write_line_or_closed(&mut writer, &bytes).await? {
+            return Ok(());
+        }
     }
 }
 

@@ -22,6 +22,7 @@
 //! `NSUserNotification`, and on Windows uses `WinRT` toasts. No platform
 //! gating is needed at this layer.
 
+use crate::config::{NotifierBackend, NotifierConfig};
 use crate::state::Transition;
 use crate::{AgentKind, AgentState};
 use std::collections::HashMap;
@@ -219,6 +220,22 @@ fn render(_app: &str, t: &Transition) -> (String, String) {
     (title, body)
 }
 
+/// Posts one desktop notification (title, body). It may block, so async callers
+/// run it off the runtime; tests pass their own.
+pub type DesktopNotice =
+    std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync + 'static>;
+
+/// The poster for other parts of the daemon, when the user opted in to desktop
+/// notifications (`[notifier] enabled = true, backend = "libnotify"`).
+pub fn desktop_notice(config: &NotifierConfig) -> Option<DesktopNotice> {
+    (config.enabled && matches!(config.backend, NotifierBackend::Libnotify)).then(|| {
+        let notice: DesktopNotice = std::sync::Arc::new(|title: &str, body: &str| {
+            post("tend", title, body, false).map_err(|error| error.to_string())
+        });
+        notice
+    })
+}
+
 /// Post a notification. Factored out so tests can stay hermetic — this is
 /// the only function that actually touches `notify-rust`. `critical`
 /// escalates urgency on backends that support it (see
@@ -342,6 +359,15 @@ mod tests {
             agent: Arc::new(stopped),
         };
         assert!(!should_notify(&t));
+    }
+
+    #[test]
+    fn the_desktop_poster_exists_only_when_opted_in() {
+        let given = |enabled, backend| desktop_notice(&NotifierConfig { enabled, backend });
+        assert!(desktop_notice(&NotifierConfig::default()).is_none());
+        assert!(given(false, NotifierBackend::Libnotify).is_none());
+        assert!(given(true, NotifierBackend::None).is_none());
+        assert!(given(true, NotifierBackend::Libnotify).is_some());
     }
 
     #[test]

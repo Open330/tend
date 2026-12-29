@@ -692,6 +692,7 @@ async fn run() -> Result<()> {
             )),
             home: Some(home_sources),
             bound_link: local_dashboard.then(|| dashboard_url.clone()),
+            expiry_notice: tend::notify::desktop_notice(&cfg.notifier),
             owner_trust: tend::owner_attestation::TrustPaths::default_paths(),
         };
         tokio::spawn(async move {

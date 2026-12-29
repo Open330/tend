@@ -21,7 +21,7 @@ use tend::fleet::{
     RemoteSnapshotDelta, SnapshotBases, FLEET_CAPABILITIES, FLEET_MAX_FRAME_BYTES,
     FLEET_MIN_PROTOCOL_VERSION, FLEET_PROTOCOL_VERSION,
 };
-use tend::ipc::{Client, RuntimeError};
+use tend::ipc::{Client, CollaborationUpdateStream, RuntimeError};
 use tend::tmux::SessionInfo;
 use tend::work_control::{self, WorkCommandLimits, WorkCommandSurface};
 use tend::{HostKind, PaneKey, SharedBackend};
@@ -59,20 +59,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
         client.subscribe().await
     }
     .context("subscribing to local tendd")?;
-    let mut mailbox_updates = if daemon
-        .capabilities
-        .iter()
-        .any(|capability| capability == "collaboration_subscribe")
-    {
-        Some(
-            client
-                .collaboration_subscribe()
-                .await
-                .context("subscribing to local collaboration changes")?,
-        )
-    } else {
-        None
-    };
+    let mailbox_updates = MailboxUpdates::subscribe(&client, &daemon.capabilities).await?;
     let revision = Arc::new(AtomicU64::new(0));
     let (output_tx, mut output_rx) = mpsc::channel::<RelayFrame>(RELAY_OUTPUT_CAPACITY);
 
@@ -154,7 +141,13 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 .iter()
                                 .any(|d| d == tend::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY)
                     })
-                    .map(|capability| (*capability).to_string())
+                    .copied()
+                    .chain(
+                        mailbox_updates
+                            .as_ref()
+                            .and_then(MailboxUpdates::decision_events),
+                    )
+                    .map(str::to_string)
                     .collect(),
                 daemon_generation: daemon.generation,
                 boot_id: boot_id(),
@@ -204,41 +197,9 @@ pub(crate) async fn run(client: Client) -> Result<()> {
         }
     });
 
-    let mailbox_task = mailbox_updates.take().map(|mut mailbox_updates| {
-        let mailbox_tx = output_tx.clone();
-        let mailbox_topology_revision = Arc::clone(&revision);
-        let mailbox_client = client.clone();
-        tokio::spawn(async move {
-            loop {
-                let mailbox_revision = if let Ok(Some(revision)) = mailbox_updates.recv().await {
-                    revision
-                } else {
-                    loop {
-                        tokio::select! {
-                            () = mailbox_tx.closed() => return,
-                            () = tokio::time::sleep(Duration::from_secs(2)) => {},
-                        }
-                        if let Ok(stream) = mailbox_client.collaboration_subscribe().await {
-                            mailbox_updates = stream;
-                            break;
-                        }
-                    }
-                    // A fresh subscription alone cannot replay changes lost during disconnection.
-                    0
-                };
-                if mailbox_tx
-                    .send(RelayFrame::Keepalive {
-                        revision: mailbox_topology_revision.load(Ordering::SeqCst),
-                        observed_at: OffsetDateTime::now_utc(),
-                        mailbox_revision: Some(mailbox_revision),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
+    let mailbox_task = mailbox_updates.map(|updates| {
+        let forward = updates.forward(client.clone(), output_tx.clone(), Arc::clone(&revision));
+        tokio::spawn(forward)
     });
 
     let keepalive_tx = output_tx.clone();
@@ -365,6 +326,106 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     keepalive_task.abort();
     writer.await.context("joining relay writer")??;
     Ok(())
+}
+
+/// Daemon capability: `decision_subscribe` streams every mailbox revision and
+/// every review change.
+const DECISION_SUBSCRIBE_CAPABILITY: &str = "decision_subscribe_v1";
+
+/// The daemon's change stream, opened before the relay's `hello` so that the
+/// `hello` claims only what is already being delivered.
+enum MailboxUpdates {
+    /// Mailbox changes only; reopened in place when it drops.
+    Mailbox(CollaborationUpdateStream),
+    /// Mailbox and review changes, claimed as
+    /// [`tend::fleet::FLEET_DECISION_EVENTS_CAPABILITY`]: when it drops, the
+    /// claim ends with this connection.
+    Decisions(CollaborationUpdateStream),
+}
+
+impl MailboxUpdates {
+    /// The widest stream this daemon gives. A refused decision stream costs
+    /// only the claim: the mailbox stream still serves the connection.
+    async fn subscribe(client: &Client, daemon: &[String]) -> Result<Option<Self>> {
+        let has = |capability: &str| daemon.iter().any(|d| d == capability);
+        if has(DECISION_SUBSCRIBE_CAPABILITY) {
+            match client.decision_subscribe().await {
+                Ok(stream) => return Ok(Some(Self::Decisions(stream))),
+                Err(error) => {
+                    tracing::warn!(%error, "decision stream refused; not offering its events");
+                }
+            }
+        }
+        if !has("collaboration_subscribe") {
+            return Ok(None);
+        }
+        let stream = client
+            .collaboration_subscribe()
+            .await
+            .context("subscribing to local collaboration changes")?;
+        Ok(Some(Self::Mailbox(stream)))
+    }
+
+    /// The capability this stream backs in the relay's `hello`.
+    fn decision_events(&self) -> Option<&'static str> {
+        match self {
+            Self::Mailbox(_) => None,
+            Self::Decisions(_) => Some(tend::fleet::FLEET_DECISION_EVENTS_CAPABILITY),
+        }
+    }
+
+    /// Send each revision to the controller until the relay's output closes
+    /// or a claimed decision stream drops.
+    async fn forward(
+        mut self,
+        client: Client,
+        output: mpsc::Sender<RelayFrame>,
+        topology_revision: Arc<AtomicU64>,
+    ) {
+        loop {
+            let received = match &mut self {
+                Self::Mailbox(stream) | Self::Decisions(stream) => stream.recv().await,
+            };
+            let mailbox_revision = match (received, &mut self) {
+                (Ok(Some(revision)), _) => revision,
+                // Changes may already be lost and the hello still claims
+                // them: the controller must reconnect and negotiate again.
+                (received, Self::Decisions(_)) => {
+                    let reason = match received {
+                        Err(error) => format!("local decision stream failed: {error}"),
+                        Ok(_) => "local decision stream closed".into(),
+                    };
+                    let _ = output.send(RelayFrame::ResyncRequired { reason }).await;
+                    return;
+                }
+                (_, Self::Mailbox(stream)) => {
+                    loop {
+                        tokio::select! {
+                            () = output.closed() => return,
+                            () = tokio::time::sleep(Duration::from_secs(2)) => {},
+                        }
+                        if let Ok(reopened) = client.collaboration_subscribe().await {
+                            *stream = reopened;
+                            break;
+                        }
+                    }
+                    // A fresh subscription alone cannot replay changes lost during disconnection.
+                    0
+                }
+            };
+            if output
+                .send(RelayFrame::Keepalive {
+                    revision: topology_revision.load(Ordering::SeqCst),
+                    observed_at: OffsetDateTime::now_utc(),
+                    mailbox_revision: Some(mailbox_revision),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// How many request permits `request` takes: one per read of a batch. The
@@ -2051,6 +2112,174 @@ mod tests {
     }
     use super::*;
     use tend::{BackendEndpoint, SessionKey, WindowKey};
+
+    /// A daemon that answers each subscription with revision 7 and holds it
+    /// open until told to hang up.
+    struct UpdatesDaemon {
+        _dir: tempfile::TempDir,
+        client: Client,
+        /// The subscriptions asked for, in order.
+        asked: Arc<Mutex<Vec<String>>>,
+        hang_up: Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for UpdatesDaemon {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    type Names = &'static [&'static str];
+    const STREAMS: Names = &["collaboration_subscribe", DECISION_SUBSCRIBE_CAPABILITY];
+
+    fn updates_daemon(refused: Names) -> UpdatesDaemon {
+        use tokio::io::AsyncBufReadExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("updates.sock");
+        let listener = tend::transport::Listener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let hang_up = Arc::new(tokio::sync::Notify::new());
+        let (log, disconnect) = (Arc::clone(&asked), Arc::clone(&hang_up));
+        let server = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let (log, disconnect) = (Arc::clone(&log), Arc::clone(&disconnect));
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(stream);
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let kind = request["kind"].as_str().unwrap().to_owned();
+                        if kind == "hello" {
+                            let hello = serde_json::json!({
+                                "ok": true,
+                                "capabilities": STREAMS,
+                                "protocol": tend::event::PROTOCOL_VERSION,
+                            });
+                            let _ = writer.write_all(format!("{hello}\n").as_bytes()).await;
+                            continue;
+                        }
+                        let refuse = refused.contains(&kind.as_str());
+                        log.lock().unwrap().push(kind);
+                        let reply: &[u8] = if refuse {
+                            b"{\"ok\":false,\"error\":\"refused\"}\n"
+                        } else {
+                            b"{\"ok\":true}\n{\"revision\":7}\n"
+                        };
+                        let _ = writer.write_all(reply).await;
+                        if !refuse {
+                            disconnect.notified().await;
+                        }
+                        return;
+                    }
+                });
+            }
+        });
+        UpdatesDaemon {
+            _dir: dir,
+            client: Client::new(socket),
+            asked,
+            hang_up,
+            server,
+        }
+    }
+
+    async fn next_frame(frames: &mut mpsc::Receiver<RelayFrame>) -> Option<RelayFrame> {
+        tokio::time::timeout(Duration::from_secs(10), frames.recv())
+            .await
+            .expect("a frame or the end of them")
+    }
+
+    fn assert_mailbox_revision(frame: Option<RelayFrame>, expected: u64) {
+        assert!(
+            matches!(
+                &frame,
+                Some(RelayFrame::Keepalive { revision: 3, mailbox_revision: Some(got), .. })
+                    if *got == expected
+            ),
+            "{frame:?}"
+        );
+    }
+
+    /// Decision events are claimed only over an open decision stream: a
+    /// daemon without it is never asked, and a refusal leaves the mailbox
+    /// stream (when there is one) without the claim.
+    #[tokio::test]
+    async fn decision_events_are_claimed_only_over_an_open_decision_stream() {
+        const MAILBOX: Names = &["collaboration_subscribe"];
+        const DECISIONS: Names = &["decision_subscribe"];
+        const FALLBACK: Names = &["decision_subscribe", "collaboration_subscribe"];
+        // What the daemon lists and refuses; whether a stream opens and
+        // whether it is claimed; what the daemon was asked.
+        let cases: [(Names, Names, bool, bool, Names); 5] = [
+            (STREAMS, &[], true, true, DECISIONS),
+            (STREAMS, DECISIONS, true, false, FALLBACK),
+            (MAILBOX, &[], true, false, MAILBOX),
+            (&STREAMS[1..], DECISIONS, false, false, DECISIONS),
+            (&[], &[], false, false, &[]),
+        ];
+        for (listed, refused, opens, claims, asked) in cases {
+            let daemon = updates_daemon(refused);
+            let listed: Vec<String> = listed.iter().map(|name| (*name).to_string()).collect();
+            let updates = MailboxUpdates::subscribe(&daemon.client, &listed)
+                .await
+                .unwrap();
+            assert_eq!(updates.is_some(), opens, "{listed:?}");
+            assert_eq!(
+                updates.as_ref().and_then(MailboxUpdates::decision_events),
+                claims.then_some("fleet_decision_events_v1"),
+                "{listed:?}"
+            );
+            assert_eq!(*daemon.asked.lock().unwrap(), asked, "{listed:?}");
+        }
+    }
+
+    /// A dropped decision stream is not reopened behind a hello that still
+    /// claims it: the controller is told to reconnect.
+    #[tokio::test]
+    async fn a_dropped_decision_stream_requires_a_new_handshake() {
+        let daemon = updates_daemon(&[]);
+        let updates = MailboxUpdates::Decisions(daemon.client.decision_subscribe().await.unwrap());
+        let (output, mut frames) = mpsc::channel(4);
+        let topology = Arc::new(AtomicU64::new(3));
+        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology));
+
+        assert_mailbox_revision(next_frame(&mut frames).await, 7);
+        daemon.hang_up.notify_one();
+        let stale = next_frame(&mut frames).await;
+        assert!(
+            matches!(
+                &stale,
+                Some(RelayFrame::ResyncRequired { reason }) if reason.contains("decision stream")
+            ),
+            "{stale:?}"
+        );
+        assert!(next_frame(&mut frames).await.is_none());
+        forward.await.unwrap();
+        assert_eq!(*daemon.asked.lock().unwrap(), ["decision_subscribe"]);
+    }
+
+    /// An older daemon's mailbox stream is still reopened in place, with one
+    /// catch-all invalidation for what was missed.
+    #[tokio::test]
+    async fn a_dropped_mailbox_stream_is_reopened_in_place() {
+        let daemon = updates_daemon(&[]);
+        let stream = daemon.client.collaboration_subscribe().await.unwrap();
+        let (output, mut frames) = mpsc::channel(4);
+        let topology = Arc::new(AtomicU64::new(3));
+        let updates = MailboxUpdates::Mailbox(stream);
+        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology));
+
+        assert_mailbox_revision(next_frame(&mut frames).await, 7);
+        daemon.hang_up.notify_one();
+        assert_mailbox_revision(next_frame(&mut frames).await, 0);
+        assert_mailbox_revision(next_frame(&mut frames).await, 7);
+        assert_eq!(
+            *daemon.asked.lock().unwrap(),
+            ["collaboration_subscribe", "collaboration_subscribe"]
+        );
+        forward.abort();
+    }
 
     /// A queue read the relay serves is tagged `decision_relay` in the
     /// daemon's audit ledger; a plain console read is not, and the two

@@ -1905,6 +1905,10 @@ struct PendingRequest {
     /// was in flight and nothing had changed since it left: they get its
     /// answer instead of a read of their own.
     followers: Vec<oneshot::Sender<Result<FleetCommandResult, String>>>,
+    /// Whether it may change the host's decision queue
+    /// ([`may_change_decision_queue`]): a queue read before its reply may
+    /// predate the change.
+    changes_queue: bool,
 }
 
 impl PendingRequest {
@@ -1914,6 +1918,7 @@ impl PendingRequest {
             deadline: Instant::now() + timeout,
             decision_queue: None,
             followers: Vec::new(),
+            changes_queue: false,
         }
     }
 
@@ -2094,9 +2099,25 @@ impl AutoSnapshot {
 /// further reads of the same page without asking the host again. Any sign
 /// the queue may have changed ends it at once: a mailbox revision, an agent
 /// transition, a changed snapshot, or a command that writes on that host.
-/// Review items carry no change signal of their own over the relay, so this
-/// bounds how late one can show up.
+/// Without [`DECISION_EVENTS_CAPABILITY`], review items carry no change
+/// signal of their own over the relay, so this bounds how late one can show
+/// up.
 const DECISION_QUEUE_REUSE: Duration = Duration::from_secs(10);
+
+/// The longest a page is reused once repeated reads found it unchanged, on a
+/// host that signals every change to it. Still a bound: the host is asked
+/// again even if a signal was lost.
+const DECISION_QUEUE_REUSE_MAX: Duration = Duration::from_secs(30);
+
+/// Relay capability: review changes arrive as mailbox revisions too, so
+/// together with `mailbox_watch` every stored change to the queue is
+/// signalled.
+const DECISION_EVENTS_CAPABILITY: &str = "fleet_decision_events_v1";
+
+/// A relay sends a keepalive every 10s. Quiet for longer than this, its
+/// signals may be stuck too, and a page is reused no longer than
+/// [`DECISION_QUEUE_REUSE`].
+const DECISION_SIGNAL_SILENCE: Duration = Duration::from_secs(15);
 
 /// One page of a host's decision queue: its limit and which external
 /// participants' cards it holds. A paired device's read (`hide`, `only`) is
@@ -2117,9 +2138,11 @@ impl From<usize> for DecisionPage {
 }
 
 /// A page of a host's decision queue read over this connection, kept to
-/// answer reads within [`DECISION_QUEUE_REUSE`].
+/// answer reads within `window`.
 struct FreshDecisionQueue {
     at: Instant,
+    /// [`DECISION_QUEUE_REUSE`], or longer once found stable.
+    window: Duration,
     epoch: u64,
     queue: Arc<tend::decision_queue::PendingQueue>,
 }
@@ -2146,9 +2169,80 @@ struct DecisionQueueReuse {
     /// The read of each page in flight: its request id and the epoch it
     /// left at.
     inflight: HashMap<DecisionPage, (String, u64)>,
+    /// Whether the relay signals every stored change to the queue.
+    signalled: bool,
+    /// When the relay last sent any frame.
+    heard: Option<Instant>,
+}
+
+/// Whether every change to `queue` comes with a signal. A page cut short or
+/// missing a source does not show what changed. A question becomes
+/// unanswerable by the host's clock, a waiting agent's approval cards come
+/// and expire on their own, and assignments (`turn_people`) are not part of
+/// the mailbox: none of these sends one.
+fn changes_are_signalled(queue: &tend::decision_queue::PendingQueue) -> bool {
+    use tend::decision_queue::PendingItem;
+    !queue.truncated
+        && queue.unavailable.is_empty()
+        && queue.unanswerable_count == 0
+        && queue.turn_people.is_empty()
+        && queue
+            .items
+            .iter()
+            .all(|item| matches!(item, PendingItem::Review(_)))
 }
 
 impl DecisionQueueReuse {
+    fn for_relay(capabilities: &[String]) -> Self {
+        let has = |needed: &str| capabilities.iter().any(|capability| capability == needed);
+        Self {
+            signalled: has(DECISION_EVENTS_CAPABILITY)
+                && has(tend::fleet::FLEET_MAILBOX_WATCH_CAPABILITY),
+            ..Self::default()
+        }
+    }
+
+    /// How long `fresh` may answer reads.
+    fn window(&self, fresh: &FreshDecisionQueue, now: Instant) -> Duration {
+        let hearing = self
+            .heard
+            .is_some_and(|at| now.saturating_duration_since(at) <= DECISION_SIGNAL_SILENCE);
+        if hearing {
+            fresh.window
+        } else {
+            DECISION_QUEUE_REUSE
+        }
+    }
+
+    /// The window of `queue`, just read for `page`: one step longer than the
+    /// last read's when that one, a full [`DECISION_QUEUE_REUSE`] ago or
+    /// more, found the same queue. Any signal in between dropped that read.
+    fn next_window(
+        &self,
+        page: DecisionPage,
+        queue: &tend::decision_queue::PendingQueue,
+        now: Instant,
+    ) -> Duration {
+        if !self.signalled || !changes_are_signalled(queue) {
+            return DECISION_QUEUE_REUSE;
+        }
+        self.fresh
+            .iter()
+            .filter(|(kept, fresh)| {
+                kept.external == page.external
+                    && (kept.limit == page.limit || fresh.queue.answers_limit(page.limit))
+            })
+            .map(|(_, fresh)| fresh)
+            .max_by_key(|fresh| fresh.at)
+            .filter(|fresh| {
+                now.saturating_duration_since(fresh.at) >= DECISION_QUEUE_REUSE
+                    && *fresh.queue == *queue
+            })
+            .map_or(DECISION_QUEUE_REUSE, |fresh| {
+                (fresh.window + DECISION_QUEUE_REUSE).min(DECISION_QUEUE_REUSE_MAX)
+            })
+    }
+
     fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.fresh.clear();
@@ -2163,7 +2257,7 @@ impl DecisionQueueReuse {
         let limit = page.into();
         let current = |fresh: &FreshDecisionQueue| {
             fresh.epoch == self.epoch
-                && now.saturating_duration_since(fresh.at) < DECISION_QUEUE_REUSE
+                && now.saturating_duration_since(fresh.at) < self.window(fresh, now)
         };
         if let Some(fresh) = self.fresh.get(&limit).filter(|fresh| current(fresh)) {
             return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
@@ -2215,6 +2309,7 @@ impl DecisionQueueReuse {
         let Some(queue) = queue.filter(|_| epoch == self.epoch) else {
             return;
         };
+        let window = self.next_window(limit, queue, now);
         if self.fresh.len() >= DECISION_QUEUE_CACHE_PAGES && !self.fresh.contains_key(&limit) {
             self.fresh.clear();
         }
@@ -2222,6 +2317,7 @@ impl DecisionQueueReuse {
             limit,
             FreshDecisionQueue {
                 at: now,
+                window,
                 epoch,
                 queue: Arc::new(queue.clone()),
             },
@@ -2545,6 +2641,7 @@ impl HostTask {
         }
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.apply_hello(&hello, latency_ms).await;
+        let decision_reuse = DecisionQueueReuse::for_relay(&hello.capabilities);
         Ok(Connected {
             child,
             stdin,
@@ -2553,7 +2650,7 @@ impl HostTask {
             hello,
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
-            decision_reuse: DecisionQueueReuse::default(),
+            decision_reuse,
             decision_batch: decision_batch::DecisionBatcher::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(self.fleet.command_timeout_secs)),
             snapshots: SnapshotBases::default(),
@@ -2938,6 +3035,7 @@ impl HostTask {
                         let _ = command.reply.send(Err("fleet capture_policy is 'never'".into()));
                         continue;
                     }
+                    let changes_queue = may_change_decision_queue(&command.operation);
                     if let FleetOperation::DecisionQueue { limit, external } = &command.operation {
                         let page = DecisionPage { limit: *limit, external: *external };
                         match connected.decision_reuse.serve(page, &pending, Instant::now()) {
@@ -2954,7 +3052,7 @@ impl HostTask {
                             }
                             DecisionQueueServe::Read => {}
                         }
-                    } else if may_change_decision_queue(&command.operation) {
+                    } else if changes_queue {
                         connected.decision_reuse.invalidate();
                     }
                     if pending.len() >= MAX_PENDING_REQUESTS {
@@ -3256,6 +3354,9 @@ impl HostTask {
                         FleetOperation::Connect | FleetOperation::Disconnect => unreachable!(),
                     };
                     let id = request.request_id().to_owned();
+                    if let Some(request) = pending.get_mut(&id) {
+                        request.changes_queue = changes_queue;
+                    }
                     if let Err(error) = connected.dispatch(request).await {
                         if let Some(reply) = pending.remove(&id) {
                             reply.fail(error.clone());
@@ -3353,6 +3454,7 @@ impl HostTask {
         connected: &mut Connected,
         pending: &mut HashMap<String, PendingRequest>,
     ) -> Result<(), String> {
+        connected.decision_reuse.heard = Some(Instant::now());
         match frame {
             RelayFrame::Snapshot {
                 request_id,
@@ -3426,8 +3528,11 @@ impl HostTask {
                         }
                     })
                     .await;
-                if let Some(mailbox_revision) = mailbox_revision {
+                // A revision ahead of the one held means a missed transition.
+                if mailbox_revision.is_some() || needs_resync {
                     connected.decision_reuse.invalidate();
+                }
+                if let Some(mailbox_revision) = mailbox_revision {
                     self.store
                         .notify_mailbox(&self.alias, mailbox_revision)
                         .await;
@@ -3601,8 +3706,13 @@ fn complete_result(
 ) {
     let result = sanitize_command_result(result);
     let Some(mut request) = pending.remove(request_id) else {
+        // It may be a write that timed out here and landed only now.
+        connected.decision_reuse.invalidate();
         return;
     };
+    if request.changes_queue {
+        connected.decision_reuse.invalidate();
+    }
     let result = match request.decision_queue.take() {
         Some(read) => {
             let (limit, epoch) = (read.limit, read.epoch);
@@ -3637,6 +3747,10 @@ fn complete_error(
     let code = sanitize_remote_error(code);
     let message = sanitize_remote_error(message);
     if let Some(request) = pending.remove(request_id) {
+        // A write that failed may still have changed something.
+        if request.changes_queue {
+            connected.decision_reuse.invalidate();
+        }
         // A send's definite refusal keeps its type: the code leads the
         // error, where a dashboard reads it.
         request.fail(
@@ -3648,6 +3762,7 @@ fn complete_error(
     } else if connected.auto_snapshot.failed(request_id, Instant::now()) {
         tracing::warn!(host = %alias, %code, %message, "background snapshot failed");
     } else {
+        connected.decision_reuse.invalidate();
         tracing::warn!(host = %alias, %code, %message, "unmatched relay error");
     }
 }
@@ -4251,9 +4366,9 @@ mod tests {
     /// `queue(limit)` is the host's answer to a read of that page. Returns
     /// (asks, host reads by page).
     fn observed_caller_mix(
+        mut reuse: DecisionQueueReuse,
         queue: impl Fn(usize) -> tend::decision_queue::PendingQueue,
     ) -> (usize, HashMap<usize, usize>) {
-        let mut reuse = DecisionQueueReuse::default();
         let mut pending = HashMap::new();
         let start = Instant::now();
         let mut reads: HashMap<usize, usize> = HashMap::new();
@@ -4261,6 +4376,10 @@ mod tests {
         let mut ms = 0_u64;
         while ms < 300_000 {
             let mut pages = vec![];
+            // The relay's keepalive.
+            if ms.is_multiple_of(10_000) {
+                reuse.heard = Some(start + Duration::from_millis(ms));
+            }
             if ms.is_multiple_of(2_300) {
                 pages.push(100);
             }
@@ -4468,7 +4587,7 @@ mod tests {
     #[test]
     fn the_observed_caller_mix_reads_the_host_once_per_window() {
         let short = |limit| tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
-        let (asks, reads) = observed_caller_mix(short);
+        let (asks, reads) = observed_caller_mix(DecisionQueueReuse::default(), short);
         assert_eq!(asks, 131 + 20);
         let total: usize = reads.values().sum();
         eprintln!("caller mix: {asks} asks, {total} host reads {reads:?}");
@@ -4476,6 +4595,234 @@ mod tests {
         // (27 here, 3 of them limit-500 polls that found the window ended).
         assert!(total <= 28, "{total} host reads for {asks} asks: {reads:?}");
         assert!(reads.get(&500).copied().unwrap_or(0) <= 3, "{reads:?}");
+    }
+
+    /// Reuse over a relay that signals every stored change.
+    fn signalled_reuse() -> DecisionQueueReuse {
+        DecisionQueueReuse::for_relay(&["mailbox_watch".into(), "fleet_decision_events_v1".into()])
+    }
+
+    fn queue_of(fields: serde_json::Value) -> tend::decision_queue::PendingQueue {
+        serde_json::from_value(fields).unwrap()
+    }
+
+    fn review_queue(summary: &str) -> tend::decision_queue::PendingQueue {
+        queue_of(serde_json::json!({"items": [{
+            "kind": "review", "id": "r", "target": {"kind": "session", "session_id": "s"},
+            "generation": 1, "summary": summary, "requested_at": "2026-12-14T00:00:00Z",
+            "requested_by": {"kind": "agent"},
+        }]}))
+    }
+
+    /// `queue` read for page 100 at `now`, over a relay heard from then.
+    fn answer_at(
+        reuse: &mut DecisionQueueReuse,
+        queue: &tend::decision_queue::PendingQueue,
+        now: Instant,
+    ) {
+        reuse.heard = Some(now);
+        reuse.answered(100, "r", reuse.epoch, Some(queue), now);
+    }
+
+    /// Reads that find `queue` unchanged until its window stops growing; when
+    /// the last was answered.
+    fn settle(
+        reuse: &mut DecisionQueueReuse,
+        queue: &tend::decision_queue::PendingQueue,
+    ) -> Instant {
+        let mut now = Instant::now();
+        for wait in [0, 10, 20, 30] {
+            now += Duration::from_secs(wait);
+            answer_at(reuse, queue, now);
+        }
+        now
+    }
+
+    /// Whether page 100 is answered from the kept read `secs` after `at`,
+    /// over a relay still heard from.
+    fn kept_after(reuse: &mut DecisionQueueReuse, at: Instant, secs: u64) -> bool {
+        let now = at + Duration::from_secs(secs);
+        reuse.heard = Some(now);
+        matches!(
+            reuse.serve(100, &HashMap::new(), now),
+            DecisionQueueServe::Fresh(_)
+        )
+    }
+
+    #[test]
+    fn a_stable_signalled_queue_is_read_less_than_half_as_often() {
+        let total = |reuse| {
+            let (_, reads) = observed_caller_mix(reuse, |_| review_queue("same"));
+            reads.values().sum::<usize>()
+        };
+        let legacy = total(DecisionQueueReuse::default());
+        let signalled = total(signalled_reuse());
+        assert!(legacy >= 27, "{legacy} host reads in five minutes");
+        // 0s, 11.5s and 32.2s, then one for each 30s.
+        assert_eq!(signalled, 11, "against {legacy}");
+    }
+
+    #[test]
+    fn a_window_grows_only_as_reads_find_the_queue_unchanged() {
+        let mut reuse = signalled_reuse();
+        let queue = review_queue("same");
+        let mut now = Instant::now();
+        for window in [10, 20, 30, 30] {
+            answer_at(&mut reuse, &queue, now);
+            assert!(kept_after(&mut reuse, now, window - 1), "{window}");
+            assert!(!kept_after(&mut reuse, now, window), "{window}");
+            now += Duration::from_secs(window);
+        }
+        // Changed without a signal: back to the short window.
+        answer_at(&mut reuse, &review_queue("other"), now);
+        assert!(!kept_after(&mut reuse, now, 10));
+    }
+
+    #[test]
+    fn a_relay_without_every_signal_keeps_the_short_window() {
+        for capabilities in [
+            vec![],
+            vec!["mailbox_watch".to_owned()],
+            vec!["fleet_decision_events_v1".to_owned()],
+        ] {
+            let mut reuse = DecisionQueueReuse::for_relay(&capabilities);
+            let at = settle(&mut reuse, &review_queue("same"));
+            assert!(kept_after(&mut reuse, at, 9), "{capabilities:?}");
+            assert!(!kept_after(&mut reuse, at, 10), "{capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_relay_keeps_the_short_window() {
+        let mut reuse = signalled_reuse();
+        let at = settle(&mut reuse, &review_queue("same"));
+        let serve = |secs| {
+            matches!(
+                reuse.serve(100, &HashMap::new(), at + Duration::from_secs(secs)),
+                DecisionQueueServe::Fresh(_)
+            )
+        };
+        assert!(serve(15));
+        assert!(!serve(16), "nothing heard since the read");
+    }
+
+    #[test]
+    fn a_queue_that_changes_without_a_signal_keeps_the_short_window() {
+        let at = "2026-12-14T00:00:00Z";
+        for fields in [
+            serde_json::json!({"items": [], "truncated": true}),
+            serde_json::json!({"items": [], "unavailable": ["review items: closed"]}),
+            serde_json::json!({"items": [], "unanswerable_count": 1}),
+            serde_json::json!({"items": [], "turn_people": {"unit:s": ["someone"]}}),
+            serde_json::json!({"items": [{
+                "kind": "human_request", "request_id": "q", "body": "which?",
+                "from_session_id": "s", "from_pane": "%1", "created_at": at,
+            }]}),
+            serde_json::json!({"items": [{
+                "kind": "agent_waiting", "session_id": "s", "agent_kind": "codex",
+                "state": "waiting_input", "since": at,
+            }]}),
+        ] {
+            let mut reuse = signalled_reuse();
+            let last = settle(&mut reuse, &queue_of(fields.clone()));
+            assert!(kept_after(&mut reuse, last, 9), "{fields}");
+            assert!(!kept_after(&mut reuse, last, 10), "{fields}");
+        }
+    }
+
+    #[test]
+    fn a_filtered_page_earns_its_own_window() {
+        use tend::collaboration::ExternalCards::{Hide, Only, Ordinary};
+        let mut reuse = signalled_reuse();
+        let queue = review_queue("same");
+        let at = settle(&mut reuse, &queue);
+        let last = at + Duration::from_secs(10);
+        reuse.heard = Some(last + Duration::from_secs(10));
+        for external in [Hide, Only, Ordinary] {
+            let page = DecisionPage {
+                limit: 100,
+                external,
+            };
+            let fresh = |reuse: &DecisionQueueReuse, secs| {
+                matches!(
+                    reuse.serve(page, &HashMap::new(), last + Duration::from_secs(secs)),
+                    DecisionQueueServe::Fresh(_)
+                )
+            };
+            assert!(!fresh(&reuse, 0), "{external:?}");
+            reuse.answered(page, "f", reuse.epoch, Some(&queue), last);
+            assert!(fresh(&reuse, 9), "{external:?}");
+            assert!(!fresh(&reuse, 10), "{external:?}");
+        }
+        assert!(kept_after(&mut reuse, at, 29));
+    }
+
+    /// Every signal ends a grown window at once, drops a read already in
+    /// flight, and starts the window over.
+    #[tokio::test]
+    async fn a_signal_ends_a_grown_window_and_drops_the_read_in_flight() {
+        let task = host_task(HostAccessMode::Control);
+        let keepalive = |revision, mailbox_revision| RelayFrame::Keepalive {
+            revision,
+            observed_at: OffsetDateTime::now_utc(),
+            mailbox_revision,
+        };
+        let write_failed = RelayFrame::Error {
+            request_id: "write".into(),
+            code: "request_failed".into(),
+            message: "busy".into(),
+        };
+        let write_done = |id: &str| RelayFrame::Result {
+            request_id: id.into(),
+            result: Box::new(FleetCommandResult::accepted("done")),
+        };
+        for (name, frame, ends) in [
+            ("a mailbox revision", keepalive(0, Some(7)), true),
+            ("a resubscribed mailbox", keepalive(0, Some(0)), true),
+            ("a missed transition", keepalive(1, None), true),
+            ("a finished write", write_done("write"), true),
+            ("a failed write", write_failed, true),
+            ("a write that timed out", write_done("expired"), true),
+            ("a plain keepalive", keepalive(0, None), false),
+        ] {
+            let mut host = base_host("dev", &task.config, true);
+            host.remote = Some(remote_at(0));
+            task.store.upsert_host(host).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut connected = recorded_connection(&dir.path().join("requests"));
+            connected.decision_reuse = signalled_reuse();
+            let queue = review_queue("same");
+            let at = settle(&mut connected.decision_reuse, &queue);
+            assert!(kept_after(&mut connected.decision_reuse, at, 29), "{name}");
+
+            let (reply, _response) = oneshot::channel();
+            let mut write =
+                PendingRequest::new(PendingReply::Command(reply), Duration::from_secs(60));
+            write.changes_queue = true;
+            let left_at = connected.decision_reuse.epoch;
+            let (read, _answer) = pending_read(left_at);
+            let mut pending = HashMap::from([("write".into(), write), ("read".into(), read)]);
+            connected.decision_reuse.sent(100, "read".into());
+
+            task.handle_frame(frame, &mut connected, &mut pending)
+                .await
+                .unwrap();
+            let reuse = &mut connected.decision_reuse;
+            assert_eq!(kept_after(reuse, at, 1), !ends, "{name}");
+            if !ends {
+                continue;
+            }
+            let now = at + Duration::from_secs(1);
+            assert!(
+                matches!(reuse.serve(100, &pending, now), DecisionQueueServe::Read),
+                "{name}: the read in flight is not joined"
+            );
+            reuse.answered(100, "read", left_at, Some(&queue), now);
+            assert!(!kept_after(reuse, at, 1), "{name}: nor is its answer kept");
+            answer_at(reuse, &queue, now);
+            assert!(kept_after(reuse, now, 9), "{name}");
+            assert!(!kept_after(reuse, now, 10), "{name}: the window restarts");
+        }
     }
 
     /// A queue longer than the smaller page: each page is still read on its
@@ -4488,8 +4835,10 @@ mod tests {
             queue.truncated = true;
             queue
         };
-        let (_, reads) = observed_caller_mix(long);
-        assert_eq!(reads.get(&500), Some(&20), "{reads:?}");
+        for reuse in [DecisionQueueReuse::default(), signalled_reuse()] {
+            let (_, reads) = observed_caller_mix(reuse, long);
+            assert_eq!(reads.get(&500), Some(&20), "{reads:?}");
+        }
 
         let pending = HashMap::new();
         let now = Instant::now();
@@ -6512,6 +6861,7 @@ mod tests {
                 deadline: now,
                 decision_queue: None,
                 followers: Vec::new(),
+                changes_queue: false,
             },
         )]);
         expire_pending(&mut pending, now, 7);

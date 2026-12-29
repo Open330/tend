@@ -1218,6 +1218,12 @@ pub(super) enum RequestBody {
         #[serde(default)]
         requests_only: bool,
     },
+    /// Long-lived, content-free invalidation stream for the decision queue:
+    /// every `collaboration_subscribe` signal plus review changes
+    /// ([`DECISION_SUBSCRIBE_CAPABILITY`]). Frames carry only a revision
+    /// counted on this connection; reading the queue stays authorized
+    /// separately.
+    DecisionSubscribe,
     CollaborationOverview {
         origin: CollaborationOrigin,
     },
@@ -1672,6 +1678,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
     crate::decision_queue::DECISION_ORDINARY_CAPABILITY,
     DECISION_QUEUE_BATCH_CAPABILITY,
+    DECISION_SUBSCRIBE_CAPABILITY,
     crate::decision_queue::DEVICE_DECISIONS_CAPABILITY,
     collaboration::AGENT_PUBLIC_VIEW_CAPABILITY,
     collaboration::redact::DEVICE_REDACTION_CAPABILITY,
@@ -1759,6 +1766,10 @@ pub const QUIET_GROUP_EXPIRE_CAPABILITY: &str = "collaboration_expire_quiet_grou
 /// The daemon serves `decision_queues`: several filters' queue reads for
 /// `tend relay` in one request.
 pub const DECISION_QUEUE_BATCH_CAPABILITY: &str = "decision_queue_batch_v1";
+
+/// The daemon serves `decision_subscribe`: one invalidation stream covering
+/// both the mailbox and the review store.
+pub const DECISION_SUBSCRIBE_CAPABILITY: &str = "decision_subscribe_v1";
 
 /// A random identity drawn once per daemon process image.
 ///
