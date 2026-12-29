@@ -477,7 +477,7 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
     private var nobody: some View {
         VStack(spacing: 8) {
             Image(systemName: note != nil ? "exclamationmark.circle" : filtered ? "line.3.horizontal.decrease.circle" : "checkmark.circle")
-                .font(.system(size: 30))
+                .font(TendType.page).imageScale(.large)
                 .foregroundStyle(note != nil ? Color.orange : filtered ? Color.secondary : Color.green)
             Group {
                 if note != nil {
