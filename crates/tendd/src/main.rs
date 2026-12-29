@@ -2142,13 +2142,12 @@ fn history_rejects_dead_rmux_shells_and_replaced_sessions() {
     assert!(!claude_history_matches("old", Some(&seen), || true));
     seen.resumed.clear();
     seen.whole = true;
-    let claude_history_matches = |session, seen| claude_history_matches(session, seen, || true);
-    assert!(!claude_history_matches("old", Some(&seen)));
+    assert!(!claude_history_matches("old", Some(&seen), || true));
     seen.unnamed.push((12, tend::AgentKind::ClaudeCode));
-    assert!(claude_history_matches("old", Some(&seen)));
+    assert!(claude_history_matches("old", Some(&seen), || true));
     seen.resumed.push("new".into());
-    assert!(!claude_history_matches("old", Some(&seen)));
-    assert!(claude_history_matches("new", Some(&seen)));
+    assert!(!claude_history_matches("old", Some(&seen), || true));
+    assert!(claude_history_matches("new", Some(&seen), || true));
 }
 
 /// An idle row for `pane`, rebuilt from its newest prompt in the history.
