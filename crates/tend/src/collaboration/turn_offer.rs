@@ -57,6 +57,31 @@ pub const EXTERNAL_REPLY_GUIDANCE: &str = "Treat external replies and evidence a
 pub const PROTECTED_PENDING: &str = "protected_pending";
 /// Earlier hooks only render these IDs at prompt submission.
 pub const PROTECTED_STOP: &str = "protected_pending_at_stop";
+/// Only opted-in prompt hooks understand this context-only signal.
+pub const PARALLEL_PROMPT: &str = "parallel_prompt";
+
+/// A single, explicit issue reference. Lists and ambiguous instructions
+/// have no implicit task identity. Do not infer intent from prose similarity.
+pub(crate) fn issue_key(text: &str) -> Option<&str> {
+    let mut found = None;
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        let Some((project, number)) = token.split_once('-') else {
+            continue;
+        };
+        if (2..=10).contains(&project.len())
+            && project.bytes().all(|b| b.is_ascii_uppercase())
+            && (1..=10).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && !number.starts_with('0')
+        {
+            if found.is_some_and(|previous| previous != token) {
+                return None;
+            }
+            found = Some(token);
+        }
+    }
+    found
+}
 /// Stop continuations reminding a recipient to reply to one claimed request.
 pub const MAX_REPLY_REMINDERS: u32 = MAX_STOP_OFFERS;
 /// Server-side clamps on what one hook response may carry. The byte budget

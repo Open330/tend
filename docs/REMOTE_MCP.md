@@ -317,8 +317,15 @@ to the first instruction.
   delivery may leave no way to verify the end of that work.
 - Without `work`, a duplicate within 60 seconds from this device to a
   different session in the same folder on the same host returns 409 while
-  the first instruction is outstanding. For independent tasks use separate
+  the first instruction is outstanding. Matching instructions have identical
+  text or both start with the same single issue key (such as `CAL-123`).
+  For independent tasks use separate
   work UUIDs. Independent hubs and direct terminal input are outside this check.
+- Supported terminal prompt hooks give the later agent an advisory when another
+  session in the same local directory is working on the same prompt (16+
+  characters) or mentions the same single issue key within ten minutes.
+  Mailbox offers take priority. The hint carries no session ID or prompt
+  content and leaves the terminal input intact.
 - `list_hosts.version_status` compares connected hosts with the hub.
   Run `python3 scripts/check-fleet-versions.py` on the hub for a read-only
   check against the published release using gh and SSH. Add other SSH aliases
@@ -330,6 +337,11 @@ to the first instruction.
   `tend msg hold --older-than 1m`, `tend msg close-orphans` and
   `tend workers prune`. These commands do not release holds or stop workers.
   Use `--save PATH` to atomically replace a private, timestamped report in an existing directory. If release or inventory lookup fails, the scan reports CHECK and still checks reachable hosts. Pass required SSH aliases explicitly to cover inventory outages.
+  On Unix with Python 3, `--hub ALIAS` counts uncertain deliveries under
+  observation, past their last lookup, eligible for retry or overdue for a
+  check. A final lookup does not establish delivery. `--hashes FILE` compares
+  PATH binaries against SHA-256 values keyed by SSH alias or `local`, e.g.
+  `{"local":{"tend":"SHA256","tendd":"SHA256"}}`.
 
 ## Turning it on
 

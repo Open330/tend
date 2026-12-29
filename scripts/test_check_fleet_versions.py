@@ -43,3 +43,31 @@ class FleetReportTests(unittest.TestCase):
             complete, _, line = fleet.audit_host([])
         self.assertFalse(complete)
         self.assertIn("holds=disabled", line)
+
+    def test_hub_counts_exclude_text_and_distinguish_final_from_due(self):
+        import json
+        import os
+        import sqlite3
+        import time
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
+            db = Path(directory) / "tend/dashboard-devices/devices.sqlite3"
+            db.parent.mkdir(parents=True)
+            with sqlite3.connect(db) as con:
+                con.execute("create table device_followups (record text)")
+                for final, age in [(True, 900000), (False, 901), (False, 10)]:
+                    row = dict(state="unknown", updated_at=int(time.time())-age,
+                               text="sensitive", expires_at=int(time.time())+300,
+                               outcome=dict(tracked=True, final_read=final))
+                    con.execute("insert into device_followups values (?)", (json.dumps(row),))
+            con.close()
+            ok, review, text = fleet.inspect_installation(None, None, True)
+            self.assertFalse(ok)
+            self.assertTrue(review)
+            self.assertNotIn("sensitive", text)
+            self.assertEqual(text, "unknown_watching=2 unknown_finished=1 unknown_retryable=1 unknown_overdue=1")
+
+    def test_changed_daemon_is_flagged_even_when_version_does_not_change(self):
+        with patch.object(fleet, "run", return_value='{"tend":"same","tendd":"changed"}'):
+            ok, _, result = fleet.inspect_installation("host", {"tend":"same","tendd":"expected"}, False)
+            self.assertFalse(ok)
+            self.assertEqual(result, "build=changed")

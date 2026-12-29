@@ -212,6 +212,8 @@ pub(in crate::dashboard) struct Followup {
     pub(super) work: Option<Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_digest: Option<String>,
     pub host: String,
     pub session_id: String,
     /// The session's pane when it was accepted, to tell a replacement.
@@ -567,11 +569,13 @@ impl Devices {
                     && f.session_id != followup.session_id
                     && f.project == followup.project
                     && at.saturating_sub(f.created_at) < 60
-                    && f.text_digest == followup.text_digest
+                    && (f.text_digest == followup.text_digest
+                        || (followup.issue_digest.is_some()
+                            && f.issue_digest == followup.issue_digest))
                     && f.holds_work()
             })
         {
-            return Ok(Reserved::WorkConflict("identical instruction pending in another session of this project; follow that session or use a distinct work id for independent work"));
+            return Ok(Reserved::WorkConflict("matching instruction or issue prefix pending in another session of this project; follow that session or use a distinct work id for independent work"));
         }
         // The same text to the same session under another key is new work
         // that repeats an earlier follow-up: counted, and the first named.
@@ -1780,6 +1784,9 @@ fn new_followup(
         fingerprint,
         work: body.work,
         text_digest: Some(self::fingerprint(&device.id, "", &text)),
+        issue_digest: crate::collaboration::turn_offer::issue_key(&text)
+            .filter(|id| text.trim_start().starts_with(*id))
+            .map(|id| self::fingerprint(&device.id, "issue", id)),
         host: body.host.clone(),
         session_id: body.session_id.clone(),
         pane: None,

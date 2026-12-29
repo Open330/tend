@@ -12,6 +12,7 @@ import tempfile
 import concurrent.futures
 import json
 import re
+import shlex
 import subprocess
 import sys
 
@@ -77,11 +78,72 @@ def audit_host(prefix):
     return complete, attention, " ".join(metrics)
 
 
-def check(host, expected, audit=False):
-    prefix = [] if host is None else [
+# Run only on explicitly selected Unix hosts. Never copy the database, keys,
+# paths or request bodies into the controller's report.
+PROBE = """
+import hashlib, json, os, pathlib, shutil, sqlite3, sys, time
+out = {}
+if 'hash' in sys.argv:
+    for name in ('tend', 'tendd'):
+        digest = hashlib.sha256()
+        with open(shutil.which(name), 'rb') as binary:
+            for block in iter(lambda: binary.read(1048576), b''):
+                digest.update(block)
+        out[name] = digest.hexdigest()
+if 'hub' in sys.argv:
+    home = pathlib.Path.home()
+    root = home / ('Library/Application Support' if sys.platform == 'darwin' else '.local/share')
+    path = pathlib.Path(os.environ.get('XDG_DATA_HOME') or root) / 'tend/dashboard-devices/devices.sqlite3'
+    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=2)
+    watching = finished = retryable = overdue = 0
+    now = int(time.time())
+    for row, in db.execute("select record from device_followups where json_extract(record,'$.state')='unknown'"):
+        item = json.loads(row)
+        outcome = item.get('outcome', {})
+        age = now - item['updated_at']
+        active = not outcome.get('final_read') if outcome.get('tracked') else age < 86400
+        if active:
+            watching += 1
+            overdue += int((item.get('next_check_at') or item['updated_at']) < now - 900)
+        else:
+            finished += 1
+        retryable += int(item.get('text') is not None and age < 600 and now < item['expires_at'])
+    db.close()
+    out.update(watching=watching, finished=finished, retryable=retryable, overdue=overdue)
+print(json.dumps(out))
+"""
+
+
+def ssh_prefix(host):
+    return [] if host is None else [
         "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=8", "--", host,
     ]
+
+
+def inspect_installation(host, hashes, hub):
+    prefix = ssh_prefix(host)
+    command = ["python3", "-c", PROBE]
+    if hashes is not None:
+        command.append("hash")
+    if hub:
+        command.append("hub")
+    data = json.loads(run(*prefix, shlex.join(command)) if prefix else run(*command))
+    details = []
+    ok = True
+    if hashes is not None:
+        ok = all(data[key] == hashes[key] for key in ("tend", "tendd"))
+        details.append("build=matched" if ok else "build=changed")
+    review = False
+    if hub:
+        ok = ok and not data["overdue"]
+        review = bool(data["watching"] or data["retryable"])
+        details.extend(f"unknown_{k}={data[k]}" for k in ("watching", "finished", "retryable", "overdue"))
+    return ok, review, " ".join(details)
+
+
+def check(host, expected, audit=False, hashes=None, hub=False):
+    prefix = ssh_prefix(host)
     live = None
     try:
         cli = run(*prefix, "tend", "--version").split()
@@ -100,6 +162,15 @@ def check(host, expected, audit=False):
         complete, attention, details = audit_host(prefix)
         summary += "  " + details
         ok = ok and complete
+    if hashes is not None or hub:
+        try:
+            verified, review, extra = inspect_installation(host, hashes, hub)
+            ok = ok and verified
+            attention |= review
+            summary += "  " + extra
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            ok = False
+            summary += "  probe=unverified"
     label = "CHECK" if not ok else ("REVIEW" if attention else "OK")
     return ok, f"{host or 'local'}  {label}  {summary}"
 
@@ -110,7 +181,10 @@ def main():
     parser.add_argument("--audit", action="store_true",
                         help="also preview stale holds, orphans, idle workers and IPC traffic")
     parser.add_argument("--save", type=Path, help="atomically replace this summary after the scan")
+    parser.add_argument("--hub", help="Unix host for follow-up counts (local or SSH alias)")
+    parser.add_argument("--hashes", type=Path, help="JSON map of Unix hosts to expected tend and tendd SHA-256")
     args = parser.parse_args()
+    hashes = json.loads(args.hashes.read_text()) if args.hashes else {}
     try:
         tag = run("gh", "release", "view", "-R", "Open330/tend", "--json",
                   "tagName", "--jq", ".tagName")
@@ -120,7 +194,9 @@ def main():
         # The host audit still works during a release service outage.
         tag = None
     inventory_ok = False
-    aliases = set(args.extra)
+    aliases = set(args.extra) | (set(hashes) - {"local"})
+    if args.hub and args.hub != "local":
+        aliases.add(args.hub)
     try:
         inventory = json.loads(run("tend", "fleet", "host", "list", "--json"))
         if isinstance(inventory, list):
@@ -136,7 +212,9 @@ def main():
         raise ValueError("expected OpenSSH aliases")
     expected = tag[1:] if tag else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        checks = list(pool.map(lambda host: check(host, expected, args.audit), [None, *sorted(aliases)]))
+        checks = list(pool.map(lambda host: check(
+            host, expected, args.audit, hashes.get(host or "local"), (host or "local") == args.hub
+        ), [None, *sorted(aliases)]))
     lines = [f"Published release {tag or 'unverified'}"]
     if not inventory_ok:
         lines.append("Fleet inventory  CHECK  unverified")

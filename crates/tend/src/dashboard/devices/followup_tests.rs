@@ -2380,3 +2380,27 @@ async fn work_confirmed_absence_after_resend_window_slows_readback() {
     assert!(row.next_check_at.unwrap() >= super::followup::now_unix() + 3 * 3600 - 2);
     assert_eq!(rig.attempts(), 1);
 }
+
+#[tokio::test]
+async fn work_issue_prefix_deduplicates_reworded_commands_but_not_mentions() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    assert_eq!(
+        rig.send(&key(), "s1", "CAL-123 작업 진행").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rig.send(&key(), "s2", "CAL-123 다시 수정해주세요").await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(rig.attempts(), 1);
+    assert_eq!(
+        rig.send(&key(), "s2", "compare CAL-123 and CAL-456")
+            .await
+            .0,
+        StatusCode::OK
+    );
+}

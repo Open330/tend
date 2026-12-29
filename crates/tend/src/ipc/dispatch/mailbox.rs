@@ -686,7 +686,19 @@ async fn collaboration_turn_boundary_offer(
                 .offer_turn_boundary_with(&current, event, max_requests, max_bytes, &supports)
                 .await
             {
-                Ok(offers) => Response::with_turn_boundary_offers(offers),
+                Ok(mut offers) => {
+                    use crate::collaboration::turn_offer::{TurnBoundaryEvent, PARALLEL_PROMPT};
+                    // Never displace a mailbox offer or start a new turn.
+                    if event == TurnBoundaryEvent::PromptSubmit
+                        && offers.is_empty()
+                        && supports.iter().any(|s| s == PARALLEL_PROMPT)
+                        && origin.agent_session_id.as_deref() == Some(&current.agent_session_id)
+                        && store.parallel_prompt(&current.agent_session_id).await
+                    {
+                        offers.push(serde_json::json!({"offer": PARALLEL_PROMPT}));
+                    }
+                    Response::with_turn_boundary_offers(offers)
+                }
                 Err(error) => Response::err(error.to_string()),
             },
             Err(error) => Response::err(error.to_string()),

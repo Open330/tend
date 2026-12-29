@@ -483,7 +483,7 @@ impl Client {
             .call_checked(&serde_json::json!({"protocol": PROTOCOL_VERSION,
             "kind":"collaboration_turn_boundary_offer", "origin":origin, "event":event,
             "supports":[collaboration::turn_offer::REPLY_READY_OFFER, collaboration::turn_offer::PROTECTED_PENDING,
-                collaboration::turn_offer::PROTECTED_STOP]}))
+                collaboration::turn_offer::PROTECTED_STOP,collaboration::turn_offer::PARALLEL_PROMPT]}))
             .await?;
         serde_json::from_value(resp["turn_boundary_offers"].clone()).map_err(RuntimeError::Json)
     }

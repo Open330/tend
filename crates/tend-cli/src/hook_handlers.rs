@@ -620,8 +620,11 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
             .to_string(),
         );
     }
-    let (replies, offers): (Vec<_>, Vec<_>) = offers
+    let (parallel, offers): (Vec<_>, Vec<_>) = offers
         .iter()
+        .partition(|offer| offer["offer"] == tend::collaboration::turn_offer::PARALLEL_PROMPT);
+    let (replies, offers): (Vec<_>, Vec<_>) = offers
+        .into_iter()
         .cloned()
         .partition(|offer| offer["offer"] == "reply_ready");
     let (pending, offers): (Vec<_>, Vec<_>) = offers
@@ -631,6 +634,9 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         .into_iter()
         .partition(|offer| offer["offer"] == "reply_reminder");
     let mut parts = Vec::new();
+    if event == "user_prompt_submit" && !parallel.is_empty() {
+        parts.push("Tend detected another working session in this directory with the same prompt or issue key. Check the current owner and scope before editing. Avoid duplicate execution and preserve unrelated work.".to_owned());
+    }
     if !replies.is_empty() {
         let ids: Vec<String> = replies
             .iter()
@@ -713,6 +719,14 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
 #[cfg(test)]
 mod turn_boundary_tests {
     use super::{copilot_stop_output, opencode_prompt_output, turn_boundary_output};
+
+    #[test]
+    fn parallel_prompt_is_context_only_and_never_wakes() {
+        let offers = [serde_json::json!({"offer":"parallel_prompt","body":"private"})];
+        assert!(turn_boundary_output("stop", &offers).is_none());
+        let output = turn_boundary_output("user_prompt_submit", &offers).unwrap();
+        assert!(output.contains("another working session") && !output.contains("private"));
+    }
 
     #[test]
     fn external_reply_is_a_read_pointer_and_never_a_claim_or_instruction() {
