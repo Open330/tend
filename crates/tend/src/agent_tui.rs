@@ -1131,8 +1131,6 @@ pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool 
     })
 }
 
-/// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
-/// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
 /// Whether `screen` shows a choice, a permission or a question of Claude or
 /// Codex in place of its composer. A draft or a transcript can quote one, so
 /// a composer at the bottom says no, whatever is written in it.
@@ -1168,25 +1166,15 @@ fn composer_at_bottom(screen: &str, kind: AgentKind) -> bool {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    let answer = |text: &str| {
-        let text = text.trim_start();
-        text.starts_with("Yes")
-            || text.starts_with("No")
-            || text
-                .split_once('.')
-                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    };
     match kind {
         AgentKind::Codex => {
+            // Blank lines stay: they are what ends a menu.
+            let lines: Vec<&str> = screen.trim_end().lines().collect();
             let Some(at) = lines.iter().rposition(|line| line.starts_with("› ")) else {
                 return false;
             };
-            let beside = [at.checked_sub(1), Some(at + 1)]
-                .into_iter()
-                .flatten()
-                .filter_map(|i| lines.get(i))
-                .any(|line| line.starts_with("  ") && answer(line));
-            lines.len() - at <= FOOTER + 1 && !(answer(&lines[at]["› ".len()..]) && beside)
+            let below = lines[at + 1..].iter().filter(|l| !l.trim().is_empty());
+            below.count() <= FOOTER && !in_menu(&lines, at)
         }
         AgentKind::ClaudeCode => {
             let below = lines
@@ -1197,14 +1185,43 @@ fn composer_at_bottom(screen: &str, kind: AgentKind) -> bool {
                 && claude_composer_rows(&lines).is_some_and(|rows| {
                     rows.first()
                         .is_some_and(|row| row.trim_start().starts_with('❯'))
-                        && !(answer(rows[0].trim_start().trim_start_matches('❯'))
-                            && rows.iter().skip(1).any(|row| answer(row)))
+                        && !(answer_row(rows[0].trim_start().trim_start_matches('❯')).is_some()
+                            && rows.iter().skip(1).any(|row| answer_row(row).is_some()))
                 })
         }
         _ => false,
     }
 }
 
+/// Whether the row at `at` of `lines` is one of a menu's: another answer is in
+/// the same unbroken block, however many lines a narrow pane wraps each into.
+fn in_menu(lines: &[&str], at: usize) -> bool {
+    let Some(own) = lines[at].strip_prefix("› ").and_then(answer_row) else {
+        return false;
+    };
+    let row = |line: &&&str| line.starts_with("  ") && !line.trim().is_empty();
+    let next = |line: &&str| answer_row(line);
+    let above = lines[..at].iter().rev().take_while(row).find_map(next);
+    let below = lines[at + 1..].iter().take_while(row).find_map(next);
+    match own {
+        Some(n) => above == Some(n.checked_sub(1)) || below == Some(n.checked_add(1)),
+        None => above == Some(None) || below == Some(None),
+    }
+}
+
+/// The number of an answer row, `Some(None)` for a "Yes" or "No" without one,
+/// or `None` for a line that is no answer.
+fn answer_row(text: &str) -> Option<Option<u32>> {
+    let text = text.trim_start();
+    if text.starts_with("Yes") || text.starts_with("No") {
+        return Some(None);
+    }
+    let (number, _) = text.split_once('.')?;
+    number.parse().ok().map(Some)
+}
+
+/// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
+/// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
 fn has_needles(tail: &str, dialog: &Dialog) -> bool {
     let tail = tail.to_lowercase();
     dialog
@@ -1285,6 +1302,39 @@ pub const CLAUDE_VALUE_OPTIONS: &[&str] = &[
 mod tests {
     use super::*;
 
+    /// `screen` with its menu's cursor on each numbered row in turn.
+    fn each_row_selected(screen: &str, kind: AgentKind) -> Vec<String> {
+        let mark = if kind == AgentKind::Codex {
+            "› "
+        } else {
+            "❯ "
+        };
+        let lines: Vec<&str> = screen.lines().collect();
+        let numbered = |line: &str| {
+            let text = line.trim_start().trim_start_matches(mark);
+            matches!(answer_row(text), Some(Some(_)))
+        };
+        let Some(from) = lines
+            .iter()
+            .rposition(|line| line.trim_start().starts_with(mark) && numbered(line))
+        else {
+            return Vec::new();
+        };
+        let block = |line: &&&str| !line.trim().is_empty();
+        let end = from + lines[from..].iter().take_while(block).count();
+        let start = from - lines[..from].iter().rev().take_while(block).count();
+        (start..end)
+            .filter(|&row| row != from && numbered(lines[row]))
+            .map(|to| {
+                let mut moved: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+                moved[from] = moved[from].replacen(mark, "  ", 1);
+                let at = moved[to].len() - moved[to].trim_start().len();
+                moved[to].replace_range(at - 2..at, mark);
+                moved.join("\n")
+            })
+            .collect()
+    }
+
     /// Every dialog captured from a real Claude or Codex counts, and the same
     /// text above a composer does not.
     #[test]
@@ -1309,6 +1359,9 @@ mod tests {
                 assert!(dialog_on_screen(screen, kind), "{name}\n{screen}");
                 let quoted = format!("{screen}\n\n──────────\n{composer}");
                 assert!(!dialog_on_screen(&quoted, kind), "{name}\n{quoted}");
+                for moved in each_row_selected(screen, kind) {
+                    assert!(dialog_on_screen(&moved, kind), "{name}\n{moved}");
+                }
             }
         }
         // What a person is typing is theirs, whatever it says.
@@ -1331,6 +1384,9 @@ mod tests {
                 assert!(!dialog_on_screen(&screen, kind), "{screen}");
             }
         }
+        // A list the agent wrote is not beside a draft that answers it.
+        let listed = "• Pick one:\n\n  1. Yes, merge it\n  2. No, wait\n\n› 3. Neither\n\n  gpt-5 · ~/shop\n";
+        assert!(!dialog_on_screen(listed, AgentKind::Codex));
         // The older approval, whose rows have no numbers.
         let approval = "  Allow command?\n\n› Yes, proceed\n  No, tell Codex what to do\n";
         assert!(dialog_on_screen(approval, AgentKind::Codex));
