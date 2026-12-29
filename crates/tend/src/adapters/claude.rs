@@ -26,6 +26,50 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use time::OffsetDateTime;
 
+/// (Claude event name in settings.json, hook flag passed to tend)
+pub const HOOK_EVENTS: &[(&str, &str)] = &[
+    ("SessionStart", "session_start"),
+    ("UserPromptSubmit", "user_prompt_submit"),
+    ("PreToolUse", "pre_tool_use"),
+    ("PostToolUse", "post_tool_use"),
+    ("Notification", "notification"),
+    // Notify only (C7-C): the dialog reaches Your turn as it opens, and
+    // `Notification` stays as the fallback for a Claude without this event.
+    ("PermissionRequest", "permission_notice"),
+    ("Stop", "stop"),
+    ("SessionEnd", "session_end"),
+];
+
+/// What every hook command of ours starts with.
+pub const HOOK_CMD_PREFIX: &str = "tend hook claude";
+
+/// The settings entry that reports `flag` to tend. The notify-only
+/// `PermissionRequest` carries a Claude-side timeout (seconds): it returns
+/// at once, and Claude's dialog must never wait on a slow daemon for longer.
+#[must_use]
+pub fn hook_entry(flag: &str) -> serde_json::Value {
+    let mut hook = serde_json::json!({
+        "type": "command",
+        "command": format!("{HOOK_CMD_PREFIX} --event {flag}"),
+    });
+    if flag == "permission_notice" {
+        hook["timeout"] = serde_json::json!(5);
+    }
+    serde_json::json!({ "hooks": [hook] })
+}
+
+/// Settings for one session that carry only tend's hooks (`claude
+/// --settings FILE`), for a Claude whose own settings do not have them.
+/// Claude runs a command named by both once.
+#[must_use]
+pub fn session_hook_settings() -> serde_json::Value {
+    let hooks: serde_json::Map<String, serde_json::Value> = HOOK_EVENTS
+        .iter()
+        .map(|(event, flag)| ((*event).to_owned(), serde_json::json!([hook_entry(flag)])))
+        .collect();
+    serde_json::json!({ "hooks": hooks })
+}
+
 /// Key hints of a running turn or an open dialog.
 const NOT_IDLE_HINTS: &[&str] = &[
     "esc to interrupt",

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `tend new` with Claude Code no longer asks to edit `~/.claude/settings.json` first. The task gets Tend's hooks for its own session only, and its question and result reach Your turn. `tend init` still connects the ones you start yourself.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
 ### Fixed

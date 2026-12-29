@@ -20,30 +20,9 @@
 use crate::init::marker::Outcome;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-
-/// (Claude event name in settings.json, hook flag passed to tend)
-const HOOK_EVENTS: &[(&str, &str)] = &[
-    ("SessionStart", "session_start"),
-    ("UserPromptSubmit", "user_prompt_submit"),
-    ("PreToolUse", "pre_tool_use"),
-    ("PostToolUse", "post_tool_use"),
-    ("Notification", "notification"),
-    // Notify only (C7-C): the dialog reaches Your turn as it opens, and
-    // `Notification` stays as the fallback for a Claude without this event.
-    ("PermissionRequest", "permission_notice"),
-    ("Stop", "stop"),
-    ("SessionEnd", "session_end"),
-];
-
-/// An explicit Claude-side timeout (seconds) for a hook on a path that
-/// waits for it: the notify-only `PermissionRequest` returns at once, and
-/// Claude's dialog must never wait on a slow daemon for longer than this.
-fn hook_timeout(flag: &str) -> Option<u64> {
-    (flag == "permission_notice").then_some(5)
-}
+use tend::adapters::claude::{hook_entry, HOOK_CMD_PREFIX, HOOK_EVENTS};
 
 const STATUSLINE_CMD: &str = "tend hook claude-statusline";
-const HOOK_CMD_PREFIX: &str = "tend hook claude";
 
 /// Result of an upsert telling the caller whether we touched
 /// `statusLine` or skipped it because the user owns it.
@@ -180,15 +159,11 @@ fn upsert_hooks(root: &mut Map<String, Value>) -> bool {
             changed = true;
         }
         let arr = arr.as_array_mut().expect("just ensured array");
-        let want_cmd = format!("tend hook claude --event {flag}");
+        let want_cmd = format!("{HOOK_CMD_PREFIX} --event {flag}");
         if arr.iter().any(|e| entry_command_eq(e, &want_cmd)) {
             continue;
         }
-        let mut hook = json!({ "type": "command", "command": want_cmd });
-        if let Some(timeout) = hook_timeout(flag) {
-            hook["timeout"] = json!(timeout);
-        }
-        arr.push(json!({ "hooks": [hook] }));
+        arr.push(hook_entry(flag));
         changed = true;
     }
     changed

@@ -1095,11 +1095,7 @@ fn configure_worker_inbound(
     if agent != AgentProgram::Claude || purpose != tend::collaboration::LaunchPurpose::Worker {
         return;
     }
-    let explicit_settings = options
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-    if !explicit_settings {
+    if !has_settings_option(options) {
         options.splice(
             0..0,
             [
@@ -1108,6 +1104,119 @@ fn configure_worker_inbound(
             ],
         );
     }
+}
+
+/// Whether the caller's own Claude options name a settings file or value.
+fn has_settings_option(options: &[String]) -> bool {
+    options
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+}
+
+/// Whether a launch of `agent` with these options reports to Tend with no
+/// change to the person's own settings: Claude takes the hooks for one
+/// session. A settings option of the person's own is left alone.
+#[must_use]
+pub fn carries_hooks(agent: AgentProgram, options: &[String]) -> bool {
+    agent == AgentProgram::Claude && !has_settings_option(options)
+}
+
+/// Give a Claude the person starts through Tend its hooks for this session
+/// only, when its settings do not have them: its questions and result reach
+/// Your turn, and `~/.claude/settings.json` stays as it was.
+fn configure_session_hooks(
+    agent: AgentProgram,
+    purpose: tend::collaboration::LaunchPurpose,
+    options: &mut Vec<String>,
+    installed: bool,
+    directory: Option<&Path>,
+) {
+    if purpose != tend::collaboration::LaunchPurpose::Primary
+        || installed
+        || !carries_hooks(agent, options)
+    {
+        return;
+    }
+    let Some(directory) = directory else {
+        return;
+    };
+    match write_session_hooks(directory) {
+        // The value is one argument: the flag must not take the next one.
+        Ok(path) => {
+            options.splice(
+                0..0,
+                ["--settings".into(), path.to_string_lossy().into_owned()],
+            );
+        }
+        Err(error) => eprintln!(
+            "warning: cannot write the session's hooks: {error}; Tend reads this agent's screen"
+        ),
+    }
+}
+
+/// The settings file those sessions share, rewritten only when it differs.
+fn write_session_hooks(directory: &Path) -> std::io::Result<PathBuf> {
+    let path = directory.join("claude-session-hooks.json");
+    let mut text = serde_json::to_string_pretty(&tend::adapters::claude::session_hook_settings())?;
+    text.push('\n');
+    if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(directory)?;
+    // Renamed into place: a Claude starting now never reads half of it.
+    let partial = directory.join(format!(".claude-session-hooks.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&partial, text)?;
+    if let Err(error) = std::fs::rename(&partial, &path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Whether the settings the launched Claude reads already carry tend's
+/// hooks. A launch through a configured account names its own folder; what
+/// `aas` picks is not known here, and Claude runs a repeated hook once.
+fn claude_hooks_installed(
+    routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+) -> bool {
+    let home = routed
+        .and_then(|routed| routed.as_ref().ok())
+        .and_then(|routed| {
+            routed
+                .launcher
+                .iter()
+                .find_map(|word| word.strip_prefix("CLAUDE_CONFIG_DIR="))
+        })
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")));
+    home.and_then(|home| std::fs::read_to_string(home.join("settings.json")).ok())
+        .is_some_and(|text| settings_have_hooks(&text))
+}
+
+/// Every event tend reads is wired. A partial set (an older tend's) counts
+/// as missing, and the session's own copy fills it.
+fn settings_have_hooks(text: &str) -> bool {
+    let Ok(settings) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    tend::adapters::claude::HOOK_EVENTS
+        .iter()
+        .all(|(event, flag)| {
+            let ours = &tend::adapters::claude::hook_entry(flag)["hooks"][0]["command"];
+            settings["hooks"][*event].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["hooks"]
+                        .as_array()
+                        .is_some_and(|hooks| hooks.iter().any(|hook| &hook["command"] == ours))
+                })
+            })
+        })
 }
 
 /// Tend's own bootstrap/skill files live outside the project. Make only that
@@ -1596,6 +1705,15 @@ fn start_once(
 ) -> Result<Attempt> {
     refuse_leased_queue_work(&request)?;
     configure_worker_inbound(request.agent, request.purpose, &mut request.options);
+    configure_session_hooks(
+        request.agent,
+        request.purpose,
+        &mut request.options,
+        claude_hooks_installed(routed.as_ref()),
+        tend::paths::data_dir()
+            .map(|root| root.join("tend"))
+            .as_deref(),
+    );
     let bootstrap = tend::paths::data_dir().map(|root| root.join("tend/agent-integration"));
     configure_worker_bootstrap_context(
         request.agent,
@@ -3142,6 +3260,69 @@ mod tests {
             super::configure_worker_inbound(agent, purpose, &mut untouched);
             assert_eq!(untouched, before);
         }
+    }
+
+    #[test]
+    fn a_claude_started_here_gets_its_hooks_for_the_session_only() {
+        use tend::collaboration::LaunchPurpose::{Primary, Worker};
+        let dir = tempfile::tempdir().unwrap();
+        let given = |agent, purpose, options: &[&str], installed| {
+            let mut options: Vec<String> = options.iter().map(ToString::to_string).collect();
+            super::configure_session_hooks(
+                agent,
+                purpose,
+                &mut options,
+                installed,
+                Some(dir.path()),
+            );
+            options
+        };
+        let claude = super::AgentProgram::Claude;
+        let options = given(claude, Primary, &["--model", "opus", "--"], false);
+        assert_eq!(options[0], "--settings");
+        assert_eq!(&options[2..], ["--model", "opus", "--"]);
+        let text = std::fs::read_to_string(&options[1]).unwrap();
+        assert!(super::settings_have_hooks(&text));
+        let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            settings.as_object().unwrap().len(),
+            1,
+            "hooks and nothing else"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Already installed, the person's own settings, a worker, another
+        // provider: as before.
+        assert_eq!(given(claude, Primary, &["--"], true), ["--"]);
+        for own in [
+            &["--settings", "/mine.json"][..],
+            &["--settings=/mine.json"],
+        ] {
+            assert_eq!(given(claude, Primary, own, false), own);
+        }
+        assert_eq!(given(claude, Worker, &["-p"], false), ["-p"]);
+        assert_eq!(
+            given(super::AgentProgram::Codex, Primary, &["--"], false),
+            ["--"]
+        );
+        // A word after `--` is the prompt, not an option.
+        assert_eq!(
+            given(claude, Primary, &["--", "--settings"], false).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_partial_hook_set_counts_as_missing() {
+        assert!(!super::settings_have_hooks("{}"));
+        assert!(!super::settings_have_hooks("not json"));
+        let mut settings = tend::adapters::claude::session_hook_settings();
+        assert!(super::settings_have_hooks(&settings.to_string()));
+        settings["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PermissionRequest");
+        assert!(!super::settings_have_hooks(&settings.to_string()));
     }
 
     #[test]

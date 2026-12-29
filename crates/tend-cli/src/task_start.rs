@@ -192,7 +192,8 @@ fn checkout_choice(args: &Args, selected: &std::path::Path) -> CheckoutChoice {
 }
 
 /// The agent's hooks are how its questions and its result reach Your turn.
-/// Without them, set them up first as `tend` does (preview, confirm);
+/// Without them, and when the agent cannot take them for one session, set
+/// them up first as `tend` does (preview, confirm);
 /// declining cancels the start. A script is told, and starts anyway.
 async fn ensure_hooks(
     args: &Args,
@@ -205,6 +206,18 @@ async fn ensure_hooks(
     };
     let component = crate::start::hook_component(program);
     if !crate::init::would_change(component, socket) {
+        return Ok(true);
+    }
+    // Claude takes the hooks for this session alone (`carries_hooks`):
+    // nothing of the person's is edited, so there is nothing to ask.
+    if crate::agent_launch::carries_hooks(program, &config.launch_options(program.label(), None)) {
+        if !args.json {
+            eprintln!(
+                "tend: your {} settings stay as they are; this task reports to Tend by itself. \
+                 For the ones you start yourself: `tend init`.",
+                program.label()
+            );
+        }
         return Ok(true);
     }
     if args.json || !crate::start::interactive() {
