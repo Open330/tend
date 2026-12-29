@@ -468,6 +468,7 @@ private func pendingQueue(_ json: String) throws -> TendPendingQueue {
         #expect(schedule.due(.local) == nil, "closed before it began")
     }
 
+    @MainActor
     @Test func aPlainAcceptDropsTheOptionAndKeepsTheNote() {
         let drafts = FleetDecisionDrafts()
         let draft = drafts.row(for: "review")
