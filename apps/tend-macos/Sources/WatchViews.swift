@@ -745,6 +745,8 @@ struct FleetPaneInspector: View {
     let openInShell: () -> Void
     /// The question read off the agent's screen, when it shows one.
     var screenLine: String? = nil
+    /// Told what the choice buttons' own read of that screen found.
+    var onRead: (FleetChoiceDialog?, TendHostedAgent) -> Void = { _, _ in }
     @State private var showsMetadata = false
     @State private var agentsExpanded = true
     /// Overview sections the reader opened past their preview length.
@@ -778,7 +780,7 @@ struct FleetPaneInspector: View {
                         model: model, hosted: hosted,
                         question: screenLine ?? FleetBoard.question(for: hosted.agent, now: .now),
                         screenLine: screenLine, hasTerminal: true,
-                        open: { _ in openInShell() }, reply: { EmptyView() }
+                        open: { _ in openInShell() }, onRead: { onRead($0, hosted) }, reply: { EmptyView() }
                     )
                     .modifier(FleetSettles(id: FleetScreenQuestion.wait(hosted)))
                     .frame(maxWidth: 760, alignment: .leading)

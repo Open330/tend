@@ -91,6 +91,15 @@ final class FleetScreenQuestions: ObservableObject {
         return lines[FleetScreenQuestion.key(hosted)] == nil
     }
 
+    /// What the choice buttons' own read found: they and the message box
+    /// have to go by the same screen, whichever read came through.
+    func note(_ dialog: FleetChoiceDialog?, for hosted: TendHostedAgent) {
+        let key = FleetScreenQuestion.key(hosted)
+        let line = dialog.map(FleetScreenQuestion.line) ?? ""
+        if lines[key] != line { lines[key] = line }
+        Self.latest[hosted.id] = (key, line)
+    }
+
     /// Reads those screens every half minute while the list is up: a dialog
     /// with several questions moves on without a new report. `all` reads
     /// also the agents whose notice says their question.
@@ -117,9 +126,7 @@ final class FleetScreenQuestions: ObservableObject {
                 if lines[key] == nil { lines[key] = "" }
                 continue
             }
-            let line = capture.screenText.flatMap(FleetChoiceDialog.open).map(FleetScreenQuestion.line) ?? ""
-            if lines[key] != line { lines[key] = line }
-            Self.latest[hosted.id] = (key, line)
+            note(capture.screenText.flatMap(FleetChoiceDialog.open), for: hosted)
         }
     }
 }
@@ -147,6 +154,8 @@ struct FleetAgentQuestion<Reply: View>: View {
     let screenLine: String?
     let hasTerminal: Bool
     let open: (TendHostedAgent) -> Void
+    /// Told what the choices' own read of the screen found.
+    var onRead: (FleetChoiceDialog?) -> Void = { _ in }
     @ViewBuilder let reply: () -> Reply
 
     var body: some View {
@@ -157,7 +166,7 @@ struct FleetAgentQuestion<Reply: View>: View {
             // A choice read off the screen says its own question.
             if provider || !picks { questionText }
             if picks {
-                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine) {
+                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine, onRead: onRead) {
                     VStack(alignment: .leading, spacing: 10) {
                         questionText
                         reply()

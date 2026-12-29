@@ -193,7 +193,8 @@ fn live_rows<'a>(
 /// during the failed turn starts the next one by itself right after it.
 const ERROR_SETTLE: Duration = Duration::from_millis(400);
 
-/// [`idle_gate`], which also lets a prompt through to a Claude whose turn
+/// [`idle_gate`], which also refuses an idle agent whose screen shows a
+/// dialog, and lets a prompt through to a Claude whose turn
 /// ended on an API error (a dropped network) and that waits for a message.
 ///
 /// Its row is `Error`, not Idle, and stays so until someone types. Two facts
@@ -231,7 +232,9 @@ async fn prompt_gate_resolving(
 ) -> Result<Option<String>, String> {
     use crate::agent_tui::stopped_on_error::{stopped_on_error, StoppedOnError};
     let Err(refused) = idle_gate(pane, agents, socket, session_id) else {
-        return Ok(socket.map(str::to_owned));
+        return no_dialog(store, backend, pane, agents, socket, session_id)
+            .await
+            .map(|()| socket.map(str::to_owned));
     };
     let live = live_rows(pane, agents, socket, session_id);
     let Some(failed) = failed_turn(&live, socket, resolve) else {
@@ -280,6 +283,48 @@ async fn prompt_gate_resolving(
         "{TARGET_NOT_IDLE}: the agent on pane {pane} changed while its screen was read; nothing \
          was sent. Try again."
     )))
+}
+
+/// An idle row says its turn ended, not that nothing was asked since: a
+/// permission or a choice can be on screen before its hook reports it, or
+/// with no hook to report it, and a prompt's Enter would answer it. A screen
+/// that cannot be read, or shows no dialog tend knows, leaves the row's word.
+async fn no_dialog(
+    store: &Store,
+    backend: &SharedBackend,
+    pane: &str,
+    agents: &[Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    let kinds: Vec<_> = live_rows(pane, agents, socket, session_id)
+        .iter()
+        .map(|agent| agent.kind)
+        .collect();
+    let (backend, on, at) = (
+        Arc::clone(backend),
+        socket.map(str::to_owned),
+        pane.to_owned(),
+    );
+    let asks = tokio::task::spawn_blocking(move || {
+        backend
+            .capture_pane_on(on.as_deref(), &at)
+            .is_some_and(|screen| {
+                kinds
+                    .iter()
+                    .any(|kind| crate::agent_tui::dialog_on_screen(&screen, *kind))
+            })
+    })
+    .await
+    .unwrap_or(false);
+    if asks {
+        return Err(format!(
+            "{TARGET_NOT_IDLE}: the agent on pane {pane} shows a choice or a permission request; \
+             nothing was sent. Answer it in the pane, or pass force=true to type into it anyway."
+        ));
+    }
+    // A turn may have started while the screen was read.
+    idle_gate(pane, &store.by_pane(pane).await, socket, session_id)
 }
 
 /// Whose turn failed, and on which server.

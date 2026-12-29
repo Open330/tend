@@ -729,7 +729,8 @@ private struct FleetPaneWorkspace: View {
                             model: model,
                             compact: false,
                             openInShell: { openInShell() },
-                            screenLine: questions.line(for: pane.hosted)
+                            screenLine: questions.line(for: pane.hosted),
+                            onRead: { questions.note($0, for: $1) }
                         )
                     case .collaborate:
                         TendCollaborationView(

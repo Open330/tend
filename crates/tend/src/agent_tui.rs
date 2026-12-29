@@ -12,6 +12,7 @@ mod live_turn;
 pub(crate) mod stopped_on_error;
 
 use crate::event::AgentKind;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) use live_turn::live_turn;
@@ -1132,6 +1133,41 @@ pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool 
 
 /// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
 /// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
+/// Whether `screen` shows a choice, a permission or a question of Claude or
+/// Codex in place of its composer. Its text may be one an agent quotes, so a
+/// composer at the bottom says no.
+pub fn dialog_on_screen(screen: &str, kind: AgentKind) -> bool {
+    static MANIFESTS: OnceLock<Vec<crate::screen::AgentManifest>> = OnceLock::new();
+    let name = match kind {
+        AgentKind::ClaudeCode => "claude",
+        AgentKind::Codex => "codex",
+        _ => return false,
+    };
+    let screen = crate::screen::prepare_capture(screen, usize::MAX);
+    if dialog_is_active(&screen) {
+        return true;
+    }
+    // Codex's composer: `› ` and words, where a dialog's row has a number or
+    // is its yes or no.
+    let composer = kind == AgentKind::Codex
+        && screen_tail(&screen, 4).lines().any(|line| {
+            line.strip_prefix("› ").is_some_and(|text| {
+                let text = text.trim_start();
+                !text.starts_with(|c: char| c.is_ascii_digit())
+                    && !text.starts_with("Yes")
+                    && !text.starts_with("No")
+            })
+        });
+    !composer
+        && MANIFESTS
+            .get_or_init(crate::screen::bundled_manifests)
+            .iter()
+            .find(|manifest| manifest.name == name)
+            .is_some_and(|manifest| {
+                manifest.classify(&screen) == Some(crate::screen::ScreenState::Blocked)
+            })
+}
+
 fn has_needles(tail: &str, dialog: &Dialog) -> bool {
     let tail = tail.to_lowercase();
     dialog
@@ -1211,6 +1247,37 @@ pub const CLAUDE_VALUE_OPTIONS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every dialog captured from a real Claude or Codex counts, and the same
+    /// text above a composer does not.
+    #[test]
+    fn a_dialog_in_place_of_the_composer_is_told_from_a_quoted_one() {
+        let claude = include_str!("screen/fixtures/claude-dialogs.txt");
+        let codex = include_str!("screen/fixtures/codex-dialogs.txt");
+        for (kind, screens, composer) in [
+            (
+                AgentKind::ClaudeCode,
+                claude,
+                "❯ \n──────────\n  ⏸ manual mode on · ? for shortcuts\n",
+            ),
+            (AgentKind::Codex, codex, "› Ask Codex to do anything\n"),
+            (
+                AgentKind::Codex,
+                codex,
+                "› half a thought\n\n  gpt-5 · ~/shop\n",
+            ),
+        ] {
+            for screen in screens.split("=== ").skip(1) {
+                let (name, screen) = screen.split_once('\n').unwrap();
+                assert!(dialog_on_screen(screen, kind), "{name}\n{screen}");
+                let quoted = format!("{screen}\n\n──────────\n{composer}");
+                assert!(!dialog_on_screen(&quoted, kind), "{name}\n{quoted}");
+            }
+        }
+        let answer = "● Two ways:\n  1. Yes, merge it\n  2. No, wait\n\n──────────\n❯ \n──────────\n  ? for shortcuts\n";
+        assert!(!dialog_on_screen(answer, AgentKind::ClaudeCode));
+        assert!(!dialog_on_screen("$ \n", AgentKind::Codex));
+    }
 
     // ---- Open330/tend#275: a running, settled TUI is not a resumed one ----
 

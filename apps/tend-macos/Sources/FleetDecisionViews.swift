@@ -1726,7 +1726,7 @@ struct FleetDecisionCard: View {
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):
-                    Button("Return for changes") { submit { await decide(reviewChoice(mode, reach)) } }
+                    Button(returnTitle(reach)) { submit { await decide(reviewChoice(mode, reach)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 }
@@ -1758,12 +1758,18 @@ struct FleetDecisionCard: View {
     /// The accept button says where the choice goes, unless part of a patch
     /// is missing: that is what the person agrees to.
     private func acceptTitle(_ reach: FleetDecisionReach) -> String {
-        if patchIssue != nil { return String(localized: "Accept without a complete patch") }
-        if reach.isReady,
-           FleetDecisionDelivery.message(summary: decision.summary, choice: reviewChoice(.answer, reach)) != nil {
-            return String(localized: "Send to \(askerName)")
+        let tells = reach.isReady
+            && FleetDecisionDelivery.message(summary: decision.summary, choice: reviewChoice(.answer, reach)) != nil
+        if patchIssue != nil {
+            return tells
+                ? String(localized: "Accept incomplete patch and tell \(askerName)")
+                : String(localized: "Accept without a complete patch")
         }
-        return String(localized: "Accept result")
+        return tells ? String(localized: "Send to \(askerName)") : String(localized: "Accept result")
+    }
+
+    private func returnTitle(_ reach: FleetDecisionReach) -> String {
+        reach.isReady ? String(localized: "Return to \(askerName)") : String(localized: "Return for changes")
     }
 
     private func submit(_ send: @escaping () async -> Bool) {

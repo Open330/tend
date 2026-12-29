@@ -115,8 +115,11 @@ enum FleetDecisionDelivery {
         }
     }
 
+    /// The text itself is never changed for the quotes around it: `"$HOME"`
+    /// and `'$HOME'` are two different answers.
     private static func quoted(_ text: String, limit: Int) -> String {
-        "\"\(oneLine(text, limit: limit).replacingOccurrences(of: "\"", with: "'"))\""
+        let line = oneLine(text, limit: limit)
+        return line.contains("\"") ? "“\(line)”" : "\"\(line)\""
     }
 
     /// `text` on one line: control and line-breaking characters become a

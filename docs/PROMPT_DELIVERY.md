@@ -23,7 +23,11 @@ An IPC `send_prompt` request may carry `force` (`send_prompt_state_gate_v1`).
 `force: false` refuses with `target_not_idle`, before anything is typed and
 under the pane input guard, unless every live agent row on the resolved
 endpoint (and `session_id`, when given) is `idle`; an untracked pane is
-refused too. One exception: a Claude whose turn ended on an API error (a
+refused too. An idle Claude or Codex whose screen, read once under that guard,
+shows a choice, a permission request or a question instead of its composer is
+refused as well: such a dialog can be up before its hook reports it. A screen
+that cannot be read leaves the row's word, and one that changes between that
+read and the paste is not seen. One exception to `idle`: a Claude whose turn ended on an API error (a
 dropped network, for example) also takes the prompt. Its own `StopFailure` hook
 must have set the row to `error`, which Claude sends only after its last retry,
 and the pane, read twice 400ms apart, must show that error last in the

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tend for Mac: choosing an option on a result, or returning it for changes, now tells the agent that asked. The card says before you press whether the agent can take it, and afterwards whether it did. Explore shows a waiting agent's question and choices at the top, as Home does, with one button to type in its terminal.
 
 ### Fixed
+- A prompt sent to an idle Claude or Codex (`tend_send_prompt`, or a decision made on Home) is refused when its screen shows a choice or a permission request that its state does not tell of yet. Its Enter would have answered that request.
 - An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
 - `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
 

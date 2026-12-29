@@ -13,6 +13,8 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// What someone else read as the question on that screen; the panel
     /// reads its dialog again when it changes.
     let screenLine: String?
+    /// Told of every dialog read here, and of a screen without one.
+    let onRead: (FleetChoiceDialog?) -> Void
     @ViewBuilder var fallback: () -> Fallback
 
     @State private var dialog: FleetChoiceDialog?
@@ -51,10 +53,11 @@ struct FleetChoicePanel<Fallback: View>: View {
         !ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ownWordsFor != fingerprint
     }
 
-    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, @ViewBuilder fallback: @escaping () -> Fallback) {
+    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, onRead: @escaping (FleetChoiceDialog?) -> Void = { _ in }, @ViewBuilder fallback: @escaping () -> Fallback) {
         self.model = model
         self.hosted = hosted
         self.screenLine = screenLine
+        self.onRead = onRead
         self.fallback = fallback
     }
 
@@ -282,6 +285,7 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// starts from its own screen checks.
     private func show(_ read: FleetChoiceDialog?) {
         dialog = read
+        onRead(read)
         if selectionFor != fingerprint {
             multiSelection = read?.checkedNumbers ?? []
             selectionFor = fingerprint

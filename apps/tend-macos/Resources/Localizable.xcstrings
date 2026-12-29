@@ -1271,6 +1271,16 @@
         }
       }
     },
+    "Accept incomplete patch and tell %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "불완전한 패치로 수락하고 %@에게 알리기"
+          }
+        }
+      }
+    },
     "Accept without a complete patch" : {
       "localizations" : {
         "ko" : {
@@ -2537,6 +2547,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "지금 다시 표시"
+          }
+        }
+      }
+    },
+    "Return to %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에게 돌려보내기"
           }
         }
       }
