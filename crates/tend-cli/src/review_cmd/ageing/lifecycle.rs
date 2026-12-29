@@ -267,11 +267,17 @@ fn duplicate_sets(
     (findings, differs)
 }
 
+/// Workspace, work and alias.
+type TaskAlias<'a> = (&'a str, &'a str, &'a str);
+
+/// A pipeline generation and a result it filed.
+type FiledRun<'a> = (u64, &'a ReviewItem);
+
 /// Old results of a task alias whose later pipeline run filed one too. A
 /// plain newer claim on a target is not enough: one session or task may file
 /// many separate results.
 fn later_runs(open: &[&ReviewItem], is_old: impl Fn(&ReviewItem) -> bool) -> Vec<Finding> {
-    let mut runs: BTreeMap<(&str, &str, &str), Vec<(u64, &ReviewItem)>> = BTreeMap::new();
+    let mut runs: BTreeMap<TaskAlias<'_>, Vec<FiledRun<'_>>> = BTreeMap::new();
     for &item in open {
         if let ReviewTarget::Work {
             workspace,
@@ -396,6 +402,9 @@ mod tests {
     use time::macros::datetime;
 
     const NOW: OffsetDateTime = datetime!(2026-12-29 12:00 UTC);
+
+    /// One edit to a result.
+    type Change = fn(&mut ReviewItem);
 
     fn work(run: Option<u64>) -> Value {
         let mut target = json!({
@@ -561,7 +570,7 @@ mod tests {
         assert_eq!(same.findings.len(), 1, "run time and output vary");
         assert_eq!(same.evidence_differs, 0);
 
-        let changes: [(&str, fn(&mut ReviewItem)); 10] = [
+        let changes: [(&str, Change); 10] = [
             ("options", |item| {
                 item.decision.as_mut().unwrap().options.pop();
             }),
