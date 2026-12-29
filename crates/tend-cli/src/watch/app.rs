@@ -1033,8 +1033,12 @@ impl App {
     pub(crate) fn apply_screen(&mut self, screen: WatchScreen) {
         self.watch_cfg.screen = screen;
         // The tree reads a pane by its short server name, which two servers
-        // can share: its picture is not the waiting list's.
+        // can share: its picture is not the waiting list's. Neither pane is
+        // read again before the new screen is drawn and says which it shows.
         self.pane_capture = None;
+        self.inspector_visible = false;
+        self.window_capture_target = None;
+        self.waiting.preview_visible = false;
         if matches!(screen, WatchScreen::Collab) {
             // The cursor belongs to whatever the listing turns out to hold,
             // and the previous visit's row is not it.

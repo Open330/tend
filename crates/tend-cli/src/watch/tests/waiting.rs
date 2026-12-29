@@ -468,8 +468,14 @@ fn leaving_the_tree_drops_its_picture() {
     let mut app = waiting_app(shop_agents(), shop_panes());
     app.apply_screen(WatchScreen::Topology);
     capture(&mut app, "%1", "someone else");
+    app.inspector_visible = true;
     app.apply_screen(WatchScreen::Waiting);
     assert!(app.pane_capture.is_none());
+    // The loop captures before it draws: nothing of the tree may be read.
+    assert!(!app.inspector_visible);
+    app.waiting.preview_visible = true;
+    app.apply_screen(WatchScreen::Topology);
+    assert!(app.waiting.capture_target().is_none());
 }
 
 #[test]
