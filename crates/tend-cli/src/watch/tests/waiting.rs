@@ -378,7 +378,14 @@ fn help_starts_with_the_first_screen_and_is_never_clipped() {
         app.help_open = true;
         let mut seen = draw(&mut app, width, height);
         if width >= 60 {
+            // The first screen's own keys fit without scrolling.
             assert!(seen.contains("Who waits for you"), "{seen}");
+            assert!(!seen.contains("j/k scroll"), "{seen}");
+            assert!(!seen.contains("Alt-"), "{seen}");
+            app.watch_cfg.screen = WatchScreen::Topology;
+            app.help_open = true;
+            seen = draw(&mut app, width, height);
+            assert!(seen.contains("All panes"), "{seen}");
             assert!(seen.contains("j/k scroll"), "{seen}");
         }
         for _ in 0..200 {

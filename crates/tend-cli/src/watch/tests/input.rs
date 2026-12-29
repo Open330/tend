@@ -540,7 +540,7 @@ fn help_overlay_lists_every_binding() {
     // Snapshot test: the help overlay is the user's canonical
     // reference, so any drift between the keybinding matrix and
     // the help text should land here loud and clear.
-    let body = help_overlay_text(WatchScreen::Topology).join("\n");
+    let body = help_overlay_text(tend::config::WatchScreen::Topology).join("\n");
     assert!(body.contains("/               filter rows"));
     assert!(body.contains("gg/G · Home/End first / last selectable row"));
     assert!(body.contains("↑/↓ · j/k       move siblings in focus mode; visible nodes otherwise"));

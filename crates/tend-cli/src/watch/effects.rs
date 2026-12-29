@@ -965,8 +965,8 @@ pub(crate) fn apply_outcome_to_app(app: &mut App, outcome: ActionOutcome) {
 /// canonical reference.
 /// The first screen has its own short text: its keys are few, and the others
 /// do nothing there.
-pub(crate) fn help_overlay_text(screen: WatchScreen) -> Vec<&'static str> {
-    if screen == WatchScreen::Waiting {
+pub(crate) fn help_overlay_text(screen: tend::config::WatchScreen) -> Vec<&'static str> {
+    if screen == tend::config::WatchScreen::Waiting {
         return vec![
             "Who waits for you",
             "  Enter           go to the agent and answer it there",
