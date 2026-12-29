@@ -1346,7 +1346,7 @@ fn help_popup_renders_without_panic_and_includes_keybindings() {
         .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(
-        dump.contains("Filter & navigation"),
+        dump.contains("filter & navigation"),
         "missing filter help: {dump:?}"
     );
     assert!(

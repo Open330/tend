@@ -272,11 +272,10 @@ pub(super) fn help_lines(text: &[&str], width: usize) -> Vec<Line<'static>> {
             }
             // A word wider than the row goes on in the next one.
             for ch in word.chars() {
-                if ch != ' '
-                    && line.width() + ch.width().unwrap_or(0) > width
-                    && !line.trim().is_empty()
-                {
-                    out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
+                if ch != ' ' && line.width() + ch.width().unwrap_or(0) > width {
+                    if !line.trim().is_empty() {
+                        out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
+                    }
                     line = " ".repeat(indent.min(width / 2));
                 }
                 line.push(ch);

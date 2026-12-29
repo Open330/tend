@@ -156,19 +156,22 @@ fn locate<'a>(
                 let owns = pane.agent.as_ref().is_some_and(|owner| {
                     owner.kind == agent.kind && owner.session_id == agent.session_id
                 });
-                if owns {
-                    return Some((&session.name, window, pane));
-                }
-                // Pane ids repeat across servers, so a row without its server
-                // is not enough to pick one.
-                let same_server = agent.tmux_socket.as_deref().is_some_and(|socket| {
+                let same_server = agent.tmux_socket.as_deref().map(|socket| {
                     tend::backend::pane_endpoints_match(
                         Some(pane_id),
                         &session.key.endpoint.socket,
                         socket,
-                    ) && tend::tmux::same_socket(&session.key.endpoint.socket, socket)
+                    ) && (session.key.endpoint.host != HostKind::Tmux
+                        || tend::tmux::same_socket(&session.key.endpoint.socket, socket))
                 });
-                if same_server {
+                // The tree gives a row to a pane by its server's short name,
+                // which two servers can share: the recorded one decides.
+                if owns && same_server != Some(false) {
+                    return Some((&session.name, window, pane));
+                }
+                // Pane ids repeat across servers, so a row without its server
+                // is not enough to pick one.
+                if same_server == Some(true) {
                     found = Some((session.name.as_str(), window, pane));
                 }
             }
