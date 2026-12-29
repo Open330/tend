@@ -167,7 +167,7 @@ pub fn snapshot(source: &Path, parent: Option<&str>) -> Result<String> {
             .trim(),
         );
         if real.exists() {
-            std::fs::copy(&real, &index).context("copy the index")?;
+            copy_index(&real, &index).context("copy the index")?;
         } else if let Some(parent) = parent {
             with_index(&["read-tree", parent])?;
         }
@@ -192,6 +192,34 @@ pub fn snapshot(source: &Path, parent: Option<&str>) -> Result<String> {
     })();
     let _ = std::fs::remove_file(&index);
     result
+}
+
+/// Copy a Git index with its permissions and modification time, creating
+/// `to` or overwriting it in place.
+///
+/// The time is part of what the index says. Git trusts an entry's cached
+/// stat data only when the file is older than the index; a file as new as
+/// the index may have been edited again within the same timestamp, so Git
+/// compares its content ("racy Git"). A copy stamped with the current time
+/// makes such an entry look settled, and a same-size edit is then missed.
+///
+/// Time and bytes come from one open file, so an index Git renames into
+/// place meanwhile cannot mix the two. The time is read first: if the file
+/// is written in place instead, the copy is only dated too early, which
+/// costs Git a content check. Failing to set it fails the copy.
+pub(crate) fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let metadata = source.metadata()?;
+    let modified = metadata.modified()?;
+    let mut copy = File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(to)?;
+    copy.set_permissions(metadata.permissions())?;
+    std::io::copy(&mut source, &mut copy)?;
+    // Last, as writing moves the time.
+    copy.set_modified(modified)
 }
 
 /// The ref that keeps a task's start snapshot from being collected. Each
@@ -608,6 +636,35 @@ mod tests {
         let later = snapshot(&repo, Some(&head)).unwrap();
         let diff = git(&repo, ["diff", "--name-only", &snap, &later]).unwrap();
         assert_eq!(diff.trim(), "later.txt");
+    }
+
+    #[test]
+    fn snapshot_sees_a_same_size_edit_made_in_the_index_timestamp() {
+        let (_dir, repo) = repo();
+        let head = inspect(&repo).unwrap().head.unwrap();
+        run(&repo, &["config", "core.trustctime", "false"]);
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mtime = |path: &Path| {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let file = repo.join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        set_mtime(&file);
+        run(&repo, &["add", "a.txt"]);
+        // Git rereads an entry with matching stat data only when it is not
+        // older than the index file, so the copy must keep this mtime.
+        set_mtime(&repo.join(".git/index"));
+        // Rewritten in place: same inode, size and mtime as the staged file.
+        std::fs::write(&file, "two\n").unwrap();
+        set_mtime(&file);
+
+        let snap = snapshot(&repo, Some(&head)).unwrap();
+        assert_eq!(
+            git(&repo, ["show", &format!("{snap}:a.txt")]).unwrap(),
+            "two\n"
+        );
+        assert_eq!(git(&repo, ["show", ":a.txt"]).unwrap(), "one\n");
     }
 
     #[test]
