@@ -46,7 +46,10 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
       request_id TEXT NOT NULL, sequence INTEGER, body TEXT); \
     CREATE TABLE IF NOT EXISTS fixed_inputs_set (engagement_id TEXT PRIMARY KEY, \
-      created_at INTEGER NOT NULL);";
+      created_at INTEGER NOT NULL); \
+    CREATE TABLE IF NOT EXISTS expiry_reminders (row_id TEXT NOT NULL, \
+      expires_at INTEGER NOT NULL, stage INTEGER NOT NULL, attempts INTEGER NOT NULL, \
+      retry_at INTEGER, PRIMARY KEY (row_id, expires_at, stage));";
 /// Drop every table this store owns, so a version reset starts from a clean
 /// shape (old indexes and columns go with the tables). Run inside the reset
 /// transaction, before [`SCHEMA`].
@@ -55,7 +58,12 @@ const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
     DROP TABLE IF EXISTS approved_payloads; \
     DROP TABLE IF EXISTS notified; \
     DROP TABLE IF EXISTS relayed; \
-    DROP TABLE IF EXISTS fixed_inputs_set;";
+    DROP TABLE IF EXISTS fixed_inputs_set; \
+    DROP TABLE IF EXISTS expiry_reminders;";
+
+/// How often one expiry warning is tried before it is given up: at once, then
+/// 1, 4, 16 and 64 minutes after each failure.
+const REMINDER_ATTEMPTS: i64 = 5;
 
 /// The note on an approved assignment marked `Sent` before its mailbox
 /// dispatch is confirmed. The mark comes first so that no build, this one or
@@ -1235,6 +1243,128 @@ impl Store {
             .filter(|answer| answer.answers_seq.is_none_or(|seq| seen.insert(seq)))
             .collect())
     }
+
+    /// The rows waiting on an approval card, by their ids alone: no payload
+    /// is read or decoded.
+    pub(in crate::dashboard) fn awaiting_cards(&self) -> io::Result<Vec<AwaitingCard>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT id, engagement_id, participant_id, workspace_id, work_id, \
+                 approval_request_id FROM outbound \
+                 WHERE state = 'awaiting_approval' AND approval_request_id IS NOT NULL",
+            )
+            .map_err(io::Error::other)?;
+        let cards = statement
+            .query_map([], |row| {
+                Ok(AwaitingCard {
+                    row_id: row.get(0)?,
+                    engagement_id: row.get(1)?,
+                    participant_id: row.get(2)?,
+                    workspace_id: row.get(3)?,
+                    work_id: row.get(4)?,
+                    approval_request_id: row.get(5)?,
+                })
+            })
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        cards
+    }
+
+    /// Whether [`Self::claim_reminder`] could still take this warning at `now`.
+    pub(in crate::dashboard) fn reminder_open(
+        &self,
+        reminder: &Reminder,
+        now: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM expiry_reminders \
+                 WHERE row_id = ?1 AND expires_at = ?2 AND stage = ?3 \
+                 AND (retry_at IS NULL OR retry_at > ?4 OR attempts >= ?5))",
+                params![
+                    reminder.row_id,
+                    reminder.expires_at,
+                    reminder.stage,
+                    now,
+                    REMINDER_ATTEMPTS
+                ],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)
+    }
+
+    /// Write this warning's receipt, before it is posted. `false` when it was
+    /// already given, its retry is not due, its attempts are used up, or the
+    /// row no longer waits. Receipts a day past their deadline go.
+    pub(in crate::dashboard) fn claim_reminder(
+        &self,
+        reminder: &Reminder,
+        now: i64,
+    ) -> io::Result<bool> {
+        let connection = self.connection();
+        connection
+            .execute(
+                "DELETE FROM expiry_reminders WHERE expires_at < ?1",
+                params![now.saturating_sub(24 * 60 * 60)],
+            )
+            .map_err(io::Error::other)?;
+        connection
+            .execute(
+                "INSERT INTO expiry_reminders (row_id, expires_at, stage, attempts, retry_at) \
+                 SELECT ?1, ?2, ?3, 1, NULL WHERE EXISTS \
+                   (SELECT 1 FROM outbound WHERE id = ?1 AND state = 'awaiting_approval') \
+                 ON CONFLICT(row_id, expires_at, stage) DO UPDATE \
+                   SET attempts = attempts + 1, retry_at = NULL \
+                   WHERE retry_at <= ?4 AND attempts < ?5",
+                params![
+                    reminder.row_id,
+                    reminder.expires_at,
+                    reminder.stage,
+                    now,
+                    REMINDER_ATTEMPTS
+                ],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
+    /// A claimed warning was not posted: allow it again, later each time.
+    pub(in crate::dashboard) fn retry_reminder(
+        &self,
+        reminder: &Reminder,
+        now: i64,
+    ) -> io::Result<()> {
+        self.connection()
+            .execute(
+                "UPDATE expiry_reminders SET retry_at = ?4 + (60 << (2 * (attempts - 1))) \
+                 WHERE row_id = ?1 AND expires_at = ?2 AND stage = ?3",
+                params![reminder.row_id, reminder.expires_at, reminder.stage, now],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+}
+
+/// A row waiting on its approval card, without what it would send.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct AwaitingCard {
+    pub row_id: String,
+    pub engagement_id: String,
+    pub participant_id: String,
+    pub workspace_id: String,
+    pub work_id: String,
+    pub approval_request_id: String,
+}
+
+/// One expiry warning: a row, the deadline it is about, and how many seconds
+/// before it the warning belongs to.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct Reminder {
+    pub row_id: String,
+    pub expires_at: i64,
+    pub stage: i64,
 }
 
 /// Whether an engagement's fixed input set exists: marked as set (even
