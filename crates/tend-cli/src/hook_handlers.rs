@@ -619,6 +619,28 @@ fn obligations_text(summary: &serde_json::Value) -> String {
     lines.join("\n")
 }
 
+/// Claimed requests whose turn ended with no reply.
+fn reminder_text(reminders: &[serde_json::Value]) -> String {
+    let ids: Vec<String> = reminders
+        .iter()
+        .filter_map(|reminder| {
+            let id = reminder["request_id"].as_str()?;
+            Some(match reminder["from"].as_str() {
+                Some(from) => format!("{id} (from {from})"),
+                None => id.to_string(),
+            })
+        })
+        .collect();
+    format!(
+        "You claimed Tend request(s) {} and ended your turn without replying. Done: \
+         tend_reply(request_id=ID, status=completed, body=...) (CLI: `tend msg reply ID BODY`). \
+         Cannot finish: reply status=blocked, declined or failed with the reason. Still \
+         working: post one tend_update_request(request_id=ID, body=...), which also stops \
+         these reminders for a while. Do not redo the work or reply twice.",
+        ids.join(", ")
+    )
+}
+
 fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<String> {
     if event == "session_start" {
         let summary = offers
@@ -671,24 +693,7 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         parts.push(tend::collaboration::turn_offer::EXTERNAL_REPLY_GUIDANCE.to_owned());
     }
     if !reminders.is_empty() {
-        let ids: Vec<String> = reminders
-            .iter()
-            .filter_map(|reminder| {
-                let id = reminder["request_id"].as_str()?;
-                Some(match reminder["from"].as_str() {
-                    Some(from) => format!("{id} (from {from})"),
-                    None => id.to_string(),
-                })
-            })
-            .collect();
-        parts.push(format!(
-            "You claimed Tend request(s) {} and ended your turn without replying. Done: \
-             tend_reply(request_id=ID, status=completed, body=...) (CLI: `tend msg reply ID BODY`). \
-             Cannot finish: reply status=blocked, declined or failed with the reason. Still \
-             working: post one tend_update_request(request_id=ID, body=...), which also stops \
-             these reminders for a while. Do not redo the work or reply twice.",
-            ids.join(", ")
-        ));
+        parts.push(reminder_text(&reminders));
     }
     if !offers.is_empty() {
         parts.push(format!(
