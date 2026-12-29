@@ -97,11 +97,8 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
         f.render_widget(Clear, popup_area);
         render_collaboration_mailbox(f, popup_area, app);
     }
-    if app.collaboration_composer.is_some() {
-        let skills_open = app
-            .collaboration_composer
-            .as_ref()
-            .is_some_and(|composer| composer.skill_palette.is_some());
+    if let Some(composer) = app.collaboration_composer.as_ref() {
+        let skills_open = composer.skill_palette.is_some();
         let popup_area = message_composer_rect(chunks[1], skills_open);
         f.render_widget(Clear, popup_area);
         render_collaboration_composer(f, popup_area, app);
@@ -113,11 +110,8 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
     if let Some(menu) = app.agent_move.as_ref() {
         menu.render(f, centered_rect(85, 80, chunks[1]));
     }
-    if app.ask_composer.is_some() {
-        let skills_open = app
-            .ask_composer
-            .as_ref()
-            .is_some_and(|ask| ask.skill_palette.is_some());
+    if let Some(ask) = app.ask_composer.as_ref() {
+        let skills_open = ask.skill_palette.is_some();
         let popup_area = message_composer_rect(chunks[1], skills_open);
         f.render_widget(Clear, popup_area);
         render_ask_composer(f, popup_area, app);
@@ -236,7 +230,7 @@ fn render_help(f: &mut Frame, body: Rect, app: &mut App) {
         // The exit keys live in the border, so they stay on screen however
         // far the body is scrolled.
         .title(Span::styled(
-            " help · ?/F1/Esc closes · q/Ctrl-C quits watch ",
+            " help · ?/F1/Esc/q closes · Ctrl-C quits watch ",
             theme.accent_badge(),
         ));
     if shown < total {
@@ -257,8 +251,8 @@ fn render_help(f: &mut Frame, body: Rect, app: &mut App) {
 
 /// The help text wrapped to `width`: a key row's description continues under
 /// itself, and section headers (no indent) are bold.
-fn help_lines(text: &[&str], width: usize) -> Vec<Line<'static>> {
-    use unicode_width::UnicodeWidthStr;
+pub(super) fn help_lines(text: &[&str], width: usize) -> Vec<Line<'static>> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
     // Where the descriptions start, unless that leaves them no room.
     let indent = if width >= 40 { 17 } else { 4 };
@@ -274,9 +268,19 @@ fn help_lines(text: &[&str], width: usize) -> Vec<Line<'static>> {
         for word in source.split_inclusive(' ') {
             if !line.trim().is_empty() && line.width() + word.trim_end().width() > width {
                 out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
-                line = " ".repeat(indent);
+                line = " ".repeat(indent.min(width / 2));
             }
-            line.push_str(word);
+            // A word wider than the row goes on in the next one.
+            for ch in word.chars() {
+                if ch != ' '
+                    && line.width() + ch.width().unwrap_or(0) > width
+                    && !line.trim().is_empty()
+                {
+                    out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
+                    line = " ".repeat(indent.min(width / 2));
+                }
+                line.push(ch);
+            }
         }
         out.push(Line::from(Span::styled(line.trim_end().to_string(), style)));
     }

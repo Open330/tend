@@ -5,7 +5,7 @@ expression: "snapshot_helpers::buffer_string(&terminal)"
  tend watch   Explore › Watch  1 agent  + 0 panes   sort PANE ID   <clock>
 Tab who waits for you  ·  j/k move  ·  / filter  ·  : commands  ·  ? help
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-┌ Agents ────────────────────┌ help · ?/F1/Esc closes · q/Ctrl-C quits watch ─────────────────────────────────┐────────────────────────────┐
+┌ Agents ────────────────────┌ help · ?/F1/Esc/q closes · Ctrl-C quits watch ─────────────────────────────────┐────────────────────────────┐
 │  NAME                   STA│Who waits for you (first screen)                                                │                            │
 │> alpha:0.0              ○ I│  Enter           go to the agent and answer it there                           │                            │
 │                            │  j k             move                                                          │                            │

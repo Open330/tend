@@ -1333,7 +1333,7 @@ fn confirm_popup_renders_without_panic_and_includes_message() {
 fn help_popup_renders_without_panic_and_includes_keybindings() {
     // Tall enough for the whole keybinding matrix at once; a shorter
     // terminal scrolls it (see the waiting tests).
-    let backend = TestBackend::new(140, 50);
+    let backend = TestBackend::new(140, 80);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = app_with_paneless_and_pane();
     app.help_open = true;

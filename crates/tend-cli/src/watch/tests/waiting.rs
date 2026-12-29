@@ -52,19 +52,17 @@ fn draw(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| render(f, app)).unwrap();
     let buffer = terminal.backend().buffer();
-    (0..height)
-        .map(|y| {
-            let mut line = String::new();
-            let mut x = 0;
-            while x < width {
-                let symbol = buffer[(x, y)].symbol();
-                line.push_str(symbol);
-                // A wide character owns the next cell too.
-                x += u16::try_from(unicode_width::UnicodeWidthStr::width(symbol).max(1)).unwrap();
-            }
-            format!("{}\n", line.trim_end())
-        })
-        .collect()
+    (0..height).fold(String::new(), |screen, y| {
+        let mut line = String::new();
+        let mut x = 0;
+        while x < width {
+            let symbol = buffer[(x, y)].symbol();
+            line.push_str(symbol);
+            // A wide character owns the next cell too.
+            x += u16::try_from(unicode_width::UnicodeWidthStr::width(symbol).max(1)).unwrap();
+        }
+        screen + line.trim_end() + "\n"
+    })
 }
 
 fn capture(app: &mut App, pane: &str, text: &str) {
@@ -224,10 +222,11 @@ fn enter_goes_to_the_pane_on_screen() {
         let shown = app.waiting.capture_pane().cloned().unwrap();
         assert!(screen.contains(&format!("  {} · ", selected(&app))));
         assert_eq!(shown.pane_id, expected);
-        let Action::AttachTopologyPane(key) = press_key(&mut app, KeyCode::Enter) else {
+        let Action::GoTo(target) = press_key(&mut app, KeyCode::Enter) else {
             panic!("Enter must go to the agent");
         };
-        assert_eq!(key, shown);
+        assert_eq!(target.pane, shown.pane_id);
+        assert_eq!(target.endpoint.as_deref(), Some("default"));
         let _ = press_key(&mut app, KeyCode::Char('j'));
     }
 
@@ -396,5 +395,60 @@ fn help_starts_with_the_first_screen_and_is_never_clipped() {
         let end = app.help_scroll;
         let _ = press_key(&mut app, KeyCode::Char('k'));
         assert_eq!(app.help_scroll, end - 1);
+    }
+}
+
+/// Two servers in different directories, both named `tend`, each with a `%1`:
+/// the picture and Enter keep to the server the agent was recorded on.
+#[test]
+fn a_same_named_server_is_never_taken_for_the_agents_own() {
+    let mut agent = asks("api", "%1", AgentKind::ClaudeCode, "Drop it?", 35);
+    agent.tmux_socket = Some("/a/tend".into());
+    let panes = vec![
+        fake_topology_pane("/b/tend", "$1", "other", "@1", "wrong", 0, "%1", 0),
+        fake_topology_pane("/a/tend", "$1", "shop", "@1", "api", 0, "%1", 0),
+    ];
+    let mut app = waiting_app(vec![agent], panes);
+    assert_eq!(selected(&app), "api");
+    // A picture of the other server's pane is not shown as this one's.
+    app.pane_capture = Some(CapturedPane::new(
+        "%1".into(),
+        Some("/b/tend".into()),
+        "someone else".into(),
+    ));
+    let screen = draw(&mut app, 100, 24);
+    assert!(!screen.contains("someone else"), "{screen}");
+    let (_, target, socket) = app.waiting.capture_target().unwrap();
+    assert_eq!(target.unwrap().endpoint.as_deref(), Some("/a/tend"));
+    assert_eq!(socket, Some("/a/tend"));
+    let Action::GoTo(target) = press_key(&mut app, KeyCode::Enter) else {
+        panic!("Enter must go to the agent");
+    };
+    assert_eq!(target.endpoint.as_deref(), Some("/a/tend"));
+}
+
+#[test]
+fn search_on_an_empty_install_opens_the_tree_first() {
+    let mut app = waiting_app(vec![], vec![]);
+    let _ = press_key(&mut app, KeyCode::Char('/'));
+    assert_eq!(app.watch_cfg.screen, WatchScreen::Topology);
+    assert!(app.explicit_search);
+}
+
+#[test]
+fn help_keeps_words_wider_than_the_window() {
+    let text = help_overlay_text();
+    let letters = |line: &str| line.split_whitespace().collect::<String>();
+    for width in [6, 14, 25, 38, 60] {
+        let lines = super::super::render::help_lines(&text, width);
+        assert!(lines.iter().all(|line| line.width() <= width), "{width}");
+        let shown: String = lines
+            .iter()
+            .map(|line| letters(&line.to_string()))
+            .collect();
+        assert_eq!(
+            shown,
+            text.iter().map(|line| letters(line)).collect::<String>()
+        );
     }
 }

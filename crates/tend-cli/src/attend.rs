@@ -115,6 +115,7 @@ struct Candidate<'a> {
     key: SpatialKey,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub pane: String,
     pub endpoint: Option<String>,

@@ -28,21 +28,27 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
             jump_to_pane_cmux(&backend, &target.pane);
         }
         GoRoute::Tmux => {
-            let caller = std::env::var("TMUX").ok();
-            let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
-            match tmux_go(
-                &target,
-                caller_server,
-                &tend::tmux::scanner::enumerate_sockets(),
-                tend::tmux::resolve_pane_at,
-            ) {
-                TmuxGo::Exact(key) => jump_to_topology_pane(&key),
-                TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
-                TmuxGo::Refused(why) => anyhow::bail!(why),
-                TmuxGo::Bare => jump_to_pane(&target.pane),
-            }
+            go_tmux(&target, None).await?;
         }
         GoRoute::Native => jump_to_pane(&target.pane),
+    }
+    Ok(())
+}
+
+/// Take the person to a tmux pane, on the server it was recorded on.
+async fn go_tmux(target: &attend::Target, activity_path: Option<&Path>) -> Result<()> {
+    let caller = std::env::var("TMUX").ok();
+    let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
+    match tmux_go(
+        target,
+        caller_server,
+        &tend::tmux::scanner::enumerate_sockets(),
+        tend::tmux::resolve_pane_at,
+    ) {
+        TmuxGo::Exact(key) => jump_to_topology_pane_logged(&key, activity_path).await,
+        TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
+        TmuxGo::Refused(why) => anyhow::bail!(why),
+        TmuxGo::Bare => jump_to_pane_logged(&target.pane, activity_path).await,
     }
     Ok(())
 }
@@ -101,29 +107,9 @@ fn tmux_go(
     let Some(recorded) = target.endpoint.as_deref().map(str::trim) else {
         return TmuxGo::Bare;
     };
-    let server = if recorded.contains('/') {
-        std::path::PathBuf::from(recorded)
-    } else {
-        let named: Vec<_> = sockets
-            .iter()
-            .filter(|socket| socket.file_name().and_then(|name| name.to_str()) == Some(recorded))
-            .collect();
-        match named.as_slice() {
-            [one] => (*one).clone(),
-            [] => {
-                return TmuxGo::Refused(format!(
-                    "pane {} was on tmux server {recorded}, which is not running; not jumping by its id alone",
-                    target.pane
-                ))
-            }
-            _ => {
-                return TmuxGo::Refused(format!(
-                    "{} tmux servers are named {recorded}; not guessing which holds pane {}",
-                    named.len(),
-                    target.pane
-                ))
-            }
-        }
+    let server = match pin(&target.pane, recorded, sockets) {
+        Ok(server) => server,
+        Err(why) => return TmuxGo::Refused(why),
     };
     let Some(pane) = resolve(&server, &target.pane) else {
         return TmuxGo::Refused(format!(
@@ -152,6 +138,44 @@ fn tmux_go(
         pane_id: pane.pane_id.clone(),
     };
     TmuxGo::Exact(key)
+}
+
+/// The one server `target` was recorded on, or why it cannot be told.
+pub(crate) fn pin_server(
+    target: &attend::Target,
+    sockets: &[std::path::PathBuf],
+) -> std::result::Result<std::path::PathBuf, String> {
+    pin(
+        &target.pane,
+        target.endpoint.as_deref().unwrap_or_default().trim(),
+        sockets,
+    )
+}
+
+/// A recorded path as it is; a short name only when exactly one live socket
+/// has it.
+fn pin(
+    pane: &str,
+    recorded: &str,
+    sockets: &[std::path::PathBuf],
+) -> std::result::Result<std::path::PathBuf, String> {
+    if recorded.contains('/') {
+        return Ok(std::path::PathBuf::from(recorded));
+    }
+    let named: Vec<_> = sockets
+        .iter()
+        .filter(|socket| socket.file_name().and_then(|name| name.to_str()) == Some(recorded))
+        .collect();
+    match named.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "pane {pane} was on tmux server {recorded}, which is not running; not jumping by its id alone"
+        )),
+        _ => Err(format!(
+            "{} tmux servers are named {recorded}; not guessing which holds pane {pane}",
+            named.len()
+        )),
+    }
 }
 
 /// Whether two socket paths name one file: compared resolved when both
@@ -247,6 +271,8 @@ pub(super) async fn cmd_sync(client: &Client) -> Result<()> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WatchInvocation {
     pub(crate) include_paneless: bool,
+    /// `--all` or `--fold-earlier`: about the tree, so it opens the tree.
+    pub(crate) folds_tree: bool,
     pub(crate) view: Option<WatchViewArg>,
     pub(crate) layout: Option<WatchLayoutArg>,
     pub(crate) screen: Option<WatchScreenArg>,
@@ -265,7 +291,8 @@ fn start_screen(cfg: &WatchConfig, invocation: &WatchInvocation) -> WatchScreen 
     let shapes_tree = invocation.view.is_some()
         || invocation.layout.is_some()
         || invocation.sort.is_some()
-        || invocation.include_paneless;
+        || invocation.include_paneless
+        || invocation.folds_tree;
     match (shapes_tree, cfg.start) {
         (true, _) if cfg.screen == WatchScreen::Waiting => WatchScreen::Topology,
         (true, _) | (false, WatchStart::Configured) => cfg.screen,
@@ -327,6 +354,7 @@ pub(crate) async fn cmd_watch(
     let screen = start_screen(&cfg.watch, &invocation);
     let WatchInvocation {
         include_paneless,
+        folds_tree: _,
         view,
         layout,
         screen: _,
@@ -405,6 +433,9 @@ pub(crate) async fn cmd_watch(
             watch::WatchOpenTarget::TopologyPane(key) => {
                 jump_to_topology_pane_logged(&key, activity_path.as_deref()).await;
             }
+            watch::WatchOpenTarget::Go(target) => {
+                go_tmux(&target, activity_path.as_deref()).await?;
+            }
             watch::WatchOpenTarget::LegacyPane(pane_id) => {
                 jump_to_pane_logged(&pane_id, activity_path.as_deref()).await;
             }
@@ -429,6 +460,7 @@ pub(super) async fn cmd_dashboard(
         config_path,
         WatchInvocation {
             include_paneless: args.include_paneless(),
+            folds_tree: false,
             view: None,
             layout: None,
             screen: Some(WatchScreenArg::Board),
@@ -477,6 +509,10 @@ mod tests {
             },
             WatchInvocation {
                 include_paneless: true,
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                folds_tree: true,
                 ..WatchInvocation::default()
             },
         ] {

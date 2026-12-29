@@ -1225,6 +1225,11 @@ pub async fn run(
                     quit = true;
                     break;
                 }
+                Action::GoTo(target) => {
+                    jump_target = Some(WatchOpenTarget::Go(target));
+                    quit = true;
+                    break;
+                }
                 Action::NewWindow { session, cwd } => {
                     // tmux shells out; keep it off the input loop like every
                     // other side-effecting action here.
@@ -1880,6 +1885,7 @@ pub async fn run(
         // gated: backends that report `caps().capture_pane == false`
         // (zellij CLI today) skip the call and the renderer shows a
         // "(not supported)" placeholder.
+        let mut pinned = None;
         let capture_target = app
             .preview
             .as_ref()
@@ -1898,7 +1904,12 @@ pub async fn run(
                     exact_capture_target,
                 )
             })
-            .or_else(|| app.waiting.capture_pane().map(exact_capture_target))
+            .or_else(|| {
+                let (pane, target, socket) = app.waiting.capture_target()?;
+                pinned = target.cloned();
+                let (id, _, host, command) = exact_capture_target(pane);
+                Some((id, socket.map(str::to_owned), host, command))
+            })
             .or_else(|| {
                 if !app.inspector_visible {
                     return None;
@@ -1930,7 +1941,20 @@ pub async fn run(
                     let pane_id = command_target;
                     let socket = capture_socket.clone();
                     let captured = tokio::task::spawn_blocking(move || {
-                        cap_backend.capture_pane_on(socket.as_deref(), &pane_id)
+                        // A waiting agent's picture comes from the server it
+                        // was recorded on, or from none: pane ids repeat.
+                        let Some(target) = pinned.filter(|target| target.endpoint.is_some()) else {
+                            return cap_backend.capture_pane_on(socket.as_deref(), &pane_id);
+                        };
+                        match crate::watch_handlers::pin_server(
+                            &target,
+                            &tend::tmux::scanner::enumerate_sockets(),
+                        ) {
+                            Ok(server) => {
+                                cap_backend.capture_pane_on(server.to_str(), &target.pane)
+                            }
+                            Err(why) => Some(format!("({why})")),
+                        }
                     })
                     .await
                     .ok()

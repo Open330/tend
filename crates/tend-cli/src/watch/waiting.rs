@@ -16,6 +16,9 @@ use super::{
     WatchThemeSpec, WindowNode,
 };
 use ratatui::Frame;
+use tend::HostKind;
+
+use crate::attend::Target;
 
 /// Below this width the provider column and the long key labels are dropped.
 const WIDE: usize = 72;
@@ -30,6 +33,19 @@ pub(crate) struct WaitingRow {
     pub(super) question: String,
     /// `None` when the agent's pane is no longer listed.
     pane: Option<PaneKey>,
+    /// Its tmux pane and the server it was recorded on. The listed pane's
+    /// server is only a name, and two servers can share one.
+    tmux: Option<Target>,
+}
+
+impl WaitingRow {
+    /// The server its picture is read from, as the capture is labelled.
+    fn picture_socket(&self) -> Option<&str> {
+        self.tmux
+            .as_ref()
+            .and_then(|target| target.endpoint.as_deref())
+            .or_else(|| Some(self.pane.as_ref()?.window.session.endpoint.socket.as_str()))
+    }
 }
 
 /// What the waiting screen shows, rebuilt with every refresh.
@@ -103,6 +119,14 @@ impl WaitingView {
             .flatten()
     }
 
+    /// What the capture loop reads for [`Self::capture_pane`]: the pane on
+    /// the server it was recorded on.
+    pub(super) fn capture_target(&self) -> Option<(&PaneKey, Option<&Target>, Option<&str>)> {
+        let pane = self.capture_pane()?;
+        let row = self.selected_row()?;
+        Some((pane, row.tmux.as_ref(), row.picture_socket()))
+    }
+
     fn total(&self) -> usize {
         self.rows.len() + self.paneless
     }
@@ -131,7 +155,7 @@ fn locate<'a>(
                         Some(pane_id),
                         &session.key.endpoint.socket,
                         socket,
-                    )
+                    ) && tend::tmux::same_socket(&session.key.endpoint.socket, socket)
                 });
                 if same_server {
                     found = Some((session.name.as_str(), window, pane));
@@ -166,6 +190,14 @@ fn waiting_row(agent: &Agent, topology: &TopologySnapshot) -> WaitingRow {
         since: agent.state_entered_at,
         question: question(agent),
         pane: located.map(|(_, _, pane)| pane.key.clone()),
+        tmux: located
+            .filter(|(_, _, pane)| pane.key.window.session.endpoint.host == HostKind::Tmux)
+            .and_then(|_| {
+                Some(Target {
+                    pane: agent.pane.clone()?,
+                    endpoint: agent.tmux_socket.clone(),
+                })
+            }),
     }
 }
 
@@ -245,8 +277,12 @@ pub(super) fn handle_waiting_key(
     modifiers: KeyModifiers,
     app: &mut App,
 ) -> Option<Action> {
-    if app.waiting.loaded && onboarding_empty(app) && code != KeyCode::Tab {
+    if app.waiting.loaded
+        && onboarding_empty(app)
+        && !matches!(code, KeyCode::Tab | KeyCode::Char('/' | 'M'))
+    {
         // No agent and no pane: the start screen is drawn, with its own keys.
+        // What acts on the tree still opens it first.
         return None;
     }
     if modifiers.contains(KeyModifiers::ALT) {
@@ -298,10 +334,11 @@ fn elsewhere(app: &mut App) -> Action {
 fn go(app: &App) -> Action {
     match app.waiting.selected_row() {
         None => Action::NotApplicable("nobody to go to; Tab opens all panes"),
-        Some(row) => row.pane.clone().map_or(
-            Action::NotApplicable("that agent's pane is gone; Tab opens all panes"),
-            Action::AttachTopologyPane,
-        ),
+        Some(row) => match (&row.tmux, &row.pane) {
+            (Some(target), _) => Action::GoTo(target.clone()),
+            (None, Some(pane)) => Action::AttachTopologyPane(pane.clone()),
+            (None, None) => Action::NotApplicable("that agent's pane is gone; Tab opens all panes"),
+        },
     }
 }
 
@@ -540,7 +577,7 @@ fn render_picture(f: &mut Frame, area: Rect, app: &mut App, theme: WatchThemeSpe
         width: body.width.saturating_sub(4),
         ..body
     };
-    let lines = picture_lines(app, row.pane.as_ref(), usize::from(inner.width));
+    let lines = picture_lines(app, &row, usize::from(inner.width));
     let skip = lines.len().saturating_sub(usize::from(inner.height));
     let lines: Vec<Line> = lines.into_iter().skip(skip).collect();
     f.render_widget(Paragraph::new(lines), inner);
@@ -551,8 +588,8 @@ fn render_picture(f: &mut Frame, area: Rect, app: &mut App, theme: WatchThemeSpe
         !app.help_open && !app.event_inbox_open && !app.collaboration_mailbox.open;
 }
 
-fn picture_lines(app: &App, pane: Option<&PaneKey>, width: usize) -> Vec<Line<'static>> {
-    let Some(key) = pane else {
+fn picture_lines(app: &App, row: &WaitingRow, width: usize) -> Vec<Line<'static>> {
+    let Some(key) = &row.pane else {
         return vec![Line::from("(this agent's pane is gone)")];
     };
     let endpoint = &key.window.session.endpoint;
@@ -562,7 +599,7 @@ fn picture_lines(app: &App, pane: Option<&PaneKey>, width: usize) -> Vec<Line<'s
             endpoint.host
         ))];
     }
-    let text = build_pane_capture_body_on(app, &key.pane_id, Some(&endpoint.socket));
+    let text = build_pane_capture_body_on(app, &key.pane_id, row.picture_socket());
     let mut lines: Vec<Line<'static>> = text
         .lines
         .iter()

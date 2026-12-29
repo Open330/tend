@@ -65,6 +65,9 @@ pub(crate) enum Action {
     AttachPane(String),
     /// Attach using the complete host+socket ancestry.
     AttachTopologyPane(PaneKey),
+    /// Go to a waiting agent's tmux pane as `tend go` would: on the server
+    /// it was recorded on, or say where that is.
+    GoTo(crate::attend::Target),
     /// `c` — open a plain shell window in the session the cursor is inside
     /// and hand the terminal to it, the way `prefix + c` does from within an
     /// attached session. No agent, no composer: the point is the two steps
@@ -166,6 +169,7 @@ pub enum WatchOpenTarget {
     Demo,
     Moved(PaneKey),
     TopologyPane(PaneKey),
+    Go(crate::attend::Target),
     LegacyPane(String),
 }
 
@@ -431,6 +435,7 @@ pub(super) fn gate_board_action(app: &mut App, action: Action) -> Action {
         | Action::Refresh
         | Action::RestartDaemon
         | Action::AttachTopologyPane(_)
+        | Action::GoTo(_)
         | Action::OpenPreviewFor(_)
         | Action::ClosePreview
         | Action::TogglePreviewMode
