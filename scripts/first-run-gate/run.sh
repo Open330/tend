@@ -205,7 +205,7 @@ log "Start pressed at $(elapsed)s"
 
 # 4. The result on Home, then Accept. Start opens the agent's tab once its
 # pane shows; the person goes back to Home and accepts there.
-wait_for 60 "Live Pane" || log "the agent's tab did not open"
+wait_for 60 "Its terminal" || log "the agent's tab did not open"
 done_task() {
   "$TEND" work list --stage done --json 2>/dev/null | python3 -c '
 import json, sys

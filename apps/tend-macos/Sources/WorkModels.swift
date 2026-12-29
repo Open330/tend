@@ -21,7 +21,7 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
     }
 
     var pipelineLabel: String {
-        pipelineRun?.pipeline ?? String(localized: "Observed task")
+        pipelineRun?.pipeline ?? String(localized: "Agents working in the same task")
     }
 
     var cwd: String? {

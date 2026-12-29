@@ -250,7 +250,7 @@ struct PaneCaptureView: View {
                             minWidth: max(0, proxy.size.width - padding.x * 2),
                             minHeight: max(0, proxy.size.height - padding.y * 2),
                             // Short content starts at the top, where Ghostty
-                            // draws it after Click to Type.
+                            // draws it after Type Here.
                             alignment: .topLeading
                         )
                         .padding(.horizontal, padding.x)
@@ -371,7 +371,7 @@ private struct PaneCaptureBottomKey: PreferenceKey {
 @MainActor
 enum TerminalPreviewFont {
     /// The interactive surface's size, so a Live Pane keeps its layout
-    /// when Click to Type swaps the preview for Ghostty.
+    /// when Type Here swaps the preview for Ghostty.
     static let pointSize: CGFloat = TendTerminalAppearance.fontSize
     /// The smallest size `fitted` shrinks to before the preview scrolls
     /// sideways instead.

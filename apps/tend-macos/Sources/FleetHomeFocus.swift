@@ -27,6 +27,25 @@ enum FleetScreenQuestion {
         return FleetBoard.isGenericNotice(note) || note.hasPrefix("codex permission:")
     }
 
+    /// The agent waits on a choice or a permission, which words typed at it
+    /// must not answer. `screenLine` is the question last read off its
+    /// screen, if any.
+    @MainActor
+    static func isChoice(_ hosted: TendHostedAgent, screenLine: String? = nil) -> Bool {
+        guard hosted.agent.state != "waiting_choice" else { return true }
+        guard hosted.agent.state == "waiting_input" else { return false }
+        if screenLine != nil || FleetChoicePanel<EmptyView>.providerWait(hosted) { return true }
+        let note = hosted.agent.lastNotification?.lowercased() ?? ""
+        return note.hasPrefix("claude asks: ")
+            || ["askuserquestion", "needs your permission", "approval required"].contains { note.contains($0) }
+    }
+
+    /// The agent waits for the person: a choice, a permission, or words.
+    static func waits(_ agent: TendAgent) -> Bool {
+        if case .asked = agent.status { return true }
+        return ["waiting_input", "waiting_choice"].contains(agent.state)
+    }
+
     /// One line of a dialog: its question, and the command it is about.
     static func line(_ dialog: FleetChoiceDialog) -> String {
         let lines = dialog.question.components(separatedBy: "\n")
@@ -43,6 +62,22 @@ enum FleetScreenQuestion {
 final class FleetScreenQuestions: ObservableObject {
     /// By `FleetScreenQuestion.key`; "" when the screen showed no choice.
     @Published private(set) var lines: [String: String] = [:]
+
+    /// What any list read last, by agent, for screens that read none.
+    private static var latest: [String: (key: String, line: String)] = [:]
+
+    static func known(_ hosted: TendHostedAgent) -> String? {
+        guard let entry = latest[hosted.id], entry.key == FleetScreenQuestion.key(hosted), !entry.line.isEmpty else { return nil }
+        return entry.line
+    }
+
+    /// A unit's headline, with the question on its agent's screen when that
+    /// is known and the headline is that agent's own.
+    static func headline(_ work: FleetWork) -> String {
+        guard work.lane == .needsYou, let focus = work.focus, let line = known(focus) else { return work.headline }
+        let owner = "\(FleetBoard.owner(focus)): "
+        return work.headline.hasPrefix(owner) ? owner + line : line
+    }
 
     func line(for hosted: TendHostedAgent?) -> String? {
         guard let hosted, let line = lines[FleetScreenQuestion.key(hosted)], !line.isEmpty else { return nil }
@@ -72,7 +107,67 @@ final class FleetScreenQuestions: ObservableObject {
             }
             let line = capture.screenText.flatMap(FleetChoiceDialog.parse).map(FleetScreenQuestion.line) ?? ""
             if lines[key] != line { lines[key] = line }
+            Self.latest[hosted.id] = (key, line)
         }
+    }
+}
+
+extension TendHostedAgent {
+    /// What it says it needs, in the words on its screen when known.
+    @MainActor var shownNotice: String? {
+        agent.currentNotice == nil ? nil : FleetScreenQuestions.known(self) ?? agent.shownNotice
+    }
+}
+
+extension TendWatchPane {
+    var hosted: TendHostedAgent? {
+        agent.map { TendHostedAgent(host: host, agent: $0, pane: pane) }
+    }
+}
+
+/// A waiting agent's question and its answers: the choices as buttons, or
+/// `reply` for one that takes words. Home and Explore show the same.
+struct FleetAgentQuestion<Reply: View>: View {
+    @ObservedObject var model: AppModel
+    let hosted: TendHostedAgent
+    let question: String
+    /// The question last read off the screen: a new one reads its choices.
+    let screenLine: String?
+    let hasTerminal: Bool
+    let open: (TendHostedAgent) -> Void
+    @ViewBuilder let reply: () -> Reply
+
+    var body: some View {
+        let canType = FleetBlockerAction.canControl(hosted, model: model)
+        let provider = FleetChoicePanel<EmptyView>.providerWait(hosted)
+        let picks = ["waiting_input", "waiting_choice"].contains(hosted.agent.state) && (canType || (hosted.host.local && provider))
+        VStack(alignment: .leading, spacing: 10) {
+            // A choice read off the screen says its own question.
+            if provider || !picks { questionText }
+            if picks {
+                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        questionText
+                        reply()
+                    }
+                }
+                .id(hosted.id)
+            } else if canType {
+                reply()
+            }
+            // Without a terminal here: where to answer instead, and what a
+            // limited agent can do.
+            if !hasTerminal || !canType || hosted.agent.status.isLimited {
+                FleetBlockerAction(model: model, hosted: hosted, open: open)
+            }
+        }
+    }
+
+    private var questionText: some View {
+        Text(verbatim: question)
+            .font(TendType.section)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 }
 
@@ -601,7 +696,7 @@ private struct FleetFocusAnswer<Reply: View>: View {
         VStack(spacing: 0) {
             if !isAttached {
                 ScrollView {
-                    asked(live: live, canType: canType)
+                    asked(live: live)
                         .frame(maxWidth: 760, alignment: .leading)
                         .padding(18)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -637,41 +732,18 @@ private struct FleetFocusAnswer<Reply: View>: View {
         }
     }
 
-    private func asked(live: TendWatchPane?, canType: Bool) -> some View {
-        let provider = FleetChoicePanel<EmptyView>.providerWait(hosted)
-        let picks = ["waiting_input", "waiting_choice"].contains(hosted.agent.state) && (canType || (hosted.host.local && provider))
+    private func asked(live: TendWatchPane?) -> some View {
         let others = FleetBoard.waiting(work).filter { $0.id != hosted.id }.count
         return VStack(alignment: .leading, spacing: 10) {
-            // A choice read off the screen says its own question.
-            if provider || !picks { questionText }
-            if picks {
-                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        questionText
-                        reply()
-                    }
-                }
-                .id(hosted.id)
-            } else if canType {
-                reply()
-            }
-            // Without a terminal here: where to answer instead, and what a
-            // limited agent can do.
-            if live == nil || !canType || hosted.agent.status.isLimited {
-                FleetBlockerAction(model: model, hosted: hosted, open: open)
-            }
+            FleetAgentQuestion(
+                model: model, hosted: hosted, question: question, screenLine: screenLine,
+                hasTerminal: live != nil, open: open, reply: reply
+            )
             if others > 0 {
                 Button("\(others) more waiting in this task", action: showDetails)
                     .buttonStyle(.tendGhost)
             }
         }
-    }
-
-    private var questionText: some View {
-        Text(verbatim: question)
-            .font(TendType.section)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
     }
 
     private func terminal(_ pane: TendWatchPane, canType: Bool) -> some View {

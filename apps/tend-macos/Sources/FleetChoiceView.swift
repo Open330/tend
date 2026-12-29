@@ -521,7 +521,7 @@ struct FleetBlockerAction: View {
                 } else {
                     Button("Open Pane") { open(hosted) }
                         .buttonStyle(.tendSecondary)
-                        .help("Use Click to Type to enter interactive mode")
+                        .help("Press Type Here there to answer in its terminal")
                 }
             } else if hosted.pane == nil, hosted.host.local, model.isConnected {
                 Button("Open Agent") { open(hosted) }

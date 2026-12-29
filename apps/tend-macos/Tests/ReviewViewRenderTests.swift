@@ -42,23 +42,35 @@ private func render<V: View>(_ view: V, name: String, scheme: ColorScheme) throw
       {"tool":"Bash","call":"git push origin HEAD","result":null,"is_error":null,"clipped":false,"call_event":"e5","result_event":null}
     ]}
     """.utf8))
+    let agent = try JSONDecoder().decode(TendAgent.self, from: Data(#"{"kind":"claude_code","agent_session_id":"s1","state":"idle"}"#.utf8))
+    let local = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "local")
+    let asker = FleetDecisionRecipient(
+        target: FleetReplyTarget(kind: .sendBack, agent: TendHostedAgent(host: local, agent: agent, pane: nil)),
+        pane: TendWatchPaneIdentity(hostAlias: "local", socket: "default", paneID: "%1"), name: "claude"
+    )
     for scheme in [ColorScheme.light, .dark] {
         let host = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "local")
         let decision = FleetDecision(review: items[0], host: host)
         _ = try render(
-            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true }),
+            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true }),
             name: "request-row", scheme: scheme)
         _ = try render(
-            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true }, initialAnswer: "tests missing", initialMode: .decline),
+            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true }, initialAnswer: "tests missing", initialMode: .decline),
             name: "request-row-returning", scheme: scheme)
         _ = try render(
-            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true },
+            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true },
                               initialAnswer: "", initialMode: .decline),
             name: "request-row-return-no-note", scheme: scheme)
         _ = try render(
-            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true },
+            FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true },
                               initialAnswer: "", initialOption: "Merge"),
             name: "request-row-accept-with-option", scheme: scheme)
+        for (name, reach) in [("send", FleetDecisionReach.ready(asker)), ("record-only", .away("It is working."))] {
+            _ = try render(
+                FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true },
+                                  asker: FleetDecisionAsker(name: "claude", reach: reach), initialAnswer: "", initialOption: "wait for finance"),
+                name: "request-row-choice-\(name)", scheme: scheme)
+        }
         _ = try render(FleetEvidenceList(evidence: evidence), name: "recorded-commands", scheme: scheme)
     }
 }

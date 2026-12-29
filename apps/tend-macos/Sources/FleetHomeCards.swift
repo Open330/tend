@@ -185,7 +185,7 @@ struct FleetWorkCard: View {
                 FleetStageBar(work: work)
             }
             FleetInsetBox {
-                Text(work.headline)
+                Text(FleetScreenQuestions.headline(work))
                     .font(work.lane == .needsYou ? TendType.body.weight(.medium) : TendType.body)
                     .foregroundStyle(work.lane == .needsYou ? TendInk.label(colorScheme) : TendInk.secondary(colorScheme))
                     .lineLimit(work.lane == .needsYou ? 4 : 2)

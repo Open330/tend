@@ -62,7 +62,15 @@ struct FleetReviewView: View {
             feed: feed,
             decisions: decisions(),
             card: decisionCard,
-            reload: { await feed.load(model.client) }
+            reload: { await feed.load(model.client) },
+            openAgent: { id in
+                model.hostedAgent(id: id).map { hosted in
+                    {
+                        dismiss()
+                        open(hosted)
+                    }
+                }
+            }
         )
         let queue = queue
         Group {
@@ -104,6 +112,8 @@ struct FleetReviewView: View {
         HStack(spacing: 12) {
             Text(showsHistory ? "Decided" : "Review")
                 .font(TendType.page)
+                .lineLimit(1)
+                .fixedSize()
             if !showsHistory {
                 Text("\(queue.count)")
                     .font(TendType.section)
@@ -979,10 +989,13 @@ struct FleetReviewRequests: View {
     let decisions: [FleetDecision]
     let card: (FleetDecision, @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard
     let reload: () async -> Void
+    /// Opens the asker of a decision whose outcome is shown.
+    var openAgent: (String) -> (() -> Void)? = { _ in nil }
     @State private var revisionTarget: FleetRevisionTarget?
 
     var body: some View {
         Group {
+            FleetDecisionOutcomes(feed: feed, inset: 20, open: openAgent)
             if !decisions.isEmpty || feed.problem != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {

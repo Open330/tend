@@ -79,7 +79,7 @@ struct TendMenuBarContent: View {
                         }
                         .frame(maxHeight: 280)
                     }
-                    Text("\(model.executionSnapshot.hostedAgents.count) agents · \(model.pipelineRuns.count) work items")
+                    Text(TendMenuBarAgentOrder.footer(agents: model.executionSnapshot.hostedAgents.count, tasks: model.pipelineRuns.count))
                         .font(TendType.detail).foregroundStyle(.secondary)
                 }
                 TendMenuBarTurnLine(model: model, feed: model.homeBoard.decisionFeed) {

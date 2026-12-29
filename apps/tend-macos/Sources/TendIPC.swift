@@ -425,6 +425,9 @@ extension TendAgent {
     /// What it says it needs now (tendd's `current_notice`): an answered
     /// question stays in `lastNotification` while it works on or idles.
     var currentNotice: String? { ["working", "idle", "stopped"].contains(state) ? nil : lastNotification }
+
+    /// `currentNotice` as the person reads it.
+    var shownNotice: String? { currentNotice.map(FleetBoard.noticeWords) }
 }
 
 struct TendAgentWorkload: Decodable, Hashable, Sendable {

@@ -207,11 +207,13 @@ session summarizes each window; selecting a pane opens the working inspector.
 The pane Overview leads with the selected agent's Markdown summary and latest
 response, keeps the other agents in that window in a compact disclosure, and
 moves exact host/session/window/pane identifiers into a Details popover. The
-bottom **Live Pane** starts as a clearly marked read-only screen preview and
+bottom panel, **Its terminal**, starts as a clearly marked read-only screen preview and
 uses an explicit copy action so clicking text cannot switch renderers or alter
-wrapping. **Click to Type** attaches the exact pane in place, swaps the panel to
+wrapping. An agent that waits on you shows its question and choices at the top
+of the Overview, as on Home. **Type Here** attaches the exact pane in place, swaps the panel to
 an interactive Ghostty surface, and focuses it for immediate keyboard input.
-Raw bytes are intentionally not exposed in Live Pane.
+The message box under it is hidden while the agent waits on a choice or a
+permission. Raw bytes are intentionally not exposed there.
 
 **Provider-dialog handoff.** When a task's agent waits on a dialog its provider
 draws in the terminal (first-run setup, sign-in, folder or settings trust, a

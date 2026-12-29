@@ -714,6 +714,7 @@ private struct FleetPaneWorkspace: View {
     @State private var handoffAttachFailed = false
     @State private var module: PaneModule = .overview
     @ObservedObject private var reviewDrafts = ReviewDraftStore.shared // WS-D: Changes tab badge
+    @StateObject private var questions = FleetScreenQuestions()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -727,7 +728,8 @@ private struct FleetPaneWorkspace: View {
                             pane: pane,
                             model: model,
                             compact: false,
-                            openInShell: { openInShell() }
+                            openInShell: { openInShell() },
+                            screenLine: questions.line(for: pane.hosted)
                         )
                     case .collaborate:
                         TendCollaborationView(
@@ -751,11 +753,16 @@ private struct FleetPaneWorkspace: View {
                         attachedSessionID: attachedSessionID,
                         startAttach: attachInPanel,
                         stopAttach: stopPanelAttach,
-                        sessionExited: panelSessionExited
+                        sessionExited: panelSessionExited,
+                        screenLine: questions.line(for: pane.hosted)
                     )
                 }
                 .frame(minHeight: 200, idealHeight: 360)
             }
+        }
+        .task(id: pane.hosted.map(FleetScreenQuestion.key)) {
+            guard let hosted = pane.hosted, FleetScreenQuestion.waits(hosted.agent) else { return }
+            await questions.watch([hosted], client: model.client)
         }
         // A provider-dialog handoff (C9-B) lands here typing: the pane is
         // attached at once, and the terminal takes the keyboard.
@@ -1167,6 +1174,8 @@ struct PanePromptComposer: View {
     let host: TendFleetHostIdentity
     let pane: TendPaneInfo
     let client: TendIPCClient
+    /// Who the words go to; nil for a pane without an agent.
+    let agentName: String?
     @Binding var prompt: String
     @Binding var sending: Bool
     @Binding var feedback: PromptFeedback?
@@ -1195,7 +1204,7 @@ struct PanePromptComposer: View {
     }
 
     private var promptField: some View {
-        TextField("Send a prompt to this agent/pane", text: Binding(
+        TextField(agentName.map { String(localized: "Message \($0)…") } ?? String(localized: "Send a prompt to this pane"), text: Binding(
             get: { prompt },
             set: { prompt = $0; draftRevision = UUID() }
         ), axis: .vertical)
@@ -1255,7 +1264,7 @@ struct WorkPromptComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("Steer this Work")
+            Text("Message everyone on this task")
                 .font(.headline)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {

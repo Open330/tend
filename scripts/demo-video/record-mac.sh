@@ -216,7 +216,7 @@ step explore-sdk
 
 # 5. Steer: send the agent a prompt.
 mark steer
-press "Send a prompt" || fail "the prompt field"
+press "Message " || fail "the prompt field"
 sleep 0.6
 type_slowly "retry with the cached spec and open a PR"
 sleep 0.8

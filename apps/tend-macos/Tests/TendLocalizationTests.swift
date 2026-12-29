@@ -74,8 +74,8 @@ private func hasValue(_ localization: Any?) -> Bool {
             == "2 hosts unreachable: a, b"
     )
     #expect(
-        String(localized: "\(1) agents · \(2) work items", bundle: english, locale: en)
-            == "1 agent · 2 work items"
+        String(localized: "\(1) agents · \(2) tasks", bundle: english, locale: en)
+            == "1 agent · 2 tasks"
     )
 }
 

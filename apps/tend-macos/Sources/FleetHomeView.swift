@@ -135,6 +135,8 @@ struct FleetHomeView: View {
         VStack(spacing: 0) {
             if cardLayout == .focus { focusHeader } else { header }
             Divider()
+            // Said here, not on the card: it has left Your turn by then.
+            FleetDecisionOutcomes(feed: decisionFeed, open: openAgent)
             board
         }
         .background(TendSurfacePalette.workspace(for: colorScheme).ignoresSafeArea())
@@ -481,6 +483,10 @@ struct FleetHomeView: View {
         }
     }
 
+    private func openAgent(_ id: String) -> (() -> Void)? {
+        model.hostedAgent(id: id).map { hosted in { open(hosted) } }
+    }
+
     /// A decision card wired to the feed. `openRevision` is the sheet the
     /// card's host view presents Changes in.
     func decisionCard(_ decision: FleetDecision, autoLoadChanges: Bool = false, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
@@ -753,14 +759,10 @@ struct FleetHomeView: View {
     /// Types `text` into the agent the draft was written for, after checking
     /// that the same session is still at its pane, at the same question.
     private func send(_ text: String, to target: FleetReplyTarget) async throws {
-        guard let hosted = model.hostedAgent(id: target.agentID),
-              let paneID = TendAgentAttentionCenter.paneIdentity(for: hosted),
-              let current = model.executionSnapshot.watchPane(id: paneID),
-              target.matches(current.agent) else {
-            throw TendIPCError.server(String(localized: "The agent moved on. Open its pane to see where it is."))
+        guard let hosted = model.hostedAgent(id: target.agentID) else {
+            throw TendIPCError.server(FleetDecisionDelivery.movedOn)
         }
-        if let blocker = TendNotificationActions.replyBlocker(current) { throw TendIPCError.server(blocker) }
-        try await model.client.sendFleetPrompt(host: current.host, pane: current.pane, text: text)
+        let current = try await model.sendWords(text, to: target)
         // The words went to the agent; tendd records them as the decision.
         let question = current.agent?.awaitingReply?.question
             ?? allWorks.first { ($0.agents + $0.helpers).contains { $0.id == hosted.id } }?.headline
@@ -1595,7 +1597,11 @@ private struct FleetWorkInspector: View {
                 VStack(alignment: .leading, spacing: 18) {
                     if work.lane == .finished {
                         HStack(spacing: 8) {
-                            Label("Finished", systemImage: "checkmark.circle")
+                            if decidesFirst {
+                                Label("Finished · waiting for your decision", systemImage: "checkmark.circle")
+                            } else {
+                                Label("Finished", systemImage: "checkmark.circle")
+                            }
                             if isReviewed { Label("Reviewed", systemImage: "checkmark.seal") }
                         }
                         .font(TendType.meta)
@@ -1656,7 +1662,7 @@ private struct FleetWorkInspector: View {
             Text(laneTitle)
                 .font(TendType.label.weight(.semibold))
                 .foregroundStyle(tint)
-            Text(finishedSilently ? String(localized: "Its turn ended without a message.") : work.headline)
+            Text(finishedSilently ? String(localized: "Its turn ended without a message.") : FleetScreenQuestions.headline(work))
                 .font(TendType.body.weight(work.lane == .needsYou ? .semibold : .regular))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)

@@ -245,18 +245,36 @@ struct ResultChangesView: View {
     let host: TendFleetHostIdentity
     let model: AppModel
     let autoLoad: Bool
+    /// The result asks for a choice: having nothing to review is no news.
+    let hasOptions: Bool
     @ObservedObject private var entry: ReviewEvidenceEntry
     @State private var open = false
 
-    init(reviewID: String, host: TendFleetHostIdentity, model: AppModel, autoLoad: Bool) {
+    init(reviewID: String, host: TendFleetHostIdentity, model: AppModel, autoLoad: Bool, hasOptions: Bool = false) {
         self.reviewID = reviewID
         self.host = host
         self.model = model
         self.autoLoad = autoLoad
+        self.hasOptions = hasOptions
         _entry = ObservedObject(wrappedValue: ReviewEvidenceStore.shared.entry(reviewID: reviewID, host: host.alias))
     }
 
+    /// Nothing to review under a choice, unless the person asked to see it.
+    static func saysNothing(_ evidence: TendReviewEvidence, hasOptions: Bool, asked: Bool) -> Bool {
+        guard hasOptions, !asked else { return false }
+        return evidence.hasNoPatch || (evidence.isAvailable && evidence.summary.files == 0 && evidence.privatePathsOmitted == 0)
+    }
+
+    private var isHidden: Bool {
+        guard ReviewEvidenceStore.readable(host), case .loaded(let evidence)? = entry.phase else { return false }
+        return Self.saysNothing(evidence, hasOptions: hasOptions, asked: open)
+    }
+
     var body: some View {
+        if !isHidden { changes }
+    }
+
+    private var changes: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !ReviewEvidenceStore.readable(host) {
                 line(String(localized: "\(host.alias) is registered in observe mode; its changes are read only under control."))
@@ -279,7 +297,7 @@ struct ResultChangesView: View {
                     if evidence.isAvailable {
                         available(evidence)
                     } else if evidence.hasNoPatch {
-                        line(String(localized: "No verified patch is available.") + " " + evidence.unavailableText)
+                        line(String(localized: "No verified patch is available."))
                     } else if entry.retryable {
                         retryRow(evidence.unavailableText)
                     } else {

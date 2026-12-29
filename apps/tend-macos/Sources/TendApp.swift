@@ -141,7 +141,7 @@ enum TendTerminalKeybindings {
 
 /// How every Ghostty surface draws text. The read-only pane preview
 /// (`TerminalPreviewFont`, `PaneCaptureView`) uses the same size, padding,
-/// and palette, so switching a Live Pane from preview to Click to Type keeps
+/// and palette, so switching a Live Pane from preview to Type Here keeps
 /// each line where it was.
 enum TendTerminalAppearance {
     /// Body text size. Ghostty's own default, stated so the preview can

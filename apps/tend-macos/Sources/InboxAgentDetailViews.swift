@@ -17,10 +17,12 @@ struct InboxAgentRequestCard: View {
     /// The most specific text about what the agent is waiting on: its last
     /// notification (the input request itself), then the reply it stopped at,
     /// then its recap.
-    private var waitingText: String? { Self.waitingText(participant.agent) }
+    private var waitingText: String? {
+        FleetScreenQuestions.known(participant) ?? Self.waitingText(participant.agent)
+    }
 
     static func waitingText(_ agent: TendAgent) -> String? {
-        nonEmpty(agent.currentNotice) ?? nonEmpty(agent.lastResponse) ?? nonEmpty(agent.recap)
+        nonEmpty(agent.shownNotice) ?? nonEmpty(agent.lastResponse) ?? nonEmpty(agent.recap)
     }
 
     /// `workspace › work` for the agent's Work, from its group or its pane.

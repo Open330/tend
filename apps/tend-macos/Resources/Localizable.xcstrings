@@ -1,6 +1,266 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ can't take this now. Tend only records that you returned it." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금은 %@에게 보낼 수 없습니다. 수정 요청은 Tend에 기록만 됩니다."
+          }
+        }
+      }
+    },
+    "%@ can't take this now. Tend only records your choice." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금은 %@에게 보낼 수 없습니다. 고른 답은 Tend에 기록만 됩니다."
+          }
+        }
+      }
+    },
+    "%@ gets this as its next instruction." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에게 다음 지시로 전달됩니다."
+          }
+        }
+      }
+    },
+    "%@ gets your choice as its next instruction. Tend itself merges nothing." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고른 답이 %@에게 다음 지시로 전달됩니다. Tend가 직접 병합하지는 않습니다."
+          }
+        }
+      }
+    },
+    "%@ is not a git repository" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 폴더는 git 저장소가 아닙니다"
+          }
+        }
+      }
+    },
+    "Agents working in the same task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "같은 작업을 하는 에이전트"
+          }
+        }
+      }
+    },
+    "Asks for permission" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "권한을 요청합니다"
+          }
+        }
+      }
+    },
+    "Asks for permission: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "권한을 요청합니다: %@"
+          }
+        }
+      }
+    },
+    "Asks you to choose" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택을 기다립니다"
+          }
+        }
+      }
+    },
+    "Finished · waiting for your decision" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "완료 · 결정을 기다리는 중"
+          }
+        }
+      }
+    },
+    "It has no terminal Tend can type in." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend가 입력할 수 있는 터미널이 없습니다."
+          }
+        }
+      }
+    },
+    "It is not at its prompt." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금은 입력을 받을 수 있는 상태가 아닙니다."
+          }
+        }
+      }
+    },
+    "It is working." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 중입니다."
+          }
+        }
+      }
+    },
+    "It waits on a choice or a permission of its own." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 선택이나 권한 승인을 기다리고 있습니다."
+          }
+        }
+      }
+    },
+    "Message %@…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에게 메시지 보내기…"
+          }
+        }
+      }
+    },
+    "Message everyone on this task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업의 모든 에이전트에게 메시지 보내기"
+          }
+        }
+      }
+    },
+    "Press Type Here there to answer in its terminal" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "페인에서 여기에 입력을 누르면 터미널에서 바로 답할 수 있습니다"
+          }
+        }
+      }
+    },
+    "Press Type Here to type in this terminal" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "여기에 입력을 누르면 이 터미널에 입력할 수 있습니다"
+          }
+        }
+      }
+    },
+    "Recorded and sent to %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기록하고 %@에게 보냈습니다."
+          }
+        }
+      }
+    },
+    "Recorded, but not sent to %@: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기록했지만 %1$@에게 보내지 못했습니다: %2$@"
+          }
+        }
+      }
+    },
+    "Send a prompt to this pane" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 페인에 프롬프트 보내기"
+          }
+        }
+      }
+    },
+    "Tend can't see it running." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "실행 중인 에이전트를 찾을 수 없습니다."
+          }
+        }
+      }
+    },
+    "The agent" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트"
+          }
+        }
+      }
+    },
+    "This may close the task." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업이 닫힐 수 있습니다."
+          }
+        }
+      }
+    },
+    "You already decided this." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이미 결정한 항목입니다."
+          }
+        }
+      }
+    },
+    "Your choice: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고른 답: %@"
+          }
+        }
+      }
+    },
     "%lld need an account" : {
       "localizations" : {
         "ko" : {
@@ -87,16 +347,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "고르지 않고 수락"
-          }
-        }
-      }
-    },
-    "Tend records your choice. Accepting may close this task. It does not merge or publish changes." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "고른 답은 Tend에 기록됩니다. 수락하면 이 작업이 닫힐 수 있습니다. 변경을 병합하거나 공개하지는 않습니다."
           }
         }
       }
@@ -2041,16 +2291,6 @@
         }
       }
     },
-    "Observed task" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "감지된 작업"
-          }
-        }
-      }
-    },
     "Older (%lld)" : {
       "localizations" : {
         "ko" : {
@@ -3773,12 +4013,12 @@
         }
       }
     },
-    "%lld agents · %lld work items" : {
+    "%lld agents · %lld tasks" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%#@agents@ · %#@items@"
+            "value" : "%#@agents@ · %#@tasks@"
           },
           "substitutions" : {
             "agents" : {
@@ -3801,7 +4041,7 @@
                 }
               }
             },
-            "items" : {
+            "tasks" : {
               "argNum" : 2,
               "formatSpecifier" : "lld",
               "variations" : {
@@ -3809,13 +4049,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg work item"
+                      "value" : "%arg task"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg work items"
+                      "value" : "%arg tasks"
                     }
                   }
                 }
@@ -3826,7 +4066,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "에이전트 %1$lld개 · Work 항목 %2$lld개"
+            "value" : "에이전트 %1$lld개 · 작업 %2$lld개"
           }
         }
       }
@@ -5713,16 +5953,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "먼저 에이전트 CLI를 설치하세요."
-          }
-        }
-      }
-    },
-    "Its folder is not a git repository" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "작업 폴더가 git 저장소가 아닙니다"
           }
         }
       }
@@ -9235,16 +9465,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "클릭하면 닫힙니다"
-          }
-        }
-      }
-    },
-    "Click to Type" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "클릭해서 입력"
           }
         }
       }
@@ -18910,16 +19130,6 @@
         }
       }
     },
-    "Send a prompt to this agent/pane" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 에이전트/페인에 프롬프트 보내기"
-          }
-        }
-      }
-    },
     "Send context and judge (billed)" : {
       "localizations" : {
         "ko" : {
@@ -19860,16 +20070,6 @@
         }
       }
     },
-    "Steer this Work" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 Work 방향 잡기"
-          }
-        }
-      }
-    },
     "Step %lld of %lld" : {
       "localizations" : {
         "en" : {
@@ -19932,16 +20132,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "여전히 입력 대기 중"
-          }
-        }
-      }
-    },
-    "Stop" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "중지"
           }
         }
       }
@@ -21915,16 +22105,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Claude Code 또는 Codex 로그인을 사용하거나, 선택적으로 API 키를 macOS 로그인 키체인에 저장하세요."
-          }
-        }
-      }
-    },
-    "Use Click to Type to enter interactive mode" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "클릭해서 입력을 누르면 입력 모드로 전환됩니다"
           }
         }
       }
@@ -28411,16 +28591,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "보내는 중…"
-          }
-        }
-      }
-    },
-    "Accept with: %@" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "다음으로 수락: %@"
           }
         }
       }

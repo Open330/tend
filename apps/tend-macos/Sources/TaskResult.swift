@@ -609,7 +609,7 @@ struct TaskResultSection: View {
         case .noPath: String(localized: "No working directory recorded for this task")
         case .remote(let alias): String(localized: "Runs on \(alias); changes are read from this Mac's checkouts")
         case .gitMissing: String(localized: "git was not found")
-        case .notRepository: String(localized: "Its folder is not a git repository")
+        case .notRepository(let path): String(localized: "\((path as NSString).abbreviatingWithTildeInPath) is not a git repository")
         case .error(let message): message
         }
     }
@@ -701,11 +701,12 @@ extension FleetDecisionFeed {
             failure: failures[decision.id],
             openRevision: openRevision,
             answer: { [self] text in await answer(decision, text: text, model: model) },
-            decide: { [self] disposition, note in
-                let decided = await decide(decision, disposition, note: note, model: model)
-                if decided, disposition == .accepted || disposition == .acceptIncomplete { accepted?() }
+            decide: { [self] choice in
+                let decided = await decide(decision, choice, model: model)
+                if decided, choice.disposition == .accepted || choice.disposition == .acceptIncomplete { accepted?() }
                 return decided
             },
+            asker: decision.isHumanRequest || decision.decidedElsewhere ? nil : model.decisionAsker(decision),
             openAsker: openAsker,
             decline: decision.isHumanRequest ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
             dashboard: dashboard,

@@ -610,7 +610,7 @@ private struct CommandCenterAttentionList: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    if let activity = agentActivity(hosted.agent) {
+                    if let activity = agentActivity(hosted) {
                         Text(activity)
                             .font(TendType.detail)
                             .foregroundStyle(.secondary)
