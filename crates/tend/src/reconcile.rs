@@ -156,6 +156,7 @@ fn pane_scan(
                             pane_id: pane.pane_id.clone(),
                             endpoint: key.endpoint.clone(),
                             foreground: pane.current_command.clone(),
+                            dead: pane.dead,
                             agent_process: identity.map(|i| i.agent).or_else(|| {
                                 workloads
                                     .get(&pane.pane_id)
@@ -1167,10 +1168,18 @@ impl<L: LivenessSource> Reconciler<L> {
                 .iter()
                 .map(|pane| (pane.pane_id.clone(), pane.current_command.clone()))
                 .collect();
+            // Panes the multiplexer reports dead: their process exited and
+            // only `remain-on-exit` keeps them on screen. Unknown is not dead.
+            let dead: Vec<(String, Option<String>)> = union_panes
+                .iter()
+                .filter(|pane| pane.dead == Some(true))
+                .map(|pane| (pane.pane_id.clone(), pane.socket.clone()))
+                .collect();
             self.store
                 .stop_rows_without_agent_process(
                     &workloads,
                     &foreground,
+                    &dead,
                     &complete_kinds,
                     AGENTLESS_PANE_IDLE,
                 )
@@ -1757,6 +1766,7 @@ mod tests {
 
     fn pane(id: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,
@@ -2109,6 +2119,52 @@ mod tests {
         r.reconcile_once().await;
         assert_ne!(store.by_session("alive").await.unwrap().workload, workload);
         assert_ne!(store.subject_observations().scan().unwrap().at, t0);
+    }
+
+    /// A pane `remain-on-exit` kept after its agent quit is listed, so its
+    /// row is not reaped as a closed pane; the multiplexer reports it dead,
+    /// and that stops the row like any pane whose agent exited. The pane
+    /// stays listed. A pane whose `pane_dead` is unknown or `0` with the same
+    /// launcher in the foreground is left alone.
+    #[tokio::test]
+    async fn reconcile_once_stops_rows_on_dead_panes_and_keeps_them_listed() {
+        let store = Store::shared();
+        let old = OffsetDateTime::now_utc() - time::Duration::hours(3);
+        store.apply(&started("quit", "%5", old)).await;
+        store.apply(&started("unknown", "%6", old)).await;
+        store.apply(&started("alive", "%7", old)).await;
+        let with = |id: &str, dead| {
+            let mut p = pane(id);
+            p.current_command = "env".into();
+            p.dead = dead;
+            p
+        };
+        let live = FakeLiveness::new(vec![
+            with("%5", Some(true)),
+            with("%6", None),
+            with("%7", Some(false)),
+        ]);
+        let mut r = Reconciler::new(store.clone(), live, Duration::from_millis(10));
+        r.process_source = || Some(process_tree::ProcessSource::default());
+        let report = r.reconcile_once().await;
+        assert_eq!(report.stale_panes_reaped, 0);
+        let state = |sid: &'static str| {
+            let store = store.clone();
+            async move { store.by_session(sid).await.unwrap().state }
+        };
+        assert_eq!(state("quit").await, AgentState::Stopped);
+        assert_ne!(state("unknown").await, AgentState::Stopped);
+        assert_ne!(state("alive").await, AgentState::Stopped);
+        let scan = store.subject_observations().scan().unwrap();
+        let dead: Vec<_> = scan.hosts[0]
+            .panes
+            .iter()
+            .map(|p| (p.pane_id.as_str(), p.dead))
+            .collect();
+        assert_eq!(
+            dead,
+            [("%5", Some(true)), ("%6", None), ("%7", Some(false))]
+        );
     }
 
     /// One timed-out tmux scan under load used to stop every tmux row idle

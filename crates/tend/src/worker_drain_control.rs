@@ -132,7 +132,7 @@ pub(super) async fn stop(
                 Some(false) => {}
                 None => return None,
             }
-            handle.block_on(async {
+            let observed = handle.block_on(async {
                 let fresh = collaboration_participants(
                     &guarded_store,
                     &guarded_backends,
@@ -141,17 +141,23 @@ pub(super) async fn stop(
                     None,
                 )
                 .await;
+                let pane = collaboration::unique_pane(
+                    &guarded_token.target.pane,
+                    guarded_token.target.socket.as_deref(),
+                    &fresh.panes,
+                )?;
+                // The multiplexer reports the pane dead: its process exited
+                // and only `remain-on-exit` keeps it. Asked before the worker
+                // checks, which lose the participant once its agent is gone.
+                if pane.dead == Some(true) {
+                    return Some(true);
+                }
                 if !guarded_collaboration
                     .worker_drain_stop_safe(&guarded_token, &fresh.participants, &fresh.agents)
                     .await
                 {
                     return None;
                 }
-                let pane = collaboration::unique_pane(
-                    &guarded_token.target.pane,
-                    guarded_token.target.socket.as_deref(),
-                    &fresh.panes,
-                )?;
                 if collaboration::ProcessFence::observe(pane, guarded_token.target.agent_kind)
                     .as_ref()
                     != Some(&guarded_token.process_fence)
@@ -163,7 +169,15 @@ pub(super) async fn stop(
                     return None;
                 }
                 Some(false)
-            })
+            });
+            // The agent can exit between the process check above and the
+            // worker checks, which then fail to find it. A failed check whose
+            // fenced process is gone by now saw that exit, not an unobservable
+            // worker.
+            match observed {
+                None if guarded_token.process_fence.definitely_exited() => Some(true),
+                observed => observed,
+            }
         };
         let stop_token = token.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -278,9 +292,6 @@ pub(super) async fn settle_row(
     backends: &[SharedBackend],
     token: &WorkerDrainToken,
 ) {
-    if !token.process_fence.definitely_exited() {
-        return;
-    }
     let rows = store.snapshot().await;
     let Some(row) = rows.iter().find(|a| {
         a.session_id == token.target.session_id
@@ -295,10 +306,19 @@ pub(super) async fn settle_row(
     };
     let listed = backend.clone();
     let target = token.target.clone();
+    let fence = token.process_fence.clone();
+    // Ended either way the multiplexer or the process table can prove it:
+    // a pane reported dead, or the fenced process gone and nothing else
+    // agent-like left in the pane.
     let empty = tokio::task::spawn_blocking(move || {
         let panes = listed.list_panes();
-        collaboration::unique_pane(&target.pane, target.socket.as_deref(), &panes)
-            .is_some_and(|p| crate::pane_process::pane_has_agent_process(p.pane_pid) == Some(false))
+        collaboration::unique_pane(&target.pane, target.socket.as_deref(), &panes).is_some_and(
+            |p| {
+                p.dead == Some(true)
+                    || (fence.definitely_exited()
+                        && crate::pane_process::pane_has_agent_process(p.pane_pid) == Some(false))
+            },
+        )
     })
     .await
     .unwrap_or(false);
@@ -330,6 +350,12 @@ mod tests {
         typed: Mutex<Vec<String>>,
         local: Mutex<Option<String>>,
         on_capture: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// `Some(dead)`: Enter does not end the agent at once; it ends on the
+        /// next pane listing, after the stop guard read it as running, and
+        /// the pane is then reported `dead` (`remain-on-exit`) or not.
+        quit_exits_late: Mutex<Option<bool>>,
+        armed: Mutex<Option<bool>>,
+        dead: Mutex<bool>,
     }
     impl Drop for FakePane {
         fn drop(&mut self) {
@@ -343,7 +369,13 @@ mod tests {
             HostKind::Tmux
         }
         fn list_panes(&self) -> Vec<PaneInfo> {
-            vec![serde_json::from_value(serde_json::json!({"pane_id":"%2","session":"main","window_id":"@1","window_index":"0","pane_index":"1","tty":"","current_command":"codex","title":"","pane_pid":self.child.lock().unwrap().id(),"socket":"default","agent_program":"codex"})).unwrap()]
+            if let Some(dead) = self.armed.lock().unwrap().take() {
+                let mut child = self.child.lock().unwrap();
+                child.kill().unwrap();
+                child.wait().unwrap();
+                *self.dead.lock().unwrap() = dead;
+            }
+            vec![serde_json::from_value(serde_json::json!({"pane_id":"%2","session":"main","window_id":"@1","window_index":"0","pane_index":"1","tty":"","current_command":"codex","title":"","pane_pid":self.child.lock().unwrap().id(),"socket":"default","agent_program":"codex","dead":*self.dead.lock().unwrap()})).unwrap()]
         }
         fn resolve_pane(&self, _: &str) -> Option<PaneInfo> {
             self.list_panes().pop()
@@ -390,6 +422,10 @@ mod tests {
         fn send_text_on(&self, s: Option<&str>, _: &str, t: &str) -> bool {
             assert_eq!(s, Some("default"));
             self.typed.lock().unwrap().push(t.into());
+            if let Some(dead) = *self.quit_exits_late.lock().unwrap() {
+                *self.armed.lock().unwrap() = Some(dead);
+                return true;
+            }
             let mut child = self.child.lock().unwrap();
             child.kill().unwrap();
             child.wait().unwrap();
@@ -414,6 +450,9 @@ mod tests {
             typed: Mutex::new(Vec::new()),
             local: Mutex::new(Some("off".into())),
             on_capture: Mutex::new(None),
+            quit_exits_late: Mutex::new(None),
+            armed: Mutex::new(None),
+            dead: Mutex::new(false),
         });
         let pane = backend.list_panes().pop().unwrap();
         for _ in 0..300 {
@@ -510,6 +549,32 @@ mod tests {
             Outcome::Exited
         );
         assert_eq!(b.typed.lock().unwrap().len(), 2);
+    }
+
+    /// The agent quits while the stop guard is between its process check
+    /// and its worker checks, which then no longer find the worker. That is
+    /// the exit, not "can no longer be observed", whether or not
+    /// `remain-on-exit` keeps the pane (dead) on screen, and the row is
+    /// settled rather than left idle on a pane nothing runs in.
+    #[tokio::test]
+    async fn worker_drain_an_exit_during_the_guard_is_an_exit_and_settles_the_row() {
+        for dead in [false, true] {
+            let (store, c, b, t) = setup("› ").await;
+            *b.quit_exits_late.lock().unwrap() = Some(dead);
+            let result = stop(
+                store.clone(),
+                c,
+                vec![b.clone()],
+                t,
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Exited, "dead pane: {dead}");
+            assert_eq!(*b.typed.lock().unwrap(), ["/quit", "\r"]);
+            assert_eq!(*b.dead.lock().unwrap(), dead);
+            assert_eq!(store.snapshot().await[0].state, AgentState::Stopped);
+        }
     }
 
     #[tokio::test]

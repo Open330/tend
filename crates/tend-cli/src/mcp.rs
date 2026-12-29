@@ -8315,6 +8315,7 @@ mod tests {
 
     fn registration_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,

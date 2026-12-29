@@ -4926,6 +4926,7 @@ pub(crate) mod tests {
                 observed_at: OffsetDateTime::now_utc(),
                 agents: Vec::new(),
                 panes: vec![PaneInfo {
+                    dead: None,
                     server_started_at: None,
                     session_group: None,
                     agent_program: None,

@@ -939,6 +939,7 @@ mod tests {
 
     fn work_pane(id: &str, window: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,
