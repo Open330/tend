@@ -23,8 +23,115 @@ use crate::event::{
 };
 use crate::screen::SCREEN_QUESTION;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
+
+/// (Claude event name in settings.json, hook flag passed to tend)
+pub const HOOK_EVENTS: &[(&str, &str)] = &[
+    ("SessionStart", "session_start"),
+    ("UserPromptSubmit", "user_prompt_submit"),
+    ("PreToolUse", "pre_tool_use"),
+    ("PostToolUse", "post_tool_use"),
+    ("Notification", "notification"),
+    // Notify only (C7-C): the dialog reaches Your turn as it opens, and
+    // `Notification` stays as the fallback for a Claude without this event.
+    ("PermissionRequest", "permission_notice"),
+    ("Stop", "stop"),
+    ("SessionEnd", "session_end"),
+];
+
+/// What every hook command of ours starts with.
+pub const HOOK_CMD_PREFIX: &str = "tend hook claude";
+
+/// The settings entry that reports `flag` to tend. The notify-only
+/// `PermissionRequest` carries a Claude-side timeout (seconds): it returns
+/// at once, and Claude's dialog must never wait on a slow daemon for longer.
+#[must_use]
+pub fn hook_entry(flag: &str) -> serde_json::Value {
+    let mut hook = serde_json::json!({
+        "type": "command",
+        "command": format!("{HOOK_CMD_PREFIX} --event {flag}"),
+    });
+    if flag == "permission_notice" {
+        hook["timeout"] = serde_json::json!(5);
+    }
+    serde_json::json!({ "hooks": [hook] })
+}
+
+/// Settings for one session that carry only tend's hooks (`claude
+/// --settings FILE`), for a Claude whose own settings do not have them.
+/// Claude runs a command named by both once.
+#[must_use]
+pub fn session_hook_settings() -> serde_json::Value {
+    let hooks: serde_json::Map<String, serde_json::Value> = HOOK_EVENTS
+        .iter()
+        .map(|(event, flag)| ((*event).to_owned(), serde_json::json!([hook_entry(flag)])))
+        .collect();
+    serde_json::json!({ "hooks": hooks })
+}
+
+/// Holds a managed task's permission dialog until its card is answered.
+#[must_use]
+pub fn permission_card_hook() -> serde_json::Value {
+    serde_json::json!({"hooks": [{
+        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
+    }]})
+}
+
+const SESSION_HOOKS: &str = "claude-session-hooks.json";
+const TASK_HOOKS: &str = "claude-task-hooks.json";
+
+/// Write the settings file such sessions share, only when it differs.
+/// `cards`: with the hook of a managed task's permission card.
+///
+/// # Errors
+/// The directory or the file cannot be written.
+pub fn write_session_hooks(directory: &Path, cards: bool) -> std::io::Result<PathBuf> {
+    let mut settings = session_hook_settings();
+    if cards {
+        if let Some(hooks) = settings["hooks"]["PermissionRequest"].as_array_mut() {
+            hooks.push(permission_card_hook());
+        }
+    }
+    let path = directory.join(if cards { TASK_HOOKS } else { SESSION_HOOKS });
+    let mut text = serde_json::to_string_pretty(&settings)?;
+    text.push('\n');
+    if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(directory)?;
+    // Renamed into place: a Claude starting now never reads half of it.
+    let partial = directory.join(format!(".claude-hooks.{}", uuid::Uuid::new_v4()));
+    if let Err(error) =
+        std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &path))
+    {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Before a session is started again with the arguments it had: write the
+/// file of ours they name if it is gone, as Claude does not start without
+/// it. A path of the person's own is left alone.
+pub fn restore_session_hooks(argv: &[String]) {
+    if let Some(root) = crate::paths::data_dir() {
+        restore_session_hooks_in(&root.join("tend"), argv);
+    }
+}
+
+fn restore_session_hooks_in(directory: &Path, argv: &[String]) {
+    for pair in argv.windows(2).filter(|pair| pair[0] == "--settings") {
+        for (name, cards) in [(SESSION_HOOKS, false), (TASK_HOOKS, true)] {
+            let path = directory.join(name);
+            if Path::new(&pair[1]) == path && !path.exists() {
+                if let Err(error) = write_session_hooks(directory, cards) {
+                    tracing::warn!(%error, "cannot write a session's hooks again");
+                }
+            }
+        }
+    }
+}
 
 /// Key hints of a running turn or an open dialog.
 const NOT_IDLE_HINTS: &[&str] = &[
@@ -1030,6 +1137,21 @@ mod tests {
                 other => panic!("expected NotificationFired, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_missing_file_of_ours_is_written_again_before_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session_hooks(dir.path(), true).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("--event permission_request"));
+        std::fs::remove_file(&path).unwrap();
+        let argv = |value: &str| ["claude".to_owned(), "--settings".into(), value.into()];
+        restore_session_hooks_in(dir.path(), &argv("/mine.json"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        restore_session_hooks_in(dir.path(), &argv(&path.to_string_lossy()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
