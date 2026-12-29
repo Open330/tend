@@ -56,7 +56,7 @@ struct DesignCaptureTests {
             try await settings(model, scheme: scheme)
             // The popover lists the agents the menu bar controller picked.
             let menuBar = TendMenuBarState()
-            menuBar.agents = model.executionSnapshot.hostedAgents.prefix(8).map { TendMenuBarAgent(hosted: $0, unread: false) }
+            menuBar.agents = TendMenuBarAgentOrder.popoverAgents([], hosted: model.executionSnapshot.hostedAgents, unread: [])
             try await capture(TendMenuBarContent(
                 model: model, state: menuBar, attention: model.attention,
                 dismiss: {}, select: { _ in }, selectScope: { _ in }
@@ -89,7 +89,7 @@ struct DesignCaptureTests {
     private func workbench(_ model: AppModel, scheme: ColorScheme) async throws {
         let window = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: CGSize(width: 1440, height: 900))
         defer { window.close() }
-        for (layout, name) in [(FleetCardLayout.emphasis, "home"), (.compact, "home-compact")] {
+        for (layout, name) in [(FleetCardLayout.focus, "home"), (.emphasis, "home-board"), (.compact, "home-compact")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             model.select(.workBoard)
             try await window.settle(seconds: 2)
@@ -120,7 +120,7 @@ struct DesignCaptureTests {
         // Home at the window's minimum size, both layouts.
         let narrow = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: Self.minimumWindow)
         defer { narrow.close() }
-        for (layout, name) in [(FleetCardLayout.emphasis, "home-narrow"), (.compact, "home-compact-narrow")] {
+        for (layout, name) in [(FleetCardLayout.focus, "home-narrow"), (.emphasis, "home-board-narrow"), (.compact, "home-compact-narrow")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             try await narrow.settle(seconds: 2)
             try write(narrow.image(), text: narrow.text(), name: name, scheme: scheme)

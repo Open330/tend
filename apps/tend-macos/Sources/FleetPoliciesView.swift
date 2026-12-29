@@ -42,6 +42,27 @@ struct FleetAutomationButton: View {
     }
 }
 
+/// The same popover opened from a menu, which has no button to hang it on.
+struct FleetAutomationAnchor: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var store: AutomationStore = .shared
+    @Binding var isPresented: Bool
+    let addApproval: () -> Void
+
+    var body: some View {
+        Color.clear
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                FleetAutomationPopover(model: model, store: store, addApproval: {
+                    isPresented = false
+                    addApproval()
+                })
+            }
+            .task(id: model.isConnected) {
+                if model.isConnected { await store.reload(model: model) }
+            }
+    }
+}
+
 private struct FleetAutomationPopover: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: AutomationStore
