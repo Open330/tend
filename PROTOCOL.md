@@ -142,6 +142,21 @@ Between the relay and its own daemon, the local IPC capability
   missing capability or `decision_queues_split` causes this fallback. A timeout,
   disconnect, refusal or invalid reply is every read's error and is not retried.
 
+A relay advertising `fleet_decision_events_v1` signals every stored mailbox or
+review change on its host with a `keepalive` frame that has a
+`mailbox_revision`; changes close together may share one. The value is opaque: it says the decision queue may have changed, not what changed.
+
+- **Claim.** The relay adds the capability to its `hello` only after its daemon
+  accepted [`decision_subscribe`](#decision_subscribe), and it holds for that
+  connection only. If the stream drops, the relay sends `resync_required`; the
+  controller must reconnect and read the new `hello`.
+- **Compatibility.** Over a daemon without `decision_subscribe_v1`, or one that
+  refuses the stream, the relay uses `collaboration_subscribe` and does not
+  advertise the capability. Reviews then carry no signal of their own.
+- **Reuse.** The signal lets a controller reuse some queue pages for longer; see
+  [`docs/FLEET.md`](docs/FLEET.md#health-and-consistency). It does not cover
+  changes that are not stored, such as a question becoming unanswerable.
+
 The controller itself is always represented as host `local`. Its snapshot and
 commands use the same `FleetSnapshot`/`FleetOperation` schema and exact pane
 keys, but tendd executes them against its in-process Store/backends without an
@@ -318,6 +333,26 @@ poll for reconciliation.
 ```json
 { "host": "dev", "state": "online", "revision": 42 }
 ```
+
+#### `decision_subscribe`
+
+Long-lived invalidation stream over the mailbox and review items, advertised by
+`decision_subscribe_v1`. The server acknowledges with `ok`, then writes one line
+per signal. Empty lines are keepalives, every 15 seconds.
+
+```json
+{ "protocol": 6, "kind": "decision_subscribe" }
+{ "ok": true }
+{ "revision": 1 }
+```
+
+`revision` counts up from 1 on each connection. It carries no content, is not a
+store revision and cannot be compared across connections; signals close together
+may arrive as one. Read the queue after the `ok` and again after an update: a
+change is either in that first read or signalled later. After a disconnect,
+subscribe and read again, since missed signals are not replayed. An older daemon
+refuses the request, so check the capability first and fall back to
+`collaboration_subscribe`, which does not signal review changes.
 
 #### `fleet_command`
 
@@ -597,6 +632,7 @@ Capability tags currently advertised:
 | `restart`        | server accepts `restart` and can re-exec itself in place. |
 | `daemon_boot_id_v1` | `hello` carries `boot_id`, a random per-process daemon identity. |
 | `decision_queue_batch_v1` | server accepts `decision_queues`: two or three filters' queue reads in one request (see [Transport](#transport)). |
+| `decision_subscribe_v1` | server accepts [`decision_subscribe`](#decision_subscribe): one content-free stream of mailbox and review changes. |
 
 #### v1-compat downgrade
 
