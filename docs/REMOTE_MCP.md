@@ -318,7 +318,7 @@ to the first instruction.
 - Without `work`, a duplicate within 60 seconds from this device to a
   different session in the same folder on the same host returns 409 while
   the first instruction is outstanding. Matching instructions have identical
-  text or both start with the same single issue key (such as `CAL-123`).
+  text or both start with the same single issue key (such as `ABC-123`).
   For independent tasks use separate
   work UUIDs. Independent hubs and direct terminal input are outside this check.
 - Supported terminal prompt hooks give the later agent an advisory when another

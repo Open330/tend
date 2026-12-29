@@ -2389,16 +2389,16 @@ async fn work_issue_prefix_deduplicates_reworded_commands_but_not_mentions() {
     ]))
     .await;
     assert_eq!(
-        rig.send(&key(), "s1", "CAL-123 작업 진행").await.0,
+        rig.send(&key(), "s1", "ABC-123 작업 진행").await.0,
         StatusCode::OK
     );
     assert_eq!(
-        rig.send(&key(), "s2", "CAL-123 다시 수정해주세요").await.0,
+        rig.send(&key(), "s2", "ABC-123 다시 수정해주세요").await.0,
         StatusCode::CONFLICT
     );
     assert_eq!(rig.attempts(), 1);
     assert_eq!(
-        rig.send(&key(), "s2", "compare CAL-123 and CAL-456")
+        rig.send(&key(), "s2", "compare ABC-123 and ABC-456")
             .await
             .0,
         StatusCode::OK

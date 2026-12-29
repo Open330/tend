@@ -4756,16 +4756,16 @@ mod tests {
     fn parallel_prompt_requires_an_earlier_live_human_prompt_in_this_checkout() {
         let now = datetime!(2026-12-29 12:00:00 UTC);
         let mut a = stored_agent("a", AgentKind::ClaudeCode, AgentState::Working, None);
-        a.last_prompt = Some("CAL-123 수정".into());
+        a.last_prompt = Some("ABC-123 수정".into());
         a.cwd = Some("/project".into());
         a.last_prompt_at = Some(now);
         a.last_prompt_origin = Some(PromptOrigin::Unknown);
         let mut b = a.clone();
         b.session_id = "b".into();
-        b.last_prompt = Some("다시 CAL-123 확인".into());
+        b.last_prompt = Some("다시 ABC-123 확인".into());
         assert!(parallel_work(&b, &a, now));
         assert!(!parallel_work(&a, &b, now));
-        b.last_prompt = Some("CAL-123 CAL-456".into());
+        b.last_prompt = Some("ABC-123 ABC-456".into());
         assert!(!parallel_work(&b, &a, now));
         a.last_prompt = Some("fix this particular test failure".into());
         b.last_prompt = a.last_prompt.clone();

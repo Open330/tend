@@ -147,8 +147,8 @@ async fn parallel_prompt_over_ipc_is_an_anonymous_hint_for_only_the_later_turn()
     let store = Store::shared();
     let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
     for (pane, session, prompt) in [
-        ("%1", "earlier", "CAL-123 investigate private data"),
-        ("%2", "later", "CAL-123 fix it"),
+        ("%1", "earlier", "ABC-123 investigate private data"),
+        ("%2", "later", "ABC-123 fix it"),
     ] {
         add_collaboration_agent(&store, pane, session, AgentKind::Codex).await;
         store
