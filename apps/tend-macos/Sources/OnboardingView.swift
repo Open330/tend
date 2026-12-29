@@ -172,7 +172,9 @@ struct OnboardingView: View {
             if step.isLast {
                 Button("Open Home") {
                     TendWorkbenchPresenter.present()
-                    model.showHome()
+                    // Through the tabs: a workbench that was closed restores
+                    // the tab it last had in front.
+                    model.agentLauncher.pendingEditor = .workBoard
                     finish()
                 }
                     .buttonStyle(.tendPrimary)
@@ -297,9 +299,7 @@ private struct OnboardingWelcomePage: View {
     @ObservedObject var model: AppModel
     let answer: (TendHostedAgent) -> Void
 
-    /// Agents are known only after the first read of the fleet, which lists
-    /// at least this Mac; rows from before a lost connection open nothing.
-    private var isLoaded: Bool { model.isConnected && !model.fleetHosts.isEmpty }
+    private var isLoaded: Bool { model.isConnected && model.hasLoadedAgents }
 
     var body: some View {
         let hosted = isLoaded ? model.hostedAgents : []
