@@ -2094,6 +2094,21 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
     store.hydrate(initial).await;
 }
 
+/// A tmux pane kept for its scrollback can outlive its process. History
+/// alone must never recreate a live worker there after registry cleanup.
+/// Other backends may omit PIDs on ordinary live panes.
+fn history_can_seed(pane_id: &str, pid: u32) -> bool {
+    pid != 0 || tend::backend::pane_id_host_kind(pane_id) != Some(tend::backend::HostKind::Tmux)
+}
+
+#[test]
+fn history_skips_processless_tmux_panes_only() {
+    assert!(!history_can_seed("%281", 0));
+    assert!(history_can_seed("%281", 123));
+    assert!(history_can_seed("rmux:%281", 0));
+    assert!(history_can_seed("zellij:281", 0));
+}
+
 /// An idle row for `pane`, rebuilt from its newest prompt in the history.
 fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
     tend::Agent {
@@ -2214,6 +2229,9 @@ async fn enrich_from_history(
 
     let mut candidates: Vec<tend::Agent> = Vec::new();
     for pane in &panes {
+        if !history_can_seed(&pane.pane_id, pane.pane_pid) {
+            continue;
+        }
         let has_real = snapshot.iter().any(|a| {
             a.pane.as_deref() == Some(pane.pane_id.as_str())
                 && !a
