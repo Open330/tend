@@ -594,6 +594,7 @@ pub(crate) async fn run_fleet(
                 config_path.map(Path::to_path_buf),
                 selector,
                 crate::WatchInvocation {
+                    folds_tree: false,
                     include_paneless,
                     view,
                     layout,

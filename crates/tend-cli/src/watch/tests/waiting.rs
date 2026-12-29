@@ -427,6 +427,51 @@ fn a_same_named_server_is_never_taken_for_the_agents_own() {
     assert_eq!(target.endpoint.as_deref(), Some("/a/tend"));
 }
 
+/// A row recorded without its server goes to the one its pane was found on.
+#[test]
+fn an_agent_without_a_server_opens_where_its_picture_comes_from() {
+    let agent = asks("api", "%1", AgentKind::ClaudeCode, "Drop it?", 35);
+    let mut app = waiting_app(vec![agent.clone()], shop_panes());
+    let mut topology = app.topology.clone();
+    let mut unrecorded = agent;
+    unrecorded.tmux_socket = None;
+    for session in &mut topology.sessions {
+        session.key.endpoint.socket = "/b/tend".into();
+        for pane in session.windows.iter_mut().flat_map(|w| &mut w.panes) {
+            pane.key.window.session.endpoint.socket = "/b/tend".into();
+        }
+    }
+    let panes = shop_panes();
+    app.waiting.refresh(&[unrecorded], &panes, &topology);
+    app.waiting.preview_visible = true;
+    let (_, target, _) = app.waiting.capture_target().unwrap();
+    assert_eq!(target.unwrap().endpoint.as_deref(), Some("/b/tend"));
+    let Action::GoTo(target) = press_key(&mut app, KeyCode::Enter) else {
+        panic!("Enter must go to the agent");
+    };
+    assert_eq!(target.endpoint.as_deref(), Some("/b/tend"));
+}
+
+/// Why Enter could not go stays readable in watch until the cursor moves.
+#[test]
+fn a_blocked_jump_is_explained_in_place_of_the_picture() {
+    let mut app = waiting_app(shop_agents(), shop_panes());
+    let _ = draw(&mut app, 100, 24);
+    assert!(app.waiting.block("on another tmux server".into()));
+    assert!(draw(&mut app, 100, 24).contains("on another tmux server"));
+    let _ = press_key(&mut app, KeyCode::Down);
+    assert!(!draw(&mut app, 100, 24).contains("on another tmux server"));
+}
+
+#[test]
+fn leaving_the_tree_drops_its_picture() {
+    let mut app = waiting_app(shop_agents(), shop_panes());
+    app.apply_screen(WatchScreen::Topology);
+    capture(&mut app, "%1", "someone else");
+    app.apply_screen(WatchScreen::Waiting);
+    assert!(app.pane_capture.is_none());
+}
+
 #[test]
 fn search_on_an_empty_install_opens_the_tree_first() {
     let mut app = waiting_app(vec![], vec![]);

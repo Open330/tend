@@ -1226,6 +1226,20 @@ pub async fn run(
                     break;
                 }
                 Action::GoTo(target) => {
+                    // Said here, not after leaving: a popup closes with watch
+                    // and would take the explanation with it.
+                    let asked = target.clone();
+                    let blocked = tokio::task::spawn_blocking(move || {
+                        crate::watch_handlers::go_blocked(&asked)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Some(format!("action task failed: {error}")));
+                    if let Some(why) = blocked {
+                        if !app.waiting.block(why.clone()) {
+                            app.set_hint(why, HintLevel::Warn);
+                        }
+                        continue;
+                    }
                     jump_target = Some(WatchOpenTarget::Go(target));
                     quit = true;
                     break;

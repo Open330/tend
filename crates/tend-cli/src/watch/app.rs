@@ -1032,6 +1032,9 @@ impl App {
     /// expansion and filter for when the operator comes back to it.
     pub(crate) fn apply_screen(&mut self, screen: WatchScreen) {
         self.watch_cfg.screen = screen;
+        // The tree reads a pane by its short server name, which two servers
+        // can share: its picture is not the waiting list's.
+        self.pane_capture = None;
         if matches!(screen, WatchScreen::Collab) {
             // The cursor belongs to whatever the listing turns out to hold,
             // and the previous visit's row is not it.

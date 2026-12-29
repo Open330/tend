@@ -63,9 +63,19 @@ pub(crate) struct WaitingView {
     /// Set by the last render, so the capture loop reads a pane only while
     /// its picture is on screen.
     pub(super) preview_visible: bool,
+    /// Why Enter did not go to an agent, in place of its picture.
+    blocked: Option<((AgentKind, String), String)>,
 }
 
 impl WaitingView {
+    /// Keep `why` on screen until the cursor moves. False when there is no
+    /// room for it.
+    pub(super) fn block(&mut self, why: String) -> bool {
+        let id = self.selected_row().map(|row| row.id.clone());
+        self.blocked = id.map(|id| (id, why));
+        self.preview_visible && self.blocked.is_some()
+    }
+
     pub(super) fn refresh(
         &mut self,
         agents: &[Agent],
@@ -102,6 +112,7 @@ impl WaitingView {
     }
 
     fn select(&mut self, index: usize) {
+        self.blocked = None;
         self.selected = self
             .rows
             .get(index.min(self.rows.len().saturating_sub(1)))
@@ -192,11 +203,14 @@ fn waiting_row(agent: &Agent, topology: &TopologySnapshot) -> WaitingRow {
         pane: located.map(|(_, _, pane)| pane.key.clone()),
         tmux: located
             .filter(|(_, _, pane)| pane.key.window.session.endpoint.host == HostKind::Tmux)
-            .and_then(|_| {
-                Some(Target {
-                    pane: agent.pane.clone()?,
-                    endpoint: agent.tmux_socket.clone(),
-                })
+            .map(|(_, _, pane)| Target {
+                pane: pane.key.pane_id.clone(),
+                // Without a server of its own, the one it was found on: the
+                // pane shown and the pane opened are then one.
+                endpoint: agent
+                    .tmux_socket
+                    .clone()
+                    .or_else(|| Some(pane.key.window.session.endpoint.socket.clone())),
             }),
     }
 }
@@ -592,6 +606,9 @@ fn picture_lines(app: &App, row: &WaitingRow, width: usize) -> Vec<Line<'static>
     let Some(key) = &row.pane else {
         return vec![Line::from("(this agent's pane is gone)")];
     };
+    if let Some((_, why)) = app.waiting.blocked.as_ref().filter(|(id, _)| *id == row.id) {
+        return wrap_cells(&Line::from(why.clone()), width);
+    }
     let endpoint = &key.window.session.endpoint;
     if !crate::backend_for_kind(endpoint.host).caps().capture_pane {
         return vec![Line::from(format!(

@@ -1,9 +1,10 @@
 use super::{
     agent_move, all_panes, attend, dashboard_cmd, discovery, fleet_watch, jump_to_pane,
-    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane, jump_to_topology_pane_logged,
-    onboarding, paths, watch, Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig,
-    WatchLayoutArg, WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
+    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane_logged, onboarding, paths, watch,
+    Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig, WatchLayoutArg,
+    WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
 };
+use std::path::Path;
 use tend::config::{WatchScreen, WatchStart};
 
 /// Jump to (or list) the agent that needs you. `attend::run` picks the
@@ -35,16 +36,29 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
     Ok(())
 }
 
-/// Take the person to a tmux pane, on the server it was recorded on.
-async fn go_tmux(target: &attend::Target, activity_path: Option<&Path>) -> Result<()> {
+fn tmux_route(target: &attend::Target) -> TmuxGo {
     let caller = std::env::var("TMUX").ok();
     let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
-    match tmux_go(
+    tmux_go(
         target,
         caller_server,
         &tend::tmux::scanner::enumerate_sockets(),
         tend::tmux::resolve_pane_at,
-    ) {
+    )
+}
+
+/// Why this terminal cannot be taken to a tmux pane, and what to do instead.
+pub(crate) fn go_blocked(target: &attend::Target) -> Option<String> {
+    match tmux_route(target) {
+        TmuxGo::Elsewhere { pane, server } => Some(handoff(&pane, &server)),
+        TmuxGo::Refused(why) => Some(why),
+        TmuxGo::Exact(_) | TmuxGo::Bare => None,
+    }
+}
+
+/// Take the person to a tmux pane, on the server it was recorded on.
+async fn go_tmux(target: &attend::Target, activity_path: Option<&Path>) -> Result<()> {
+    match tmux_route(target) {
         TmuxGo::Exact(key) => jump_to_topology_pane_logged(&key, activity_path).await,
         TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
         TmuxGo::Refused(why) => anyhow::bail!(why),
@@ -294,8 +308,8 @@ fn start_screen(cfg: &WatchConfig, invocation: &WatchInvocation) -> WatchScreen 
         || invocation.include_paneless
         || invocation.folds_tree;
     match (shapes_tree, cfg.start) {
-        (true, _) if cfg.screen == WatchScreen::Waiting => WatchScreen::Topology,
-        (true, _) | (false, WatchStart::Configured) => cfg.screen,
+        (true, _) => WatchScreen::Topology,
+        (false, WatchStart::Configured) => cfg.screen,
         (false, WatchStart::Waiting) => WatchScreen::Waiting,
     }
 }
@@ -475,7 +489,6 @@ pub(super) async fn cmd_dashboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn watch_opens_on_who_waits_unless_the_tree_was_asked_for() {
@@ -517,10 +530,13 @@ mod tests {
             },
         ] {
             assert_eq!(start_screen(&cfg, &tree), WatchScreen::Topology);
-            assert_eq!(
-                start_screen(&chosen(WatchScreen::Waiting), &tree),
-                WatchScreen::Topology
-            );
+            for screen in [
+                WatchScreen::Waiting,
+                WatchScreen::Board,
+                WatchScreen::Collab,
+            ] {
+                assert_eq!(start_screen(&chosen(screen), &tree), WatchScreen::Topology);
+            }
         }
         let flag = WatchInvocation {
             screen: Some(WatchScreenArg::Waiting),

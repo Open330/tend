@@ -760,6 +760,7 @@ pub(super) fn press(app: &mut App, c: char) {
         | Action::Refresh
         | Action::AttachPane(_)
         | Action::AttachTopologyPane(_)
+        | Action::GoTo(_)
         | Action::NewWindow { .. }
         | Action::OpenCollaborationMessage
         | Action::OpenCollaborationMailbox
