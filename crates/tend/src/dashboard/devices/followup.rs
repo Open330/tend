@@ -1962,6 +1962,35 @@ fn new_followup(
 // ---------------------------------------------------------------------------
 // Advancing: hand off, check delivery, expire.
 
+/// When to read a send its host says it does not have again, once its resend
+/// window has shut.
+fn next_absent_read(followup: &Followup, now: i64) -> i64 {
+    let last = followup.updated_at + outcome::LATE_REPLY_KEPT;
+    // A send with no work owner cannot be offered again after expiry. After
+    // a day, a definite miss is read once a day until the final read: a send
+    // that still arrives late is seen within a day. Assigned work, held
+    // requests and silent hosts keep their checks.
+    let day = UNKNOWN_KEPT_ASKING;
+    let first_day = followup.updated_at + day;
+    if followup.work.is_none()
+        && followup.outcome.tracked
+        && followup.reason.is_none()
+        && followup.text.is_none()
+        && now >= followup.expires_at
+        && now >= first_day
+        && followup.checks >= 2
+    {
+        return (now + day).min(last);
+    }
+    let next = now + backoff(1, (6 * 3600, 6 * 3600));
+    // Do not delay the first unconfirmed alert past its deadline.
+    if now < first_day {
+        next.min(first_day)
+    } else {
+        next.min(last)
+    }
+}
+
 /// Move one open follow-up as far as it can go now; `None` if another task
 /// is on it or it is gone. `wait` (a send to an idle session) also waits
 /// that long for the host to report delivery.
@@ -2001,32 +2030,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             && after.next_check_at.is_some()
             && now - after.updated_at >= UNKNOWN_HOLDS_ORDER
         {
-            let last = after.updated_at + outcome::LATE_REPLY_KEPT;
-            // A send with no work owner cannot be offered again after expiry.
-            // After a day, a definite miss is read once a day until the final
-            // read: a send that still arrives late is seen within a day.
-            // Assigned work, held requests and silent hosts keep their checks.
-            let day = UNKNOWN_KEPT_ASKING;
-            let first_day = after.updated_at + day;
-            let next = if after.work.is_none()
-                && after.outcome.tracked
-                && after.reason.is_none()
-                && after.text.is_none()
-                && now >= after.expires_at
-                && now >= first_day
-                && after.checks >= 2
-            {
-                (now + day).min(last)
-            } else {
-                let next = now + backoff(1, (6 * 3600, 6 * 3600));
-                // Do not delay the first unconfirmed alert past its deadline.
-                if now < first_day {
-                    next.min(first_day)
-                } else {
-                    next.min(last)
-                }
-            };
-            after.next_check_at = Some(next);
+            after.next_check_at = Some(next_absent_read(&after, now));
         }
         let schedule = (after.checks, after.next_check_at);
         let sent = before.updated_at;
