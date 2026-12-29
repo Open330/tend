@@ -300,6 +300,7 @@ pub(crate) mod tests {
     use time::OffsetDateTime;
     pub(crate) fn pane(socket: &str, session_name: &str, window_name: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,

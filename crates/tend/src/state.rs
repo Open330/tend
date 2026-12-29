@@ -3552,10 +3552,17 @@ impl Store {
     /// briefly-hidden agent safe; a live agent's next hook revives its row.
     /// Only panes this tick actually scanned count, only on complete hosts,
     /// and only for kinds whose process the scan recognizes.
+    ///
+    /// `dead_panes` are the `(pane, socket)` pairs the multiplexer itself
+    /// reported dead (`#{pane_dead}` = 1): the pane's process exited and
+    /// `remain-on-exit` only keeps its output on screen. That is the
+    /// multiplexer's own word that nothing runs there, so it stands in for
+    /// the workload and foreground checks; the idle floor still applies.
     pub async fn stop_rows_without_agent_process(
         &self,
         by_pane: &HashMap<String, WorkloadSummary>,
         foreground: &HashMap<String, String>,
+        dead_panes: &[(String, Option<String>)],
         complete_kinds: &[HostKind],
         min_idle: Duration,
     ) -> usize {
@@ -3586,22 +3593,27 @@ impl Store {
             {
                 continue;
             }
-            let Some(workload) = by_pane.get(pane_id) else {
-                continue;
-            };
-            if workload.primary_pid.is_some() {
-                continue;
-            }
-            // Finding no process *named* like an agent is a heuristic, and a
-            // heuristic alone never stops a hooked row: under a wrapper
-            // (`aas`, `node`) that walk once stopped live agents (#242). The
-            // stop needs the multiplexer itself to report a shell in the
-            // foreground, where no agent TUI can be running.
-            if !foreground
-                .get(pane_id)
-                .is_some_and(|command| crate::shell::is_shell_program(command))
-            {
-                continue;
+            let dead = dead_panes
+                .iter()
+                .any(|(pane, socket)| same_pane_identity(agent, pane, socket.as_deref()));
+            if !dead {
+                let Some(workload) = by_pane.get(pane_id) else {
+                    continue;
+                };
+                if workload.primary_pid.is_some() {
+                    continue;
+                }
+                // Finding no process *named* like an agent is a heuristic, and
+                // a heuristic alone never stops a hooked row: under a wrapper
+                // (`aas`, `node`) that walk once stopped live agents (#242).
+                // The stop needs the multiplexer itself to report a shell in
+                // the foreground, where no agent TUI can be running.
+                if !foreground
+                    .get(pane_id)
+                    .is_some_and(|command| crate::shell::is_shell_program(command))
+                {
+                    continue;
+                }
             }
             let prev = agent.state;
             agent.state = AgentState::Stopped;
@@ -5784,7 +5796,7 @@ mod tests {
         let complete = [HostKind::Rmux];
         assert_eq!(
             store
-                .stop_rows_without_agent_process(&by_pane, &foreground, &complete, floor)
+                .stop_rows_without_agent_process(&by_pane, &foreground, &[], &complete, floor)
                 .await,
             1
         );
@@ -5819,10 +5831,126 @@ mod tests {
         // Not repeated once stopped, and an incomplete host is left alone.
         assert_eq!(
             store
-                .stop_rows_without_agent_process(&by_pane, &foreground, &[HostKind::Tmux], floor)
+                .stop_rows_without_agent_process(
+                    &by_pane,
+                    &foreground,
+                    &[],
+                    &[HostKind::Tmux],
+                    floor
+                )
                 .await,
             0
         );
+    }
+
+    /// A pane the multiplexer reports dead (`remain-on-exit` kept it after
+    /// the agent quit) ran no agent: its row stops even though the pane's
+    /// foreground is the launcher (`env`, `export`), not a shell, and a stale
+    /// or reused pid left a workload behind. Only that exact pane on that
+    /// exact socket counts, and the idle floor still holds.
+    #[tokio::test]
+    async fn a_row_on_a_dead_pane_stops_as_an_exited_agent() {
+        let store = Store::shared();
+        let long_ago = OffsetDateTime::now_utc() - time::Duration::hours(3);
+        let recent = OffsetDateTime::now_utc() - time::Duration::minutes(5);
+        let socket = "/tmp/rmux-test/default";
+        let started = |sid: &str, pane: &str, socket: Option<&str>, at| AgentEvent::Started {
+            id: AgentId {
+                tmux_socket: socket.map(Into::into),
+                kind: AgentKind::Codex,
+                session_id: sid.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                cwd: None,
+            },
+            at,
+        };
+        for (sid, pane, socket, at) in [
+            ("quit", "rmux:%419", socket, long_ago),
+            ("just-quit", "rmux:%420", socket, recent),
+            (
+                "other-server",
+                "rmux:%421",
+                "/tmp/rmux-test/other",
+                long_ago,
+            ),
+            ("live", "rmux:%422", socket, long_ago),
+        ] {
+            store.apply(&started(sid, pane, Some(socket), at)).await;
+        }
+        let reused = WorkloadSummary {
+            primary_pid: Some(42),
+            ..WorkloadSummary::default()
+        };
+        let by_pane = HashMap::from([
+            ("rmux:%419".to_string(), reused.clone()),
+            ("rmux:%420".to_string(), WorkloadSummary::default()),
+            ("rmux:%421".to_string(), WorkloadSummary::default()),
+            ("rmux:%422".to_string(), WorkloadSummary::default()),
+        ]);
+        let foreground = HashMap::from([
+            ("rmux:%419".to_string(), "export".to_string()),
+            ("rmux:%420".to_string(), "export".to_string()),
+            ("rmux:%421".to_string(), "env".to_string()),
+            ("rmux:%422".to_string(), "env".to_string()),
+        ]);
+        let dead = vec![
+            ("rmux:%419".to_string(), Some(socket.to_string())),
+            ("rmux:%420".to_string(), Some(socket.to_string())),
+            // The same id on another server is a different pane.
+            ("rmux:%421".to_string(), Some(socket.to_string())),
+        ];
+        let floor = Duration::from_secs(60 * 60);
+        // Not dead: without the multiplexer's word, `env` in the foreground
+        // is no evidence, as before.
+        assert_eq!(
+            store
+                .stop_rows_without_agent_process(
+                    &by_pane,
+                    &foreground,
+                    &[],
+                    &[HostKind::Rmux],
+                    floor
+                )
+                .await,
+            0
+        );
+        // A host that did not answer completely governs nothing.
+        assert_eq!(
+            store
+                .stop_rows_without_agent_process(
+                    &by_pane,
+                    &foreground,
+                    &dead,
+                    &[HostKind::Tmux],
+                    floor
+                )
+                .await,
+            0
+        );
+        assert_eq!(
+            store
+                .stop_rows_without_agent_process(
+                    &by_pane,
+                    &foreground,
+                    &dead,
+                    &[HostKind::Rmux],
+                    floor
+                )
+                .await,
+            1
+        );
+        let snap = store.snapshot().await;
+        let of = |sid: &str| snap.iter().find(|a| a.session_id == sid).unwrap();
+        assert_eq!(of("quit").state, AgentState::Stopped);
+        assert_eq!(
+            of("quit").state_source.unwrap().source,
+            crate::provenance::StateSource::PaneInventory
+        );
+        assert_eq!(of("quit").pane.as_deref(), Some("rmux:%419"), "pane kept");
+        assert_ne!(of("just-quit").state, AgentState::Stopped, "idle floor");
+        assert_ne!(of("other-server").state, AgentState::Stopped);
+        assert_ne!(of("live").state, AgentState::Stopped);
     }
 
     #[tokio::test]
@@ -5961,6 +6089,7 @@ mod tests {
             .await
             .unwrap();
         let pane = PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,
@@ -9277,6 +9406,7 @@ mod tests {
 
     fn pane(id: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,

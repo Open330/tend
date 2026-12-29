@@ -58,6 +58,7 @@ struct Pane<'a> {
     endpoint: &'a str,
     foreground: &'a str,
     agent: Option<bool>,
+    dead: Option<bool>,
 }
 
 fn pane<'a>(id: &'a str, endpoint: &'a str, foreground: &'a str, agent: Option<bool>) -> Pane<'a> {
@@ -66,6 +67,7 @@ fn pane<'a>(id: &'a str, endpoint: &'a str, foreground: &'a str, agent: Option<b
         endpoint,
         foreground,
         agent,
+        dead: None,
     }
 }
 
@@ -98,6 +100,7 @@ fn scan(
                     pane_id: p.id.into(),
                     endpoint: Some(p.endpoint.into()),
                     foreground: p.foreground.into(),
+                    dead: p.dead,
                     agent_process: p.agent,
                     resumed: Vec::new(),
                     unnamed: Vec::new(),
@@ -388,6 +391,56 @@ async fn a_pane_now_running_a_shell_is_agent_exited_but_a_wrapper_is_unknown() {
     .await;
     pass(&other, &[fresh], &bindings, Some(&shell)).await;
     assert!(get(&other, &q.id).await.subject_check.is_none());
+}
+
+/// A pane `remain-on-exit` kept after its agent quit reads dead: that is
+/// the agent exited whatever its foreground (`env`) and whether or not the
+/// walk covered it. An unknown `pane_dead` is no evidence.
+#[tokio::test]
+async fn a_dead_pane_is_agent_exited_and_an_unknown_one_is_not() {
+    let asker = participant("s3", "%3", "default");
+    let stopped = row(
+        "s3",
+        "%3",
+        "default",
+        AgentState::Stopped,
+        Duration::hours(2),
+    )
+    .await;
+    let bindings = bound("s3", "%3", "default", A);
+    let now = OffsetDateTime::now_utc();
+    let with = |dead| {
+        let mut kept = pane("%3", "default", "env", None);
+        kept.dead = dead;
+        scan(now, &[("default", Some(A))], &[kept])
+    };
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let q = question(&store, &asker).await;
+    pass(
+        &store,
+        std::slice::from_ref(&stopped),
+        &bindings,
+        Some(&with(Some(true))),
+    )
+    .await;
+    let check = get(&store, &q.id).await.subject_check.unwrap();
+    assert_eq!(check.causes, [GoneCause::AgentExited]);
+
+    for dead in [None, Some(false)] {
+        let other = CollaborationStore::in_memory(CollaborationOptions::default());
+        let q = question(&other, &asker).await;
+        pass(
+            &other,
+            std::slice::from_ref(&stopped),
+            &bindings,
+            Some(&with(dead)),
+        )
+        .await;
+        assert!(
+            get(&other, &q.id).await.subject_check.is_none(),
+            "{dead:?} is no evidence"
+        );
+    }
 }
 
 #[tokio::test]

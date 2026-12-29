@@ -5,6 +5,7 @@ use super::*;
 
 fn pane(id: &str, window: &str, work: Option<&str>, role: Option<&str>) -> PaneInfo {
     PaneInfo {
+        dead: None,
         // Long before any request here.
         server_started_at: Some(1),
         session_group: None,

@@ -72,6 +72,7 @@ impl PaneBackend for Panes {
 
 fn pane(id: &str, index: usize) -> PaneInfo {
     PaneInfo {
+        dead: None,
         server_started_at: None,
         session_group: None,
         agent_program: None,

@@ -68,6 +68,10 @@ pub struct ScannedPane {
     pub endpoint: Option<String>,
     /// The multiplexer's own foreground command for the pane.
     pub foreground: String,
+    /// The multiplexer reported the pane dead (`#{pane_dead}`): its
+    /// process exited and `remain-on-exit` keeps it. `None` is no evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead: Option<bool>,
     /// Whether the workload walk found a primary agent process in the pane;
     /// `None` when the walk did not cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -727,6 +727,7 @@ mod tests {
 
     fn pane(id: &str, cmd: &str) -> PaneInfo {
         PaneInfo {
+            dead: None,
             server_started_at: None,
             session_group: None,
             agent_program: None,
