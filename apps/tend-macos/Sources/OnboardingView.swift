@@ -65,14 +65,13 @@ private struct OnboardingWelcomeGuideMenuItem: View {
 
 // MARK: - Steps
 
+/// The one thing Tend is for, then what makes it work: who waits, how you
+/// hear of it, and what this Mac still needs. The rest of the app is in the
+/// Mac Usage Guide.
 enum OnboardingStep: Int, CaseIterable, Identifiable {
     case welcome
-    case checklist
-    case firstAgent
     case notifications
-    case workbench
-    case flow
-    case done
+    case checklist
 
     var id: Int { rawValue }
     var next: OnboardingStep? { OnboardingStep(rawValue: rawValue + 1) }
@@ -84,12 +83,10 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
 
 struct OnboardingView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var step: OnboardingStep
     @State private var detectedTools: [InstalledTool]?
     @State private var isDetectingTools = false
-    @State private var supportsAgentStart: Bool?
     @State private var authorization: TendUserNotifications.Authorization?
     @State private var hostWindow: NSWindow?
 
@@ -123,14 +120,13 @@ struct OnboardingView: View {
         .onReceive(NotificationCenter.default.publisher(for: TendUserNotifications.authorizationAnswered)) { _ in
             Task { await refreshAuthorization() }
         }
-        .task(id: model.isConnected) { await refreshAgentStartSupport() }
         // Coming back from a shell where an install ran: check again without
         // making the operator look for the button.
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard let window = note.object as? NSWindow, window === hostWindow else { return }
             Task {
                 await refreshAuthorization()
-                if step == .checklist || step == .firstAgent { await detectTools() }
+                if step == .checklist { await detectTools() }
             }
         }
     }
@@ -139,28 +135,12 @@ struct OnboardingView: View {
     private var page: some View {
         switch step {
         case .welcome:
-            OnboardingScrollPage { OnboardingWelcomePage() }
-        case .checklist:
-            OnboardingChecklistPage(
-                model: model,
-                detectedTools: detectedTools,
-                isDetecting: isDetectingTools,
-                recheck: { Task { await detectTools() } },
-                openMainWindow: openMainWindow
-            )
-            .padding(TendSpace.xxl)
-        case .firstAgent:
             OnboardingScrollPage {
-                OnboardingFirstAgentPage(
-                    model: model,
-                    launcher: model.agentLauncher,
-                    detectedTools: detectedTools,
-                    supportsAgentStart: supportsAgentStart,
-                    onStarted: {
-                        TendWorkbenchPresenter.present()
-                        finish()
-                    }
-                )
+                OnboardingWelcomePage(model: model) { hosted in
+                    TendWorkbenchPresenter.present()
+                    model.answerProviderDialog(hosted)
+                    finish()
+                }
             }
         case .notifications:
             OnboardingScrollPage {
@@ -170,13 +150,14 @@ struct OnboardingView: View {
                     }
                 }
             }
-        case .workbench:
-            OnboardingScrollPage { OnboardingWorkbenchPage() }
-        case .flow:
-            OnboardingScrollPage { OnboardingFlowPage(model: model, openMainWindow: openMainWindow) }
-        case .done:
-            OnboardingDonePage()
-                .padding(TendSpace.xxl)
+        case .checklist:
+            OnboardingChecklistPage(
+                model: model,
+                detectedTools: detectedTools,
+                isDetecting: isDetectingTools,
+                recheck: { Task { await detectTools() } }
+            )
+            .padding(TendSpace.xxl)
         }
     }
 
@@ -189,13 +170,13 @@ struct OnboardingView: View {
                     .buttonStyle(.tendSecondary)
             }
             if step.isLast {
-                Button("Get Started") { finish() }
+                Button("Open Home") {
+                    TendWorkbenchPresenter.present()
+                    model.showHome()
+                    finish()
+                }
                     .buttonStyle(.tendPrimary)
                     .keyboardShortcut(.defaultAction)
-            } else if step == .firstAgent {
-                // The page's own Start button is the primary action here.
-                Button("Skip") { move(to: step.next) }
-                    .buttonStyle(.tendSecondary)
             } else {
                 Button("Continue") { move(to: step.next) }
                     .buttonStyle(.tendPrimary)
@@ -217,11 +198,6 @@ struct OnboardingView: View {
         (hostWindow ?? OnboardingPreferences.existingWindow())?.close()
     }
 
-    private func openMainWindow() {
-        openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
     private func detectTools() async {
         guard !isDetectingTools else { return }
         isDetectingTools = true
@@ -238,13 +214,6 @@ struct OnboardingView: View {
         authorization = await TendUserNotifications.shared.authorization()
     }
 
-    private func refreshAgentStartSupport() async {
-        guard model.isConnected else {
-            supportsAgentStart = nil
-            return
-        }
-        supportsAgentStart = await model.client.supports(TendIPCClient.agentStartCapability)
-    }
 }
 
 /// A page that scrolls when the window is shorter than its content.
@@ -322,106 +291,91 @@ private extension View {
     }
 }
 
-// MARK: - Page 1: What Tend is
+// MARK: - Page 1: Who is waiting
 
 private struct OnboardingWelcomePage: View {
-    private let columns = [
-        GridItem(.flexible(), spacing: TendSpace.m),
-        GridItem(.flexible(), spacing: TendSpace.m),
-        GridItem(.flexible(), spacing: TendSpace.m),
-    ]
+    @ObservedObject var model: AppModel
+    let answer: (TendHostedAgent) -> Void
 
     var body: some View {
+        let agents = OnboardingAgents(model.hostedAgents)
         VStack(alignment: .leading, spacing: TendSpace.xxl) {
             HStack(alignment: .center, spacing: TendSpace.l) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
                     .frame(width: 64, height: 64)
                 VStack(alignment: .leading, spacing: TendSpace.s) {
-                    Text("Welcome to Tend")
+                    Text("See which agent is waiting for you")
                         .font(TendType.page)
-                    Text("Tend watches your existing agents and can start new ones in tmux or a native terminal. Every pane, host, and question stays in one window.")
+                    Text("Tend finds the agents already running in your terminals and tells you when one stops for an answer.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Text("One workbench for every agent")
-                .font(TendType.section)
-
-            LazyVGrid(columns: columns, spacing: TendSpace.m) {
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.work.systemImage) {
-                    Text("Work")
-                } detail: {
-                    Text("Start an outcome and let a pipeline of agents carry it through stage by stage.")
+            VStack(alignment: .leading, spacing: TendSpace.m) {
+                headline(agents)
+                    .font(TendType.section)
+                ForEach(agents.shown) { hosted in
+                    OnboardingWaitingRow(hosted: hosted) { answer(hosted) }
                 }
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.watch.systemImage) {
-                    Text("Explore")
-                } detail: {
-                    Text("Every tmux pane on every host, live, whether or not Tend started it.")
-                }
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Messages")
-                } detail: {
-                    Text("Commands you sent to agents and their replies.")
-                }
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.ask.systemImage) {
-                    Text("Ask")
-                } detail: {
-                    Text("A quick question to any provider, without starting an agent.")
-                }
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.shells.systemImage) {
-                    Text("Shells")
-                } detail: {
-                    Text("Native terminals for the moments you want to type alongside your agents.")
-                }
-                OnboardingSurfaceCard(systemImage: TendSidebarMode.files.systemImage) {
-                    Text("Files")
-                } detail: {
-                    Text("Browse files on this Mac or an SSH host and preview them without changing them.")
+                if agents.waiting.count > agents.shown.count {
+                    Text("\(agents.waiting.count - agents.shown.count) more on Home")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
                 }
             }
-        }
-    }
-}
 
-private struct OnboardingSurfaceCard<Title: View, Detail: View>: View {
-    let systemImage: String
-    @ViewBuilder let title: Title
-    @ViewBuilder let detail: Detail
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: TendSpace.s) {
-            Image(systemName: systemImage)
-                .font(TendType.icon)
-                .foregroundStyle(Color.accentColor)
-                .frame(height: 22)
-            title
-                .font(TendType.section)
-            detail
+            Text("Answer opens the agent's own terminal. Reply there as you always do, and it leaves the list.")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
+    }
+
+    private func headline(_ agents: OnboardingAgents) -> Text {
+        if !model.isConnected { return Text("Looking for your agents…") }
+        if !agents.waiting.isEmpty { return Text("Waiting for you now: \(agents.waiting.count)") }
+        if agents.running > 0 { return Text("Agents found: \(agents.running). None is waiting for you.") }
+        return Text("No agent is running yet. Start one in any terminal and it shows up here.")
+    }
+}
+
+private struct OnboardingWaitingRow: View {
+    let hosted: TendHostedAgent
+    let answer: () -> Void
+
+    var body: some View {
+        let work = FleetBoard.work(for: hosted, now: Date())
+        HStack(alignment: .center, spacing: TendSpace.m) {
+            Image(systemName: "hand.raised.fill")
+                .foregroundStyle(.orange)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: TendSpace.xs) {
+                Text(verbatim: work.title)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                Text(verbatim: work.headline)
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 12)
+            Button("Answer", action: answer)
+                .buttonStyle(.tendSecondary)
+        }
         .onboardingPanel(padding: 12)
     }
 }
 
-// MARK: - Page 2: Setup checklist
+// MARK: - Page 3: What this Mac still needs
 
 private struct OnboardingChecklistPage: View {
     @ObservedObject var model: AppModel
     let detectedTools: [InstalledTool]?
     let isDetecting: Bool
     let recheck: () -> Void
-    let openMainWindow: () -> Void
-    @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
-
-    private var remoteHosts: [TendFleetHost] {
-        model.fleetHosts.filter { !$0.local }
-    }
 
     private var tmuxTool: InstalledTool? {
         detectedTools?.first { $0.name == "tmux" }
@@ -435,17 +389,11 @@ private struct OnboardingChecklistPage: View {
         OnboardingChecklist.installCommands(for: detectedTools)
     }
 
-    private var workFolderStatus: OnboardingCheckStatus {
-        OnboardingChecklist.workFolderStatus(path: workDirectory) {
-            FileManager.default.fileExists(atPath: $0)
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: TendSpace.l) {
             HStack(alignment: .top) {
-                OnboardingPageHeader(title: "Set up your workspace") {
-                    Text("Tend checks again whenever you come back to this window. Nothing here is required to look around.")
+                OnboardingPageHeader(title: "Check this Mac") {
+                    Text("Three things Tend needs. It checks again whenever you come back to this window.")
                 }
                 Spacer()
                 HStack(spacing: TendSpace.s) {
@@ -471,15 +419,17 @@ private struct OnboardingChecklistPage: View {
                     tmuxRow
                     OnboardingDivider()
                     agentsRow
-                    OnboardingDivider()
-                    askRow
-                    OnboardingDivider()
-                    workFolderRow
-                    OnboardingDivider()
-                    hostsRow
                 }
                 .onboardingPanel(padding: 0)
                 .padding(.horizontal, 1)
+            }
+
+            HStack(spacing: TendSpace.s) {
+                Text("Teams, other Macs and shortcuts can wait.")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                MacUsageGuideButton()
+                    .buttonStyle(.link)
             }
         }
     }
@@ -553,69 +503,6 @@ private struct OnboardingChecklistPage: View {
             }
         } action: {
             EmptyView()
-        }
-    }
-
-    private var askRow: some View {
-        OnboardingChecklistRow(status: OnboardingChecklist.askStatus(model.askEnabled)) {
-            Text("Global Ask")
-        } detail: {
-            switch model.askEnabled {
-            case .some(true):
-                Text("Ask any configured provider from the Ask view without starting an agent.")
-            case .some(false):
-                Text("Global Ask is disabled in the tend configuration. Enable it under Settings › Ask.")
-            case .none:
-                Text("Waiting for tendd to report the Ask configuration.")
-            }
-        } action: {
-            switch model.askEnabled {
-            case .some(true):
-                Button("Open Global Ask") {
-                    openMainWindow()
-                    model.select(.ask)
-                }
-                .buttonStyle(.tendSecondary)
-            case .some(false):
-                OnboardingSettingsButton(tab: .ask)
-            case .none:
-                EmptyView()
-            }
-        }
-    }
-
-    private var workFolderRow: some View {
-        OnboardingChecklistRow(status: workFolderStatus) {
-            Text("Work folder")
-        } detail: {
-            if workDirectory.isEmpty {
-                Text("Optional. Choose a default project folder for new tasks and agents.")
-            } else if workFolderStatus == .ready {
-                Text(verbatim: workDirectory)
-            } else {
-                Text("\(workDirectory) is not currently available.")
-            }
-        } action: {
-            OnboardingSettingsButton(tab: .general)
-        }
-    }
-
-    private var hostsRow: some View {
-        OnboardingChecklistRow(status: OnboardingChecklist.fleetHostsStatus(remoteHostCount: remoteHosts.count)) {
-            Text("Fleet hosts")
-        } detail: {
-            if remoteHosts.isEmpty {
-                Text("Optional. Register SSH hosts to watch panes and run Work on other machines.")
-            } else {
-                Text("^[\(remoteHosts.count) SSH host](inflect: true) registered: \(remoteHosts.map(\.alias).joined(separator: ", "))")
-            }
-        } action: {
-            Button("Register SSH Host…") {
-                openMainWindow()
-                model.presentHostRegistration()
-            }
-            .buttonStyle(.tendSecondary)
-            .disabled(!model.isConnected)
         }
     }
 }
@@ -824,222 +711,7 @@ private struct OnboardingOpenSettingsButton: View {
     }
 }
 
-// MARK: - Page 3: Your first agent
-
-private struct OnboardingFirstAgentPage: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var launcher: TendAgentLauncher
-    let detectedTools: [InstalledTool]?
-    let supportsAgentStart: Bool?
-    let onStarted: () -> Void
-    @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
-    @State private var folder = ""
-    @State private var program: TendAgentProgram?
-    @State private var seeded = false
-
-    private var installed: [TendAgentProgram]? {
-        OnboardingFirstAgent.installedPrograms(in: detectedTools)
-    }
-
-    private var tmuxInstalled: Bool {
-        detectedTools?.contains { $0.name == "tmux" } ?? true
-    }
-
-    private var expandedFolder: String {
-        (folder.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-    }
-
-    private var folderExists: Bool {
-        var isDirectory: ObjCBool = false
-        return expandedFolder.hasPrefix("/")
-            && FileManager.default.fileExists(atPath: expandedFolder, isDirectory: &isDirectory)
-            && isDirectory.boolValue
-    }
-
-    private var blocker: OnboardingFirstAgent.Blocker? {
-        OnboardingFirstAgent.blocker(
-            isConnected: model.isConnected,
-            supportsAgentStart: supportsAgentStart,
-            installed: installed,
-            folderExists: folderExists
-        )
-    }
-
-    private var selectedProgram: TendAgentProgram? {
-        guard let installed else { return nil }
-        if let program, installed.contains(program) { return program }
-        return OnboardingFirstAgent.defaultProgram(
-            preferred: launcher.rememberedDefaults.program(guide: launcher.launchSettings?.legacyGuide),
-            installed: installed
-        )
-    }
-
-    private var placement: TendAgentPlacementKind {
-        OnboardingFirstAgent.placement(
-            remembered: launcher.rememberedDefaults.placement,
-            tmuxInstalled: tmuxInstalled
-        )
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: TendSpace.xl) {
-            OnboardingPageHeader(title: "Start your first agent") {
-                Text("Pick a folder and an agent. Tend starts it and opens it as a tab in the workbench. You can skip this and press ⌥⌘T later.")
-            }
-
-            VStack(alignment: .leading, spacing: TendSpace.l) {
-                VStack(alignment: .leading, spacing: TendSpace.s) {
-                    Text("Folder")
-                        .font(TendType.detail.weight(.semibold))
-                    HStack(spacing: TendSpace.s) {
-                        TextField("Folder", text: $folder)
-                            .tendFieldChrome()
-                        Button("Choose…", action: chooseFolder)
-                            .buttonStyle(.tendSecondary)
-                    }
-                    if !folder.isEmpty, !folderExists {
-                        Text("This folder does not exist on this Mac.")
-                            .font(TendType.detail)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: TendSpace.s) {
-                    Text("Agent")
-                        .font(TendType.detail.weight(.semibold))
-                    if let installed, !installed.isEmpty, let selectedProgram {
-                        TendSegmented(
-                            selection: Binding(get: { selectedProgram }, set: { program = $0 }),
-                            options: installed,
-                            label: { Text(verbatim: $0.pickerTitle) },
-                            logo: { $0.logo }
-                        )
-                    } else if installed == nil {
-                        HStack(spacing: TendSpace.s) {
-                            ProgressView().controlSize(.small)
-                            Text("Looking for agent CLIs…")
-                                .font(TendType.detail)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("No agent CLI was found on this Mac.")
-                            .font(TendType.detail)
-                            .foregroundStyle(.secondary)
-                    }
-                    placementCaption
-                        .font(TendType.detail)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .onboardingPanel(padding: 16)
-
-            HStack(spacing: TendSpace.m) {
-                Button {
-                    start()
-                } label: {
-                    Label("Start Agent", systemImage: "play.fill")
-                }
-                .buttonStyle(.tendPrimary)
-                .keyboardShortcut(.defaultAction)
-                .disabled(blocker != nil || launcher.isStarting || selectedProgram == nil)
-                if launcher.isStarting {
-                    ProgressView().controlSize(.small)
-                    if let status = launcher.status {
-                        Text(status)
-                            .font(TendType.detail)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if let blocker {
-                    Label { blockerMessage(blocker) } icon: { Image(systemName: "info.circle") }
-                        .font(TendType.detail)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if let error = launcher.error, !launcher.isStarting {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(TendType.detail)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onAppear(perform: seed)
-        .task {
-            if launcher.launchSettings == nil { await model.loadAgentLaunchSettings() }
-        }
-    }
-
-    private var placementCaption: Text {
-        switch placement {
-        case .native where tmuxInstalled:
-            Text("It runs in a Tend terminal on this Mac and opens as a tab.")
-        case .native:
-            Text("tmux was not found, so it runs in a Tend terminal on this Mac and opens as a tab.")
-        default:
-            Text("It runs in a new tmux session named after the folder and opens as a tab.")
-        }
-    }
-
-    private func blockerMessage(_ blocker: OnboardingFirstAgent.Blocker) -> Text {
-        switch blocker {
-        case .notConnected: Text("Available once tendd is connected. See the previous step.")
-        case .checking: Text("Checking tendd and your agent CLIs…")
-        case .noAgentCLI: Text("Install an agent CLI on the previous step first.")
-        case .daemonTooOld: Text("The running tendd cannot start agents. Update Tend and restart tendd.")
-        case .missingFolder: Text("Choose a folder that exists on this Mac.")
-        }
-    }
-
-    private func seed() {
-        launcher.error = nil
-        guard !seeded else { return }
-        seeded = true
-        folder = OnboardingFirstAgent.defaultFolder(
-            workDirectory: workDirectory,
-            recent: launcher.recentDirectories,
-            home: FileManager.default.homeDirectoryForCurrentUser.path
-        )
-    }
-
-    private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = folderExists
-            ? URL(fileURLWithPath: expandedFolder, isDirectory: true)
-            : FileManager.default.homeDirectoryForCurrentUser
-        if panel.runModal() == .OK, let url = panel.url {
-            folder = url.path
-        }
-    }
-
-    /// The same path ⌥⌘T takes (`defaultAgentStartRequest` + `startAgent`),
-    /// with the folder and agent chosen here. `startAgent` opens the new
-    /// agent's tab once its pane shows up.
-    private func start() {
-        guard blocker == nil, let program = selectedProgram else { return }
-        let cwd = expandedFolder
-        let placement = placement
-        Task {
-            let request = await model.defaultAgentStartRequest(
-                program: program,
-                placement: placement,
-                focus: .directory(cwd),
-                windowSession: nil,
-                cwd: cwd
-            )
-            if await model.startAgent(request) == nil {
-                onStarted()
-            }
-        }
-    }
-}
-
-// MARK: - Page 4: Notifications
+// MARK: - Page 2: Notifications
 
 private struct OnboardingNotificationsPage: View {
     let authorization: TendUserNotifications.Authorization?
@@ -1108,221 +780,6 @@ private struct OnboardingNotificationsPage: View {
                 .buttonStyle(.tendSecondary)
             }
         }
-    }
-}
-
-// MARK: - Page 5: Find your way around
-
-private struct OnboardingWorkbenchPage: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: TendSpace.xl) {
-            OnboardingPageHeader(title: "Find your way around") {
-                Text("The workbench is laid out like a code editor, so every part has one job.")
-            }
-
-            VStack(alignment: .leading, spacing: TendSpace.m) {
-                OnboardingAnatomyRow(systemImage: "rectangle.topthird.inset.filled") {
-                    Text("Title row")
-                } detail: {
-                    Text("Use the window actions to go to anything, start a task, or open a new shell. Add an agent from the More menu.")
-                }
-                OnboardingAnatomyRow(systemImage: "sidebar.squares.left") {
-                    Text("Activity bar")
-                } detail: {
-                    Text("The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files.")
-                }
-                OnboardingAnatomyRow(systemImage: "sidebar.left") {
-                    Text("Side bar")
-                } detail: {
-                    Text("Lists what the chosen view holds, with a filter on top. Hide or show it with ⌘B.")
-                }
-                OnboardingAnatomyRow(systemImage: "rectangle.bottomthird.inset.filled") {
-                    Text("Status bar")
-                } detail: {
-                    Text("The tendd connection, provider usage, and how many hosts, agents, and shells are running.")
-                }
-            }
-            .onboardingPanel(padding: 16)
-
-            VStack(alignment: .leading, spacing: TendSpace.xs) {
-                Text("Keyboard shortcuts")
-                    .font(TendType.detail.weight(.semibold))
-                    .padding(.bottom, TendSpace.xs)
-                ForEach(OnboardingShortcuts.highlights()) { entry in
-                    HStack {
-                        Text(verbatim: entry.title)
-                            .font(TendType.detail)
-                        Spacer(minLength: 12)
-                        Text(verbatim: entry.keys)
-                            .font(TendType.mono.weight(.medium))
-                            .padding(.horizontal, TendSpace.s)
-                            .frame(minHeight: 20)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(TendTheme.segmentTrack(colorScheme))
-                            )
-                    }
-                    .frame(minHeight: 24)
-                }
-                Text("Press ⌘/ in the workbench for every shortcut.")
-                    .font(TendType.detail)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, TendSpace.xs)
-            }
-            .onboardingPanel(padding: 16)
-        }
-    }
-}
-
-private struct OnboardingAnatomyRow<Title: View, Detail: View>: View {
-    let systemImage: String
-    @ViewBuilder let title: Title
-    @ViewBuilder let detail: Detail
-
-    var body: some View {
-        HStack(alignment: .top, spacing: TendSpace.m) {
-            Image(systemName: systemImage)
-                .font(TendType.icon)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: TendSpace.xxs) {
-                title
-                    .font(TendType.detail.weight(.semibold))
-                detail
-                    .font(TendType.detail)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-}
-
-// MARK: - Page 6: How work flows
-
-private struct OnboardingFlowPage: View {
-    @ObservedObject var model: AppModel
-    let openMainWindow: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: TendSpace.xxl) {
-            OnboardingPageHeader(title: "How work flows") {
-                Text("For bigger outcomes, describe what done looks like. Agents do the work in stages, and Tend tells you the moment one of them needs you.")
-            }
-
-            HStack(alignment: .top, spacing: TendSpace.s) {
-                OnboardingFlowNode(systemImage: "play.square.stack") {
-                    Text("Start task")
-                } detail: {
-                    Text("Describe the task. Use Task options to choose a team or route.")
-                }
-                OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: "rectangle.3.group") {
-                    Text("Pipeline")
-                } detail: {
-                    Text("Agents run in stages and hand their results to the next stage.")
-                }
-                OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: "house") {
-                    Text("Your turn")
-                } detail: {
-                    Text("An agent that needs a decision or an answer shows up here.")
-                }
-                OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: "eye") {
-                    Text("Watch")
-                } detail: {
-                    Text("Open the pane to see exactly what the agent is doing.")
-                }
-            }
-
-            VStack(alignment: .leading, spacing: TendSpace.m) {
-                Label("Choose Start task or press ⌥⌘N.", systemImage: "play.square.stack")
-                Label("Press ⇧⌘P for the command palette: every action, one keystroke away.", systemImage: "command")
-                Label("Open Watch in Explore with ⌃⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
-            }
-            .font(TendType.detail)
-            .foregroundStyle(.secondary)
-
-            HStack {
-                Button {
-                    openMainWindow()
-                    model.presentStartTask()
-                } label: {
-                    Label("Start task", systemImage: "play.square.stack")
-                }
-                .buttonStyle(.tendSecondary)
-                .disabled(!model.isConnected || model.isStartingWork)
-                if !model.isConnected {
-                    Text("Available once tendd is connected.")
-                        .font(TendType.detail)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
-
-private struct OnboardingFlowNode<Title: View, Detail: View>: View {
-    let systemImage: String
-    @ViewBuilder let title: Title
-    @ViewBuilder let detail: Detail
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: TendSpace.s) {
-            Image(systemName: systemImage)
-                .font(TendType.icon)
-                .foregroundStyle(Color.accentColor)
-                .frame(height: 28)
-            title
-                .font(TendType.section)
-            detail
-                .font(TendType.detail)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
-        .onboardingPanel()
-    }
-}
-
-private struct OnboardingFlowArrow: View {
-    var body: some View {
-        Image(systemName: "arrow.right")
-            .font(TendType.section)
-            .foregroundStyle(.tertiary)
-            .frame(width: 18, height: 132)
-            .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Page 7: Done
-
-private struct OnboardingDonePage: View {
-
-    var body: some View {
-        VStack(spacing: TendSpace.l) {
-            Spacer(minLength: 0)
-            Image(systemName: "checkmark.seal.fill")
-                .font(TendType.displayIcon)
-                .foregroundStyle(Color.accentColor)
-            Text("You're ready")
-                .font(TendType.page)
-            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            MacUsageGuideButton()
-                .buttonStyle(.link)
-            Label("Reopen the Mac guide from Help › Mac Usage Guide.", systemImage: "questionmark.circle")
-                .font(TendType.detail)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: 480)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

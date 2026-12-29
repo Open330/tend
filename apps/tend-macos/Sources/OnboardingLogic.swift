@@ -366,24 +366,6 @@ enum OnboardingChecklist {
         return agentTools(in: detected).isEmpty ? .attention : .ready
     }
 
-    static func askStatus(_ enabled: Bool?) -> OnboardingCheckStatus {
-        switch enabled {
-        case .some(true): .ready
-        case .some(false): .attention
-        case .none: .unknown
-        }
-    }
-
-    static func workFolderStatus(path: String, exists: (String) -> Bool) -> OnboardingCheckStatus {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .attention }
-        return exists(trimmed) ? .ready : .attention
-    }
-
-    static func fleetHostsStatus(remoteHostCount: Int) -> OnboardingCheckStatus {
-        remoteHostCount > 0 ? .ready : .attention
-    }
-
     /// tmux comes from Homebrew; there is no other install path worth
     /// suggesting on a Mac.
     static let tmuxInstall = OnboardingInstallCommand(
@@ -477,13 +459,6 @@ enum OnboardingFirstAgent {
         return nil
     }
 
-    /// Detected agent CLIs as providers, in the catalog's order.
-    static func installedPrograms(in detected: [InstalledTool]?) -> [TendAgentProgram]? {
-        guard let detected else { return nil }
-        let names = Set(detected.map(\.name))
-        return TendAgentProgram.allCases.filter { names.contains($0.rawValue) }
-    }
-
     /// The default agent (remembered or configured) when it is installed,
     /// else the first installed one.
     static func defaultProgram(
@@ -501,27 +476,23 @@ enum OnboardingFirstAgent {
         if !work.isEmpty { return work }
         return recent.first { !$0.isEmpty } ?? home
     }
-
-    /// A first agent gets its own tmux session rather than a window in
-    /// whatever session happens to exist; without tmux it runs in a Tend
-    /// terminal. A remembered placement still wins when it fits.
-    static func placement(remembered: TendAgentPlacementKind?, tmuxInstalled: Bool) -> TendAgentPlacementKind {
-        guard tmuxInstalled else { return .native }
-        return remembered == .native ? .native : .newSession
-    }
 }
 
-// MARK: - Shortcuts card
+// MARK: - Who is waiting
 
-enum OnboardingShortcuts {
-    /// The keys the guide highlights, looked up in `TendShortcutCatalog` so
-    /// the titles always match the ⌘/ sheet.
-    static let highlightedKeys = ["⌘J", "⌥⌘T", "⌘B", "⌘P", "⌘/"]
+/// What the guide's first page says about the agents it found: the ones
+/// waiting, those with a pane here first (Answer opens it), and how many run.
+struct OnboardingAgents {
+    static let limit = 3
+    let waiting: [TendHostedAgent]
+    let running: Int
 
-    static func highlights(
-        in sections: [TendShortcutCatalog.Section] = TendShortcutCatalog.sections
-    ) -> [TendShortcutCatalog.Entry] {
-        let entries = sections.flatMap(\.entries)
-        return highlightedKeys.compactMap { keys in entries.first { $0.keys == keys } }
+    var shown: [TendHostedAgent] { Array(waiting.prefix(Self.limit)) }
+
+    init(_ hosted: [TendHostedAgent]) {
+        let live = hosted.filter { $0.agent.state != "stopped" }
+        running = live.count
+        let asking = live.filter { $0.agent.status.needsAttention && !$0.agent.status.isLimited }
+        waiting = asking.filter { $0.host.local && $0.pane != nil } + asking.filter { !($0.host.local && $0.pane != nil) }
     }
 }
