@@ -14,6 +14,7 @@ struct FleetHomeView: View {
 
     @State private var selectedID: String?
     @State private var showsHosts = false
+    @State private var showsAutomation = false
     @State private var hostFilter: String?
     @State private var projectFilter: String?
     @State private var reviewed = FleetReviewMarks(defaults: .standard)
@@ -44,7 +45,7 @@ struct FleetHomeView: View {
     @State private var changesStart: TaskStart?
     @AppStorage("home.review.scope") private var reviewScope: FleetReviewScope = .day
     @AppStorage(TendPreferences.homeAnimatesMovesKey) private var animatesMoves = true
-    @AppStorage(TendPreferences.homeCardLayoutKey) private var cardLayout: FleetCardLayout = .emphasis
+    @AppStorage(TendPreferences.homeCardLayoutKey) private var cardLayout: FleetCardLayout = .focus
     @Namespace private var cardSpace
     /// Each unit's lane at the last update, to tell which cards moved.
     @State private var lastLanes: [String: FleetLane] = [:]
@@ -132,7 +133,7 @@ struct FleetHomeView: View {
     var body: some View {
         let _ = TendPerf.count("home.body")
         VStack(spacing: 0) {
-            header
+            if cardLayout == .focus { focusHeader } else { header }
             Divider()
             board
         }
@@ -221,17 +222,64 @@ struct FleetHomeView: View {
             filterMenu
             hostsButton
             FleetAutomationButton(model: model) { approvalSeed = FleetApprovalSeed() }
-            Button {
-                model.presentStartTask()
-            } label: {
-                Label("Start task", systemImage: "play.fill")
-            }
-            .buttonStyle(.tendPrimary)
-            .accessibilityIdentifier("tend.startTask.open")
-            .disabled(!homeBoard.isConnected || homeBoard.isStartingWork)
+            startButton
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    /// The waiting-first Home's header: how many wait, and one menu for the
+    /// rest. A filter or a host that is not connected shows by itself, since
+    /// either makes the list shorter than it should be.
+    private var focusHeader: some View {
+        let number = laneNumbers(activeWorks, decisions: decisions, marks: marks).0[.needsYou] ?? FleetLaneNumber(shown: 0)
+        let filtered = hostFilter != nil || projectFilter != nil
+        let offline = homeBoard.hosts.contains { $0.state != "online" }
+        let review = FleetBoard.reviewQueue(allWorks, marks: marks, scope: reviewScope).count
+        return HStack(spacing: 12) {
+            Text(number.shown == 0 && !number.partial ? "Home" : "\(number.text) waiting for you")
+                .font(TendType.page)
+                .monospacedDigit()
+            Spacer(minLength: 8)
+            if filtered { filterMenu }
+            if offline { hostsButton }
+            Menu {
+                Button(review > 0 ? "Review Results (\(review))" : "Review Results") { showsReview = true }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                Divider()
+                Picker("Layout", selection: $cardLayout) {
+                    ForEach(FleetCardLayout.allCases) { Text($0.title).tag($0) }
+                }
+                Menu("Filter") { filterPickers }
+                Button("Hosts…") { showsHosts = true }
+                Button("Automatic Answers…") { showsAutomation = true }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Review, layout, filter, hosts and automatic answers")
+            .accessibilityIdentifier("tend.home.more")
+            .popover(isPresented: Binding(get: { showsHosts && !offline }, set: { showsHosts = $0 }), arrowEdge: .bottom) { hostsPopover }
+            .background {
+                FleetAutomationAnchor(model: model, isPresented: $showsAutomation) { approvalSeed = FleetApprovalSeed() }
+            }
+            startButton
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+
+    private var startButton: some View {
+        Button {
+            model.presentStartTask()
+        } label: {
+            Label("Start task", systemImage: "play.fill")
+        }
+        .buttonStyle(.tendPrimary)
+        .accessibilityIdentifier("tend.startTask.open")
+        .disabled(!homeBoard.isConnected || homeBoard.isStartingWork)
     }
 
     /// Results the person asked for and has not reviewed, in the chosen
@@ -264,29 +312,9 @@ struct FleetHomeView: View {
 
     /// Narrows the board to one host and/or one project.
     private var filterMenu: some View {
-        let all = allWorks
-        // Planned Work counts too: a project with only a plan can be picked.
-        let planned = backlogFeed.shown(on: all)
-        let hosts = Array(Set(all.flatMap(\.hostAliases) + (planned.isEmpty ? [] : [homeBoard.localHostAlias]))).sorted()
-        let projects = Set(all.compactMap(\.project) + planned.map(\.project)
-            + decisionFeed.decisions(model).compactMap(\.project)).sorted()
         let active = hostFilter != nil || projectFilter != nil
         return Menu {
-            Picker("Host", selection: $hostFilter) {
-                Text("All hosts").tag(String?.none)
-                ForEach(hosts, id: \.self) { Text($0).tag(String?.some($0)) }
-            }
-            Picker("Project", selection: $projectFilter) {
-                Text("All projects").tag(String?.none)
-                ForEach(projects, id: \.self) { Text($0).tag(String?.some($0)) }
-            }
-            if active {
-                Divider()
-                Button("Clear Filters") {
-                    hostFilter = nil
-                    projectFilter = nil
-                }
-            }
+            filterPickers
         } label: {
             Label(filterLabel, systemImage: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
         }
@@ -294,6 +322,32 @@ struct FleetHomeView: View {
         .fixedSize()
         .foregroundStyle(active ? Color.accentColor : Color.primary)
         .help("Show one host or one project")
+    }
+
+    @ViewBuilder
+    private var filterPickers: some View {
+        let all = allWorks
+        // Planned Work counts too: a project with only a plan can be picked.
+        let planned = backlogFeed.shown(on: all)
+        let hosts = Array(Set(all.flatMap(\.hostAliases) + (planned.isEmpty ? [] : [homeBoard.localHostAlias]))).sorted()
+        let projects = Set(all.compactMap(\.project) + planned.map(\.project)
+            + decisionFeed.decisions(model).compactMap(\.project)).sorted()
+        let active = hostFilter != nil || projectFilter != nil
+        Picker("Host", selection: $hostFilter) {
+            Text("All hosts").tag(String?.none)
+            ForEach(hosts, id: \.self) { Text($0).tag(String?.some($0)) }
+        }
+        Picker("Project", selection: $projectFilter) {
+            Text("All projects").tag(String?.none)
+            ForEach(projects, id: \.self) { Text($0).tag(String?.some($0)) }
+        }
+        if active {
+            Divider()
+            Button("Clear Filters") {
+                hostFilter = nil
+                projectFilter = nil
+            }
+        }
     }
 
     private var filterLabel: String {
@@ -322,14 +376,18 @@ struct FleetHomeView: View {
         .buttonStyle(.tendGhost)
         .help("Host connections")
         .popover(isPresented: $showsHosts, arrowEdge: .bottom) {
-            FleetHostsPopover(hosts: hosts, select: { host in
-                showsHosts = false
-                model.select(.host(host.alias))
-            }, showLeftovers: {
-                showsHosts = false
-                showsLeftovers = true
-            })
+            hostsPopover
         }
+    }
+
+    private var hostsPopover: some View {
+        FleetHostsPopover(hosts: homeBoard.hosts, select: { host in
+            showsHosts = false
+            model.select(.host(host.alias))
+        }, showLeftovers: {
+            showsHosts = false
+            showsLeftovers = true
+        })
     }
 
     // MARK: - Board
@@ -473,18 +531,13 @@ struct FleetHomeView: View {
         }
     }
 
-    private var board: some View {
-        let _ = TendPerf.count("home.board")
-        let all = FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
-        let decisions = decisions
-        let marks = marks
-        let hidden = Set(all.lazy.filter { marks.hides($0) }.map(\.id))
-        let activeWorks = all.filter { $0.lane != .needsYou || shownIn($0.id, lane: "needs_you") }
-        let works = showsReviewed ? activeWorks : activeWorks.filter { !hidden.contains($0.id) }
-        // The headers' numbers (COUNTS.md): what the filter leaves, and,
-        // while one is set, the whole board's beside it. A reviewed unit
-        // shown again never counts in Finished.
-        let shownCounts = FleetBoard.counts(works: activeWorks, decisions: decisions, marks: marks)
+    /// The headers' numbers (COUNTS.md): what the filter leaves, and, while
+    /// one is set, the whole board's beside it. A reviewed unit shown again
+    /// never counts in Finished; how many there are comes second.
+    private func laneNumbers(
+        _ works: [FleetWork], decisions: [FleetDecision], marks: FleetReviewMarks
+    ) -> ([FleetLane: FleetLaneNumber], reviewed: Int) {
+        let shownCounts = FleetBoard.counts(works: works, decisions: decisions, marks: marks)
         let filtered = hostFilter != nil || projectFilter != nil
         let totals = filtered
             ? FleetBoard.counts(works: allWorks, decisions: decisionFeed.decisions(model), marks: marks)
@@ -499,7 +552,24 @@ struct FleetHomeView: View {
                 partial: lane == .needsYou && partial
             ))
         })
-        let hiddenCount = shownCounts.reviewed
+        return (numbers, shownCounts.reviewed)
+    }
+
+    /// The units on the board under the filters, without what was put off.
+    private var activeWorks: [FleetWork] {
+        FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
+            .filter { $0.lane != .needsYou || shownIn($0.id, lane: "needs_you") }
+    }
+
+    private var board: some View {
+        let _ = TendPerf.count("home.board")
+        let all = FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
+        let decisions = decisions
+        let marks = marks
+        let hidden = Set(all.lazy.filter { marks.hides($0) }.map(\.id))
+        let activeWorks = activeWorks
+        let works = showsReviewed ? activeWorks : activeWorks.filter { !hidden.contains($0.id) }
+        let (numbers, hiddenCount) = laneNumbers(activeWorks, decisions: decisions, marks: marks)
         // A unit, or (picked from the compact list) a decision.
         let selected = all.first { $0.id == selectedID }
         let selectedDecision = selected == nil
@@ -520,15 +590,15 @@ struct FleetHomeView: View {
                         // XCTest and Voice Control could not press Create PR…,
                         // Commit Them or Clean up… where the mouse can. Close
                         // (or Esc) brings the board back.
-                        .accessibilityHidden(shownID != nil && floats)
-                    if shownID != nil, !floats {
+                        .accessibilityHidden(shownID != nil && floats && cardLayout != .focus)
+                    if shownID != nil, !floats, cardLayout != .focus {
                         Divider()
                         detailPanel(work: selected, decision: selectedDecision)
                             .frame(width: 400)
                             .transition(.move(edge: .trailing))
                     }
                 }
-                if shownID != nil, floats {
+                if shownID != nil, floats, cardLayout != .focus {
                     detailPanel(work: selected, decision: selectedDecision)
                         .frame(width: min(400, geometry.size.width - 40))
                         .background(.background)
@@ -542,7 +612,8 @@ struct FleetHomeView: View {
         // A decision opens in the panel only from the compact list; the
         // cards answer it in place.
         .onChange(of: cardLayout) { layout in
-            if layout == .emphasis, selectedID?.hasPrefix("decision:") == true { selectedID = nil }
+            // The waiting-first Home picks its own item; the board starts closed.
+            if layout == .emphasis { selectedID = nil }
         }
         .task(id: pendingMessageID) {
             guard let pendingMessageID else { return }
@@ -562,7 +633,7 @@ struct FleetHomeView: View {
             projectFilter = nil
             selectedID = pendingUnitID
         }
-        .onExitCommand { selectedID = nil }
+        .onExitCommand { if cardLayout != .focus { selectedID = nil } }
         // Display filters hide units; they are not gone. Prune review marks
         // against the whole board.
         .onAppear { lastLanes = Dictionary(allWorks.map { ($0.id, $0.lane) }, uniquingKeysWith: { first, _ in first }) }
@@ -739,6 +810,13 @@ struct FleetHomeView: View {
                 reviewed: reviewedCount
             ) {
                 FleetEmptyBoard(model: model, showSessions: queueIsShown)
+            } else if cardLayout == .focus {
+                focusHome(
+                    works: works, decisions: decisions, numbers: numbers,
+                    note: decisionNote ?? backlogFeed.problem ?? queueProblem,
+                    elsewhere: deferred.count + waiting.count + account.count + olderFYI.count + backlog.count + queued.count
+                        + (fyi?.decisions.count ?? 0) + (cantAnswer?.count ?? 0)
+                )
             } else {
                 HStack(alignment: .top, spacing: 12) {
                     // A failed backlog read shows its column with the reason.
@@ -829,6 +907,46 @@ struct FleetHomeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
+    }
+
+    private func focusHome(
+        works: [FleetWork], decisions: [FleetDecision], numbers: [FleetLane: FleetLaneNumber], note: String?, elsewhere: Int
+    ) -> some View {
+        // Possible helpers, empty sessions and results over a day old stay
+        // on the board, where their rows say how many there are.
+        let main = { (work: FleetWork) in !work.isProbableHelper && !work.isEmptySession }
+        let finished = works.filter { $0.lane == .finished && main($0) && FleetBoard.isRecent($0) }
+        return FleetFocusHome(
+            model: model,
+            items: FleetBoard.yourTurn(works: works.filter { $0.lane == .needsYou }, decisions: decisions),
+            note: note,
+            running: works.filter { $0.lane == .running },
+            runningNumber: numbers[.running]?.shown ?? 0,
+            finished: finished,
+            finishedNumber: numbers[.finished]?.shown ?? 0,
+            elsewhere: elsewhere,
+            selectedID: $selectedID,
+            showBoard: { cardLayout = .emphasis },
+            open: open,
+            later: laterMenu,
+            decisionDetail: { decision in
+                let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        decisionCard(decision, autoLoadChanges: true) { revisionTarget = $0 }
+                        if let asker {
+                            Button("Open Agent") { open(asker) }.buttonStyle(.tendSecondary)
+                        }
+                    }
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .id(decision.id)
+            },
+            inspector: { inspector($0) },
+            reply: { work in FleetReplyField(work: work, draft: draftBinding(work.id), submit: { submit(for: work.id) }) }
+        )
     }
 
     private func draftBinding(_ workID: String) -> Binding<FleetReplyDraft> {
@@ -1261,7 +1379,7 @@ struct FleetLaneColumn: View {
     @ViewBuilder
     private func workCard(_ work: FleetWork) -> some View {
         switch layout {
-        case .emphasis:
+        case .focus, .emphasis:
             FleetWorkCard(
                 work: work,
                 isSelected: work.id == selectedID,

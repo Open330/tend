@@ -1,6 +1,306 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ waiting for you" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내 답을 기다리는 것 %@건"
+          }
+        }
+      }
+    },
+    "%lld finished" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "끝남 %lld"
+          }
+        }
+      }
+    },
+    "%lld set aside, notes and planned" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "미룸·알림·예정 %lld"
+          }
+        }
+      }
+    },
+    "%lld waiting for you (%@)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내 답을 기다리는 것 %lld건 (%@)"
+          }
+        }
+      }
+    },
+    "%lld working" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 중 %lld"
+          }
+        }
+      }
+    },
+    "Agents are working. The menu bar shows when one stops for you." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 작업 중입니다. 답이 필요해지면 메뉴 막대에 표시됩니다."
+          }
+        }
+      }
+    },
+    "Answer in the agent's own terminal" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트의 터미널에서 직접 답합니다"
+          }
+        }
+      }
+    },
+    "Answered. This agent is no longer waiting for you." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "답했습니다. 이 에이전트는 더 기다리지 않습니다."
+          }
+        }
+      }
+    },
+    "Automatic Answers…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "자동 응답…"
+          }
+        }
+      }
+    },
+    "Back to the Question" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "질문으로 돌아가기"
+          }
+        }
+      }
+    },
+    "Could not open the agent's terminal." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트의 터미널을 열지 못했습니다."
+          }
+        }
+      }
+    },
+    "Hosts…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "호스트…"
+          }
+        }
+      }
+    },
+    "Its terminal" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 터미널"
+          }
+        }
+      }
+    },
+    "Layout" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "배치"
+          }
+        }
+      }
+    },
+    "Leave this one waiting and show the next" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이건 그대로 두고 다음 것을 봅니다"
+          }
+        }
+      }
+    },
+    "Next" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다음"
+          }
+        }
+      }
+    },
+    "No agent is working. Start a task, or open an agent in a terminal." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 중인 에이전트가 없습니다. 작업을 시작하거나 터미널에서 에이전트를 여세요."
+          }
+        }
+      }
+    },
+    "Nobody is waiting for you" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "답을 기다리는 에이전트가 없습니다"
+          }
+        }
+      }
+    },
+    "Open in a Tab" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "탭에서 열기"
+          }
+        }
+      }
+    },
+    "Open the board, which also has older results and helpers" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오래된 결과와 보조 에이전트까지 있는 보드를 엽니다"
+          }
+        }
+      }
+    },
+    "Review Results" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과 검토"
+          }
+        }
+      }
+    },
+    "Review Results (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과 검토 (%lld)"
+          }
+        }
+      }
+    },
+    "Review, layout, filter, hosts and automatic answers" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "검토, 배치, 필터, 호스트, 자동 응답"
+          }
+        }
+      }
+    },
+    "Show everything on the board" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "보드에서 모두 보기"
+          }
+        }
+      }
+    },
+    "Stop Typing" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "입력 끝내기"
+          }
+        }
+      }
+    },
+    "Task Details" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 자세히"
+          }
+        }
+      }
+    },
+    "Type Here" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "여기에 입력"
+          }
+        }
+      }
+    },
+    "Typing goes to this agent" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "입력이 이 에이전트로 갑니다"
+          }
+        }
+      }
+    },
+    "Waiting first" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기다리는 것 먼저"
+          }
+        }
+      }
+    },
+    "Waiting first shows who waits for you and the terminal of the one you are answering. Board shows everything in columns, and Compact list shows it as rows." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기다리는 것 먼저는 답을 기다리는 에이전트와 지금 답하는 에이전트의 터미널을 보여 줍니다. 보드는 모든 항목을 열로, 간결한 목록은 줄로 보여 줍니다."
+          }
+        }
+      }
+    },
     "%lld more on Home" : {
       "localizations" : {
         "ko" : {
@@ -27265,16 +27565,6 @@
         }
       }
     },
-    "Status emphasis" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "상태 강조"
-          }
-        }
-      }
-    },
     "Compact list" : {
       "localizations" : {
         "ko" : {
@@ -27285,32 +27575,12 @@
         }
       }
     },
-    "Card layout" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "카드 레이아웃"
-          }
-        }
-      }
-    },
     "Card layout: status emphasis or compact list" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "카드 레이아웃: 상태 강조 또는 간결한 목록"
-          }
-        }
-      }
-    },
-    "Status emphasis shows each item as a card with its question and choices. Compact list shows one row per item and opens the details beside the board." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "상태 강조는 항목마다 질문과 선택지를 담은 카드로 보여 줍니다. 간결한 목록은 항목마다 한 줄로 보여 주고, 고르면 보드 옆에 자세한 내용을 엽니다."
           }
         }
       }

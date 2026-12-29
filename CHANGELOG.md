@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A follow-up that names no `work` is refused when this device sent the same text, or one starting with the same issue key, to another agent in the same folder in the last minute and it is still open. A short text such as "continue" counts as the same only by its issue key.
 - A follow-up that waits for files another agent holds asks again at most once an hour, where it was every ten minutes, and at once when a follow-up it was waiting behind ends.
+- Home in the Mac app opens on what waits for you: a list on the left, and on the right the question you are answering, its choices as buttons and the agent's own terminal, where you can type. After an answer it shows the next one, and it stays put while you type. Working and finished agents fold under the list. Filter, hosts, review and automatic answers are in the ••• menu. The columns are still there as the Board layout, in that menu and in Settings.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
 ### Fixed

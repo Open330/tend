@@ -220,7 +220,7 @@ private func board(_ layout: FleetCardLayout, works: [FleetWork], decisions: [Fl
 
 @Test func theCardLayoutIsStoredByName() {
     // @AppStorage keeps the raw value; a renamed case would reset everyone.
-    #expect(FleetCardLayout.allCases.map(\.rawValue) == ["emphasis", "compact"])
+    #expect(FleetCardLayout.allCases.map(\.rawValue) == ["focus", "emphasis", "compact"])
     #expect(FleetCardLayout(rawValue: "compact") == .compact)
 }
 
