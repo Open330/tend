@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A follow-up that waits for files another agent holds asks again at most once an hour, where it was every ten minutes, and at once when a follow-up it was waiting behind ends.
 - A follow-up that its host says it never received is asked about once a day, where it was every six hours, when it names no `work`, has expired and is more than a day old. Its alert stays.
 - Home in the Mac app opens on what waits for you: a list on the left, and on the right the question you are answering, its choices as buttons and the agent's own terminal, where you can type. After an answer it shows the next one, and it stays put while you type. Working and finished agents fold under the list. Filter, hosts, review and automatic answers are in the ••• menu. The columns are still there as the Board layout, in that menu and in Settings.
+- Tend for Mac: a finished task whose result waits for your decision shows that decision first, with the agent's own options as the buttons and a line saying that Tend itself merges nothing. The menu bar and Command Center show the same number as Home, and `tend --help` names `tend go`.
 - The Mac app's Welcome Guide has three pages instead of seven: which agent waits for you, with a button that opens it ready to type; notifications; and what this Mac still needs. The rest is in the Mac Usage Guide.
 
 ### Fixed

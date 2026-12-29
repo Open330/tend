@@ -71,6 +71,7 @@ item; one that starts closes it.
 | Where | |
 |---|---|
 | Action row | option rows (when the asker offered options), then **Accept result** · **Return…** |
+| On the Mac, with options | the options are the ways to accept: one line says the choice goes to the asker and Tend merges nothing itself, then **Return for changes**. **Accept Without Choosing** is in ⋯ |
 | An option chosen | composer with the option shown; **Cancel** · **Accept result** (primary) |
 | Return composer | field "Note for the asker (optional)" / "요청자에게 남길 메모 (선택)"; **Cancel** · **Return** (primary, enabled without text) |
 | ⋯ | **Withdraw** / 철회 |

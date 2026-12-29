@@ -58,6 +58,7 @@ struct WorkCommandCenterView: View {
 
                 CommandCenterStatusLine(
                     attention: model.attention,
+                    needsYou: model.homeTurnCount,
                     working: workingCount,
                     work: model.workGroups.count,
                     hosts: model.fleetHosts.count,
@@ -476,6 +477,8 @@ struct WorkCommandCenterView: View {
 /// opens the Inbox; every count that can open its list is a button.
 private struct CommandCenterStatusLine: View {
     @ObservedObject var attention: TendAgentAttentionCenter
+    /// Your turn's number, the one Home shows.
+    let needsYou: Int
     let working: Int
     let work: Int
     let hosts: Int
@@ -483,7 +486,6 @@ private struct CommandCenterStatusLine: View {
     let openWork: () -> Void
     let openHosts: () -> Void
 
-    private var needsYou: Int { attention.summary.agents + attention.summary.decisions }
     private var limited: Int { attention.summary.limited }
 
     var body: some View {

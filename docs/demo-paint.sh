@@ -58,10 +58,12 @@ case "$state" in
     printf '  %s▶ working…%s\n' "$C_BLUE" "$C_RESET"
     ;;
   approval)
-    printf '  %s⏸  Approval required%s\n' "$C_YELLOW" "$C_RESET"
-    printf '     %s$ rg -n "token" --type rust -g '\''!tests/'\''%s\n\n' "$C_BOLD" "$C_RESET"
-    printf '     %s[y]%s yes   %s[n]%s no   %s[a]%s yes, and don'\''t ask again\n' \
-      "$C_GREEN" "$C_RESET" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+    # As Codex's own dialog is: Tend reads the command off this screen.
+    printf '  %sWould you like to run the following command?%s\n\n' "$C_BOLD" "$C_RESET"
+    printf '  %s$ rg -n "token" --type rust -g '\''!tests/'\''%s\n\n' "$C_BOLD" "$C_RESET"
+    printf '%s› 1. Yes, proceed (y)%s\n' "$C_GREEN" "$C_RESET"
+    printf '  2. No, and tell Codex what to do differently (esc)\n\n'
+    printf '  %sPress enter to confirm or esc to cancel%s\n' "$C_DIM" "$C_RESET"
     ;;
   choice)
     printf '%s────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"

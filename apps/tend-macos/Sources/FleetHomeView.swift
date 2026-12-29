@@ -1527,6 +1527,14 @@ private struct FleetWorkInspector: View {
     let decisionCard: (FleetDecision) -> FleetDecisionCard
     let viewChanges: ((TaskStart?) -> Void)?
 
+    /// Finished, with a question or a reported result still open.
+    private var decidesFirst: Bool {
+        work.lane == .finished && decisions.contains(where: \.isYourTurn)
+    }
+
+    /// The field for another instruction, opened beside an open decision.
+    @State private var instructs = false
+
     private var workGroup: TendWorkGroup? {
         guard case .work(let identity) = work.source else { return nil }
         return model.workGroups.first { $0.identity == identity }
@@ -1593,7 +1601,9 @@ private struct FleetWorkInspector: View {
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                     }
-                    now
+                    // A result waiting for a decision is the one thing to do
+                    // here; what the agent said last comes after it.
+                    if !decidesFirst { now }
                     TaskResultSection(
                         source: TaskResult.changesSource(for: work),
                         work: TaskResult.localWork(work),
@@ -1605,6 +1615,7 @@ private struct FleetWorkInspector: View {
                         runGroup: workGroup,
                         finish: finishRow
                     )
+                    if decidesFirst { now }
                     section("Stages") {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(work.stages.enumerated()), id: \.offset) { index, stage in
@@ -1645,7 +1656,7 @@ private struct FleetWorkInspector: View {
             Text(laneTitle)
                 .font(TendType.label.weight(.semibold))
                 .foregroundStyle(tint)
-            Text(work.headline)
+            Text(finishedSilently ? String(localized: "Its turn ended without a message.") : work.headline)
                 .font(TendType.body.weight(work.lane == .needsYou ? .semibold : .regular))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
@@ -1678,7 +1689,12 @@ private struct FleetWorkInspector: View {
                 .id(focus.id)
             } else if work.focus.map({ FleetBlockerAction.canControl($0, model: model) }) == true,
                       FleetBoard.replyTarget(for: work) != nil || !draft.isIdle {
-                FleetReplyField(work: work, draft: $draft, submit: submit)
+                if decidesFirst, !instructs, draft.isIdle {
+                    Button("Give another instruction…") { instructs = true }
+                        .buttonStyle(.tendGhost)
+                } else {
+                    FleetReplyField(work: work, draft: $draft, submit: submit)
+                }
             }
             if work.lane == .needsYou {
                 if let focus = work.focus {
@@ -1726,7 +1742,8 @@ private struct FleetWorkInspector: View {
                         .buttonStyle(.tendGhost)
                         .help("Write a rule so Tend approves this command on its own")
                 }
-                if work.lane == .finished && !isReviewed {
+                // The open decision is what clears a unit that has one.
+                if work.lane == .finished && !isReviewed && !decidesFirst {
                     Spacer(minLength: 0)
                     Button(action: markReviewed) {
                         Label("Mark reviewed", systemImage: "checkmark")
@@ -1758,6 +1775,11 @@ private struct FleetWorkInspector: View {
                 .buttonStyle(.tendSecondary)
                 .controlSize(.small)
         }
+    }
+
+    /// Only the agent's state to show, which says nothing about a result.
+    private var finishedSilently: Bool {
+        work.lane == .finished && work.focus?.agent.state == "idle" && work.headline == work.focus?.agent.status.label()
     }
 
     private var laneTitle: String {

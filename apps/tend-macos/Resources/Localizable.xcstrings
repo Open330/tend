@@ -61,6 +61,56 @@
         }
       }
     },
+    "Give another instruction…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 지시 하기…"
+          }
+        }
+      }
+    },
+    "Its turn ended without a message." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지 없이 차례가 끝났습니다."
+          }
+        }
+      }
+    },
+    "Accept Without Choosing" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고르지 않고 수락"
+          }
+        }
+      }
+    },
+    "Your choice goes to the agent that asked. Tend does not merge or publish anything itself." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고른 답은 물어본 에이전트에게 전해집니다. Tend가 직접 병합하거나 공개하지는 않습니다."
+          }
+        }
+      }
+    },
+    "No code changes came with this result." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 결과에는 코드 변경이 없습니다."
+          }
+        }
+      }
+    },
     "%@ waiting for you" : {
       "localizations" : {
         "ko" : {

@@ -122,6 +122,12 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
         if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty { return message }
         return reason ?? String(localized: "The changes are not available")
     }
+
+    /// The result was filed without any code to show, which is no fault: a
+    /// report or an answer has none.
+    var hasNoCode: Bool {
+        ["no_checkout_record", "no_start_snapshot", "no_revision", "no_base_commit"].contains(reason)
+    }
 }
 
 // MARK: - Store
@@ -272,6 +278,8 @@ struct ResultChangesView: View {
                 case .loaded(let evidence)?:
                     if evidence.isAvailable {
                         available(evidence)
+                    } else if evidence.hasNoCode {
+                        line(String(localized: "No code changes came with this result.")).help(evidence.unavailableText)
                     } else if entry.retryable {
                         retryRow(evidence.unavailableText)
                     } else {

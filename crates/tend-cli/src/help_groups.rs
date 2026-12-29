@@ -127,7 +127,7 @@ pub(crate) fn examples(language: UiLanguage) -> String {
         "See all commands with `tend --help --all`.",
         "모든 명령을 보려면 `tend --help --all`을 실행하세요.",
     );
-    format!("  # {observe}\n  tend watch\n\n  # {start}\n  tend new \"{prompt}\"\n\n  # {answer}\n  tend attend\n\n{all}\n\n")
+    format!("  # {observe}\n  tend watch\n\n  # {start}\n  tend new \"{prompt}\"\n\n  # {answer}\n  tend go\n\n{all}\n\n")
 }
 
 pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
@@ -244,7 +244,7 @@ mod tests {
         }
         assert!(crate::Args::try_parse_from(["tend", "status-line", "--needs-attention"]).is_ok());
         let help = grouped_commands(&command, false);
-        assert!(help.contains("tend attend"));
+        assert!(help.contains("tend go"));
         assert!(grouped_commands(&command, true).contains("attend (go)"));
         assert!(!help.contains("relay"));
     }
@@ -264,7 +264,7 @@ mod tests {
             assert_eq!(examples.len(), 3, "{everyday}");
             assert_eq!(examples[0], "watch");
             assert!(examples[1].starts_with("new \""), "{everyday}");
-            assert_eq!(examples[2], "attend");
+            assert_eq!(examples[2], "go");
             assert!(everyday.contains("--help --all"));
             assert!(!everyday.contains("doctor"));
         }

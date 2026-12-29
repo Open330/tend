@@ -1225,6 +1225,9 @@ struct FleetDecisionCard: View {
             if let link = dashboardLink {
                 Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
             } else if canWithdraw {
+                if canAcceptPlainly {
+                    Button("Accept Without Choosing", action: acceptPlainly)
+                }
                 Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
             }
             if decline != nil {
@@ -1242,6 +1245,9 @@ struct FleetDecisionCard: View {
             Menu {
                 if let openAsker {
                     Button("Open Agent", action: openAsker)
+                }
+                if canAcceptPlainly {
+                    Button("Accept Without Choosing", action: acceptPlainly)
                 }
                 if canWithdraw {
                     Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
@@ -1489,6 +1495,12 @@ struct FleetDecisionCard: View {
                         }
                     }
                 }
+                if !decision.isHumanRequest {
+                    Text("Your choice goes to the agent that asked. Tend does not merge or publish anything itself.")
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             otherActions
         }
@@ -1509,16 +1521,28 @@ struct FleetDecisionCard: View {
                         .buttonStyle(decision.asksUnlisted(at: Date()) ? TendButtonStyle.tendSecondary : TendButtonStyle.tendGhost)
                         .help(String(localized: "Close this question without answering it"))
                 }
-            case .review(let item):
-                Button("Accept result") {
-                    if item.patchIncomplete != nil { compose(.answer) }
-                    else { Task { _ = await decide(.accepted, nil) } }
+            case .review:
+                // The asker's options are the ways to accept; accepting
+                // without one is in the overflow menu.
+                if decision.options.isEmpty {
+                    Button("Accept result", action: acceptPlainly)
+                        .buttonStyle(.tendSecondary)
                 }
-                    .buttonStyle(.tendSecondary)
                 Button("Return for changes") { compose(.decline) }
                     .buttonStyle(.tendGhost)
             }
         }
+    }
+
+    private func acceptPlainly() {
+        guard case .review(let item) = decision.source else { return }
+        if item.patchIncomplete != nil { compose(.answer) } else { Task { _ = await decide(.accepted, nil) } }
+    }
+
+    /// Accepting without one of the asker's options.
+    private var canAcceptPlainly: Bool {
+        if case .review = decision.source { return !decision.decidedElsewhere && !decision.options.isEmpty }
+        return false
     }
 
     private var composerPlaceholder: String {
