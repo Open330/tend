@@ -26,12 +26,15 @@ struct FleetChoiceDialog: Equatable, Sendable {
     let options: [Option]
     /// The option the dialog's cursor is on.
     var selected: Int?
+    /// What stands above `question` in the same dialog when it is too long
+    /// to repeat in full: a permission about a long command or an edit.
+    var before: String? = nil
 
     var isMultipleSelection: Bool { options.contains { $0.isChecked != nil } }
     var checkedNumbers: Set<Int> { Set(options.filter { $0.isChecked == true }.map(\.number)) }
 
     func isSameQuestion(as other: Self) -> Bool {
-        question == other.question && isMultipleSelection == other.isMultipleSelection
+        question == other.question && before == other.before && isMultipleSelection == other.isMultipleSelection
             && options.map(\.definition) == other.options.map(\.definition)
     }
 
@@ -110,7 +113,7 @@ struct FleetChoiceDialog: Equatable, Sendable {
         var question: [String] = []
         var blanks = 0
         var cursor = first.index - 1
-        while cursor >= 0, question.count < 12 {
+        while cursor >= 0 {
             let line = lines[cursor].trimmingCharacters(in: CharacterSet(charactersIn: "│ "))
             if line.hasPrefix("─") || line.hasPrefix("╭") || line.hasPrefix("┌") { break }
             if line.isEmpty {
@@ -120,13 +123,18 @@ struct FleetChoiceDialog: Equatable, Sendable {
                 continue
             }
             blanks = 0
+            // Codex titles its dialog with the question and puts the command
+            // or edit under it: what is above is the conversation.
+            let isTitle = !question.isEmpty && line.hasPrefix("Would you like to ") && line.hasSuffix("?")
             question.insert(line, at: 0)
+            if isTitle { break }
             if line.hasPrefix("☐") || line.hasPrefix("☒") { break }
             cursor -= 1
         }
-        let text = question.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let before = question.count > 12 ? question.dropLast(12).joined(separator: "\n") : nil
+        let text = question.suffix(12).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return FleetChoiceDialog(question: text, options: options, selected: selected)
+        return FleetChoiceDialog(question: text, options: options, selected: selected, before: before)
     }
 
     /// The dialog `screen` waits in now: nil when an empty or waiting input

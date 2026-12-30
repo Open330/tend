@@ -157,6 +157,8 @@ struct FleetAgentQuestion<Reply: View>: View {
     /// Told what the choices' own read of the screen found.
     var onRead: (FleetChoiceDialog?) -> Void = { _ in }
     @ViewBuilder let reply: () -> Reply
+    /// Its permission dialog was read, and the choices below repeat it.
+    @State private var saysRequest = false
 
     var body: some View {
         let canType = FleetBlockerAction.canControl(hosted, model: model)
@@ -164,9 +166,12 @@ struct FleetAgentQuestion<Reply: View>: View {
         let picks = ["waiting_input", "waiting_choice"].contains(hosted.agent.state) && (canType || (hosted.host.local && provider))
         VStack(alignment: .leading, spacing: 10) {
             // A choice read off the screen says its own question.
-            if provider || !picks { questionText }
+            if (provider && !saysRequest) || !picks { questionText }
             if picks {
-                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine, onRead: onRead) {
+                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine, showsTerminal: hasTerminal, onRead: {
+                    saysRequest = $0 != nil
+                    onRead($0)
+                }) {
                     VStack(alignment: .leading, spacing: 10) {
                         questionText
                         reply()

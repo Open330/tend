@@ -91,6 +91,7 @@ struct DesignCaptureTests {
         defer { window.close() }
         // Its status bar says "Connecting" for its first seconds.
         try await window.settle(seconds: 4)
+        for _ in 0..<20 where window.text().contains("Connecting") { try await window.settle(seconds: 1) }
         for (layout, name) in [(FleetCardLayout.focus, "home"), (.emphasis, "home-board"), (.compact, "home-compact")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             model.select(.workBoard)
@@ -162,6 +163,8 @@ struct DesignCaptureTests {
         }
 
         model.presentStartTask()
+        // A busy runner takes longer to put the sheet up.
+        for _ in 0..<10 where window.sheetImage() == nil { try await window.settle(seconds: 1) }
         try await window.settle(seconds: 2)
         if let sheet = window.sheetImage() { try write(sheet, text: window.sheetText(), name: "home-start-work", scheme: scheme) }
         model.isPresentingWorkStart = false
@@ -170,6 +173,7 @@ struct DesignCaptureTests {
         for (selection, name) in [(TendSidebarSelection.watch, "explore"), (.inbox, "inbox"), (.ask, "ask")] {
             model.select(selection)
             try await window.settle(seconds: 3)
+            for _ in 0..<10 where window.text().contains("Opening live screen") { try await window.settle(seconds: 1) }
             try write(window.image(), text: window.text(), name: name, scheme: scheme)
         }
 

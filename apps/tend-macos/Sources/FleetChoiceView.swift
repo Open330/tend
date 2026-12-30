@@ -13,6 +13,8 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// What someone else read as the question on that screen; the panel
     /// reads its dialog again when it changes.
     let screenLine: String?
+    /// The agent's live terminal is on screen right below.
+    let showsTerminal: Bool
     /// Told of every dialog read here, and of a screen without one.
     let onRead: (FleetChoiceDialog?) -> Void
     @ViewBuilder var fallback: () -> Fallback
@@ -53,10 +55,11 @@ struct FleetChoicePanel<Fallback: View>: View {
         !ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ownWordsFor != fingerprint
     }
 
-    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, onRead: @escaping (FleetChoiceDialog?) -> Void = { _ in }, @ViewBuilder fallback: @escaping () -> Fallback) {
+    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, showsTerminal: Bool = false, onRead: @escaping (FleetChoiceDialog?) -> Void = { _ in }, @ViewBuilder fallback: @escaping () -> Fallback) {
         self.model = model
         self.hosted = hosted
         self.screenLine = screenLine
+        self.showsTerminal = showsTerminal
         self.onRead = onRead
         self.fallback = fallback
     }
@@ -66,7 +69,14 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// cancellation showed as an error and started the read over.
     var body: some View {
         if Self.providerWait(hosted) {
-            FleetProviderPermissionPanel(model: model, hosted: hosted)
+            // The request tendd holds for this agent, or, when it holds
+            // none, the agent's own dialog on its screen.
+            FleetProviderPermissionPanel(model: model, hosted: hosted) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if dialog != nil || error != nil { choiceBody }
+                }
+                .task(id: readKey) { await load() }
+            }
         } else {
             paneChoice
         }
@@ -95,7 +105,15 @@ struct FleetChoicePanel<Fallback: View>: View {
                 fallback()
             }
         }
-        .task(id: [hosted.agent.stateEnteredAt, hosted.agent.lastNotification, screenLine]) { await load() }
+        .task(id: readKey) { await load() }
+    }
+
+    private var readKey: [String?] { [hosted.agent.stateEnteredAt, hosted.agent.lastNotification, screenLine] }
+
+    /// A permission too long to repeat here, with no terminal below to read
+    /// it in: nothing to press without having seen what it allows.
+    private var isUnseenRequest: Bool {
+        dialog?.before != nil && Self.providerWait(hosted) && !showsTerminal
     }
 
     private var choiceBody: some View {
@@ -115,7 +133,20 @@ struct FleetChoicePanel<Fallback: View>: View {
                 .help("Read the screen again")
                 .disabled(loading || sending)
             }
-            if let dialog {
+            if let dialog, isUnseenRequest {
+                Text(verbatim: FleetScreenQuestion.line(dialog))
+                    .font(TendType.section)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("The request is too long to show here. Answer in its terminal.")
+                    .font(TendType.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let dialog {
+                if dialog.before != nil, Self.providerWait(hosted) {
+                    Text("The whole request is in its terminal below.")
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                }
                 Text(dialog.question)
                     .font(TendType.section)
                     .fixedSize(horizontal: false, vertical: true)
@@ -387,9 +418,11 @@ struct FleetChoicePanel<Fallback: View>: View {
 /// Another agent in the same unit that waits on the person: who it is, what
 /// it asks, and its own answer, so one unit with several asking agents does
 /// not hide all but the first.
-struct FleetProviderPermissionPanel: View {
+struct FleetProviderPermissionPanel<Screen: View>: View {
     let model: AppModel
     let hosted: TendHostedAgent
+    /// Shown while tendd holds no request of this agent.
+    @ViewBuilder let onScreen: () -> Screen
     @State private var approvals: [TendProviderApproval] = []
     @State private var resolved: Set<String> = []
     @State private var sending: Set<String> = []
@@ -421,6 +454,7 @@ struct FleetProviderPermissionPanel: View {
             } else if approvals.contains(where: { resolved.contains($0.id) }) {
                 Text("Sent to the agent.").font(TendType.detail).foregroundStyle(.secondary)
             }
+            if approvals.isEmpty { onScreen() }
         }
         .task(id: hosted.id) {
             guard hosted.host.local else { return }

@@ -1036,6 +1036,7 @@ struct FleetReviewRequests: View {
                             .font(TendType.meta)
                             .foregroundStyle(.orange)
                     }
+                    // Room for one whole card before the results below.
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(decisions) { decision in
@@ -1043,8 +1044,10 @@ struct FleetReviewRequests: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 340)
+                    .frame(maxHeight: 380)
+                    .layoutPriority(1)
                 }
+                .layoutPriority(1)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
                 Divider()
