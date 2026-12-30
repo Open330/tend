@@ -111,6 +111,10 @@ Each window has two shares for them, prefixed `queue_` or
 
 ## Readiness check
 
+For the [reliability verification procedure](RELIABILITY.md), combine a fresh
+check with the age of the scheduled report, build identity and the state of
+pending work.
+
 From a source checkout, `scripts/check-tend-readiness.py` checks this machine's
 CLI, running tendd, Fleet coverage, dashboard, notifier and the `tend health`
 verdicts. It uses the `tend` on `PATH`. It is read-only: it uses no SSH, starts
