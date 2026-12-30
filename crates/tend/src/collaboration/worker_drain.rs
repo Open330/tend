@@ -185,18 +185,18 @@ pub(super) fn load_drains(conn: &Connection) -> Result<Vec<WorkerDrainRecord>, C
     Ok(records)
 }
 
-/// How long a stop's count of running background agents is believed. When
-/// they end Claude takes another turn, whose stop counts again; should that
-/// stop be lost, the count must not keep an idle worker for good.
-const BACKGROUND_AGENTS_BELIEVED: time::Duration = time::Duration::hours(24);
+/// How long a report that subagents run is believed. When they end Claude
+/// takes another turn, whose stop reports again; should that stop be lost,
+/// the old report must not keep an idle worker for good.
+const SUBAGENTS_BELIEVED: time::Duration = time::Duration::hours(24);
 
-fn runs_background_agents(agent: &Agent, now: OffsetDateTime) -> bool {
-    agent.background.is_some_and(|work| {
-        work.agents > 0
-            && work
-                .at
-                .is_none_or(|at| now - at < BACKGROUND_AGENTS_BELIEVED)
-    })
+fn runs_subagents(agent: &Agent, now: OffsetDateTime) -> bool {
+    let recent = |at: OffsetDateTime| now - at < SUBAGENTS_BELIEVED;
+    agent.subagents.iter().any(|s| recent(s.started_at))
+        // A count stored before counts carried their time is as old as the state.
+        || agent.background.is_some_and(|work| {
+            work.agents > 0 && recent(work.at.unwrap_or(agent.state_entered_at))
+        })
 }
 
 impl CollaborationStore {
@@ -525,8 +525,7 @@ impl CollaborationStore {
         } else if row.is_none() {
             "unknown_agent_row"
         } else if row.is_some_and(|a| {
-            !a.subagents.is_empty()
-                || runs_background_agents(a, OffsetDateTime::now_utc())
+            runs_subagents(a, OffsetDateTime::now_utc())
                 || a.workload.process_count > 0
                 || a.workload.subagent_count > 0
         }) {

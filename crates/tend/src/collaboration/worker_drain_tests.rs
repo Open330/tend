@@ -324,4 +324,26 @@ async fn a_worker_whose_subagents_run_in_the_background_is_not_retired() {
             candidate.reason
         );
     }
+
+    // Neither a listed subagent nor a count without its time is believed for
+    // good.
+    let row = registry.by_session(&claude.agent_session_id).await.unwrap();
+    for (hours_ago, kept) in [(1, true), (25, false)] {
+        let at = now - time::Duration::hours(hours_ago);
+        let mut listed = row.clone();
+        listed.subagents = vec![crate::state::Subagent {
+            kind: "Explore".into(),
+            description: None,
+            started_at: at,
+        }];
+        let mut counted = row.clone();
+        counted.state_entered_at = at;
+        counted.background = Some(crate::state::BackgroundWork {
+            agents: 1,
+            ..Default::default()
+        });
+        for row in [listed, counted] {
+            assert_eq!(runs_subagents(&row, now), kept, "{hours_ago}h ago");
+        }
+    }
 }
