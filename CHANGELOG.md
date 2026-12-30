@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- A follow-up without a `work` id that repeats, word for word, one this device sent to another agent in the same folder is refused while that one is open, for up to an hour, and for ten minutes after it completed. It was refused only in the first minute. After a failure it can be sent again. The same issue key with other text still counts for one minute.
+
 ### Fixed
 - An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
 - `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
