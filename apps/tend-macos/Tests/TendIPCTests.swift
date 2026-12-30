@@ -6567,6 +6567,7 @@ func panePreviewWakesImmediatelyWhenApplicationBecomesActive() async throws {
     }
     #expect(model.screenText.contains("echo"), "Resume must not wait for the five-second idle backoff")
     #expect(model.columns > 0)
+    #expect(model.shownScreen?.contains("$ echo") == true, "What a permission is answered from is the screen drawn")
     polling.cancel()
     await polling.value
 }

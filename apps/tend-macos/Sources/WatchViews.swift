@@ -13,6 +13,8 @@ struct WatchLivePanePanel: View {
     var screenLine: String? = nil
     /// The agent waits and its screen was not read yet.
     var screenUnread = false
+    /// Told of the screen the preview shows.
+    var onScreen: ((String?) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
     @State private var sending = false
@@ -109,7 +111,8 @@ struct WatchLivePanePanel: View {
                 PaneCaptureView(
                     client: model.client,
                     target: TendPaneTarget(host: pane.host, pane: pane.pane),
-                    showsHeader: false
+                    showsHeader: false,
+                    onScreen: onScreen
                 )
                 .id(pane.id)
                 .help(canAttach ? "Press Type Here to type in this terminal" : "Read-only pane preview")
@@ -755,6 +758,8 @@ struct FleetPaneInspector: View {
     let openInShell: () -> Void
     /// The question read off the agent's screen, when it shows one.
     var screenLine: String? = nil
+    /// What the pane's preview below shows now.
+    var terminalScreen: String? = nil
     /// Told what the choice buttons' own read of that screen found.
     var onRead: (FleetChoiceDialog?, TendHostedAgent) -> Void = { _, _ in }
     @State private var showsMetadata = false
@@ -789,7 +794,7 @@ struct FleetPaneInspector: View {
                     FleetAgentQuestion(
                         model: model, hosted: hosted,
                         question: screenLine ?? FleetBoard.question(for: hosted.agent, now: .now),
-                        screenLine: screenLine, hasTerminal: true,
+                        screenLine: screenLine, hasTerminal: true, terminalScreen: terminalScreen,
                         open: { _ in openInShell() }, onRead: { onRead($0, hosted) }, reply: { EmptyView() }
                     )
                     .modifier(FleetSettles(id: FleetScreenQuestion.wait(hosted)))

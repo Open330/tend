@@ -13,8 +13,8 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// What someone else read as the question on that screen; the panel
     /// reads its dialog again when it changes.
     let screenLine: String?
-    /// The agent's live terminal is on screen right below.
-    let showsTerminal: Bool
+    /// What the agent's terminal right below shows; nil without one.
+    let terminalScreen: String?
     /// Told of every dialog read here, and of a screen without one.
     let onRead: (FleetChoiceDialog?) -> Void
     @ViewBuilder var fallback: () -> Fallback
@@ -58,11 +58,11 @@ struct FleetChoicePanel<Fallback: View>: View {
         !ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ownWordsFor != fingerprint
     }
 
-    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, showsTerminal: Bool = false, onRead: @escaping (FleetChoiceDialog?) -> Void = { _ in }, @ViewBuilder fallback: @escaping () -> Fallback) {
+    init(model: AppModel, hosted: TendHostedAgent, screenLine: String? = nil, terminalScreen: String? = nil, onRead: @escaping (FleetChoiceDialog?) -> Void = { _ in }, @ViewBuilder fallback: @escaping () -> Fallback) {
         self.model = model
         self.hosted = hosted
         self.screenLine = screenLine
-        self.showsTerminal = showsTerminal
+        self.terminalScreen = terminalScreen
         self.onRead = onRead
         self.fallback = fallback
     }
@@ -78,7 +78,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if dialog != nil || error != nil { choiceBody }
                 }
-                .task(id: readKey) { if showsTerminal { await load() } }
+                .task(id: readKey + [terminalScreen]) { readTerminal() }
             }
         } else {
             paneChoice
@@ -125,14 +125,16 @@ struct FleetChoicePanel<Fallback: View>: View {
                     .foregroundStyle(.orange)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
-                Button {
-                    Task { await load() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                if !isPermission {
+                    Button {
+                        Task { await load() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.tendGhost)
+                    .help("Read the screen again")
+                    .disabled(loading || sending)
                 }
-                .buttonStyle(.tendGhost)
-                .help("Read the screen again")
-                .disabled(loading || sending)
             }
             if let dialog {
                 if isPermission {
@@ -204,7 +206,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                             .modifier(FleetSettles(id: fingerprint))
                     }
                 }
-                if !dialog.isMultipleSelection, let typed = dialog.options.first(where: \.takesText) {
+                if !isPermission, !dialog.isMultipleSelection, let typed = dialog.options.first(where: \.takesText) {
                     if ownWordsAreStale {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Written for an earlier question. It was not sent.", systemImage: "exclamationmark.triangle.fill")
@@ -271,8 +273,11 @@ struct FleetChoicePanel<Fallback: View>: View {
     }
 
     private func capture(host: TendFleetHostIdentity, pane: TendPaneInfo) async throws -> FleetChoiceDialog? {
-        let capture = try await model.client.captureFleetPane(host: host, pane: pane)
-        let read = capture.screenText.flatMap(FleetChoiceDialog.open)
+        try await model.client.captureFleetPane(host: host, pane: pane).screenText.flatMap(open)
+    }
+
+    private func open(_ screen: String) -> FleetChoiceDialog? {
+        let read = FleetChoiceDialog.open(screen)
         // Only a dialog that is plainly the one the keys go to can allow
         // something.
         return isPermission && (read?.endsInHints != true || read?.isMultipleSelection == true) ? nil : read
@@ -287,6 +292,15 @@ struct FleetChoicePanel<Fallback: View>: View {
             throw TendIPCError.server(String(localized: "The agent moved on. Open its pane to see where it is."))
         }
         return current
+    }
+
+    /// A permission's buttons come from the terminal shown below them and
+    /// from no read of their own: what they allow is what the person sees.
+    private func readTerminal() {
+        let read = terminalScreen.flatMap(open)
+        seen = read == nil ? nil : TendAgentAttentionCenter.paneIdentity(for: hosted)
+            .map { Seen(pane: $0, target: FleetReplyTarget(kind: .answer, agent: hosted)) }
+        show(read)
     }
 
     private func load() async {
@@ -346,19 +360,20 @@ struct FleetChoicePanel<Fallback: View>: View {
     private func performChoice(option: FleetChoiceDialog.Option?, words: String?, selection: Set<Int>?) {
         guard let shown = dialog, let seen, let fingerprint else { return }
         // Own words go only to the question they were written for.
-        if words != nil, ownWordsFor != fingerprint { return }
+        if words != nil, isPermission || ownWordsFor != fingerprint { return }
         if selection != nil, selectionFor != fingerprint { return }
         // One choice per agent at a time, wherever it was started from.
         let agentID = hosted.id
+        // A permission shows what its terminal shows, not what is read here.
+        let permission = isPermission
         guard sends.begin(agentID) else { return }
         error = nil
         Task {
             do {
                 var target = try live(seen)
                 let current = try await capture(host: target.host, pane: target.pane)
-                let permission = isPermission
                 guard let current, permission ? current.isSameRequest(as: shown) : current.isSameQuestion(as: shown) else {
-                    show(current)
+                    if !permission { show(current) }
                     throw TendIPCError.server(String(localized: "The question on screen changed. Check it again before choosing."))
                 }
                 target = try live(seen)
@@ -391,7 +406,6 @@ struct FleetChoicePanel<Fallback: View>: View {
                         let ready = try await capture(host: target.host, pane: target.pane)
                         target = try live(seen)
                         guard held.isEmpty, let ready, ready.isSameRequest(as: shown), ready.selected == option.number else {
-                            show(ready)
                             throw TendIPCError.server(String(localized: "The question on screen changed. Check it again before choosing."))
                         }
                         try await model.client.sendFleetKeys(host: target.host, pane: target.pane, keys: ["enter"])
@@ -402,10 +416,15 @@ struct FleetChoicePanel<Fallback: View>: View {
                 try await Task.sleep(nanoseconds: 900_000_000)
                 let after = try? await capture(host: target.host, pane: target.pane)
                 if let after, permission ? after.isSameRequest(as: shown) : after.isSameQuestion(as: shown) {
-                    show(after)
+                    if !permission { show(after) }
                     throw TendIPCError.server(String(localized: "The choice did not go through; the question is still on screen. Open the pane to answer."))
                 }
-                show(after)
+                if !permission {
+                    show(after)
+                } else if dialog?.isSameRequest(as: shown) == true {
+                    // Until the terminal below shows what came next.
+                    show(nil)
+                }
                 ownWordsFor = nil
                 let message: String
                 if let selection {

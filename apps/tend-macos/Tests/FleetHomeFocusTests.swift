@@ -75,8 +75,15 @@ import Testing
         #expect(shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "only the cursor moved")
         #expect(!shown.isSameRequest(as: try dialog("rm -rf /")))
         // Options followed by another prompt were quoted, not asked.
-        let quoted = try dialog("ls", end: "Allow this edit? (y/n)")
-        #expect(!quoted.endsInHints)
-        #expect(!quoted.isSameRequest(as: quoted))
+        for end in ["Allow this edit? (y/n)", "Description: Allow this edit? (y/n)", "Press Enter to allow deletion",
+                    "Press enter to confirm", "Esc to cancel · Enter to delete", "Esc to cancel, or type yes"] {
+            let quoted = try dialog("ls", end: end)
+            #expect(!quoted.endsInHints, "\(end)")
+            #expect(!quoted.isSameRequest(as: quoted), "\(end)")
+        }
+        for end in ["Esc to cancel", "tab to amend · esc to cancel", "Press enter to confirm or esc to go back",
+                    "Esc to cancel · Tab to amend · ctrl+e to explain"] {
+            #expect(try dialog("ls", end: end).endsInHints, "\(end)")
+        }
     }
 }

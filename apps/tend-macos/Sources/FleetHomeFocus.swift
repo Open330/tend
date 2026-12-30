@@ -157,6 +157,8 @@ struct FleetAgentQuestion<Reply: View>: View {
     /// The question last read off the screen: a new one reads its choices.
     let screenLine: String?
     let hasTerminal: Bool
+    /// What that terminal shows now; nil while it shows nothing or is typed in.
+    let terminalScreen: String?
     let open: (TendHostedAgent) -> Void
     /// Told what the choices' own read of the screen found.
     var onRead: (FleetChoiceDialog?) -> Void = { _ in }
@@ -172,7 +174,7 @@ struct FleetAgentQuestion<Reply: View>: View {
             // A choice read off the screen says its own question.
             if (provider && !saysRequest) || !picks { questionText }
             if picks {
-                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine, showsTerminal: hasTerminal, onRead: {
+                FleetChoicePanel(model: model, hosted: hosted, screenLine: screenLine, terminalScreen: terminalScreen, onRead: {
                     saysRequest = $0 != nil
                     onRead($0)
                 }) {
@@ -695,6 +697,12 @@ struct FleetFocusHome<DecisionDetail: View, Inspector: View, Reply: View>: View 
     }
 }
 
+/// The text a pane's preview shows, and whose it is.
+struct FleetShownScreen: Equatable {
+    let pane: TendWatchPaneIdentity
+    let screen: String?
+}
+
 /// The shown agent: its question with its answers, and its terminal.
 private struct FleetFocusAnswer<Reply: View>: View {
     @ObservedObject var model: AppModel
@@ -711,6 +719,8 @@ private struct FleetFocusAnswer<Reply: View>: View {
 
     /// The attached session, once the model has listed it.
     @State private var listedSession: String?
+    /// The preview's screen: a permission is answered only as shown there.
+    @State private var shown: FleetShownScreen?
 
     private var isAttached: Bool { attachment.target != nil }
 
@@ -767,7 +777,8 @@ private struct FleetFocusAnswer<Reply: View>: View {
         return VStack(alignment: .leading, spacing: 10) {
             FleetAgentQuestion(
                 model: model, hosted: hosted, question: question, screenLine: screenLine,
-                hasTerminal: live != nil, open: open, reply: reply
+                hasTerminal: live != nil,
+                terminalScreen: live.flatMap { shown?.pane == $0.id ? shown?.screen : nil }, open: open, reply: reply
             )
             if others > 0 {
                 Button("\(others) more waiting in this task", action: showDetails)
@@ -820,7 +831,8 @@ private struct FleetFocusAnswer<Reply: View>: View {
                 PaneCaptureView(
                     client: model.client,
                     target: TendPaneTarget(host: pane.host, pane: pane.pane),
-                    showsHeader: false
+                    showsHeader: false,
+                    onScreen: { [id = pane.id] in shown = FleetShownScreen(pane: id, screen: $0) }
                 )
                 .id(pane.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

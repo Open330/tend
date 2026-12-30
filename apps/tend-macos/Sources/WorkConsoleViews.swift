@@ -715,6 +715,8 @@ private struct FleetPaneWorkspace: View {
     @State private var module: PaneModule = .overview
     @ObservedObject private var reviewDrafts = ReviewDraftStore.shared // WS-D: Changes tab badge
     @StateObject private var questions = FleetScreenQuestions()
+    /// The preview's screen: a permission is answered only as shown there.
+    @State private var shown: FleetShownScreen?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -730,6 +732,7 @@ private struct FleetPaneWorkspace: View {
                             compact: false,
                             openInShell: { openInShell() },
                             screenLine: questions.line(for: pane.hosted),
+                            terminalScreen: attachedSessionID == nil && shown?.pane == pane.id ? shown?.screen : nil,
                             onRead: { questions.note($0, for: $1) }
                         )
                     case .collaborate:
@@ -756,7 +759,9 @@ private struct FleetPaneWorkspace: View {
                         stopAttach: stopPanelAttach,
                         sessionExited: panelSessionExited,
                         screenLine: questions.line(for: pane.hosted),
-                        screenUnread: questions.isUnread(pane.hosted)
+                        screenUnread: questions.isUnread(pane.hosted),
+                        onScreen: pane.agent.map(FleetScreenQuestion.waits) == true
+                            ? { [id = pane.id] in shown = FleetShownScreen(pane: id, screen: $0) } : nil
                     )
                 }
                 .frame(minHeight: 200, idealHeight: 360)

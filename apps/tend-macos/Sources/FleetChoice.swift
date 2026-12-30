@@ -141,9 +141,18 @@ struct FleetChoiceDialog: Equatable, Sendable {
         let below = lines[(lastRow + 1)...].drop { !$0.isEmpty && isDetail($0) }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "│╰╯─ ")).lowercased() }
             .filter { !$0.isEmpty }
-        let hints = !below.isEmpty && below.count <= 2 && below.allSatisfy { $0.contains("esc") || $0.contains("enter") }
+        let hints = below.count <= 2 && isHints(below.joined(separator: " "))
         return FleetChoiceDialog(question: text, options: options, selected: selected,
                                  above: aboveOptions(screen), endsInHints: hints)
+    }
+
+    /// Exactly the key hints Claude and Codex end a permission with ("Esc to
+    /// cancel · Tab to amend", "Press enter to confirm or esc to cancel"):
+    /// a prompt that merely names a key is another program's.
+    private static func isHints(_ text: String) -> Bool {
+        let hint = "(?:enter to (?:confirm|select)|esc to (?:cancel|go back)|tab to amend|ctrl\\+e to explain|(?:↑/↓|tab/arrow keys) to navigate)"
+        return text.range(of: "^(?:press )?\(hint)(?:(?: · | or )\(hint))*$", options: .regularExpression) != nil
+            && text.contains("esc to ")
     }
 
     /// The whole of `screen` above the newest option 1, not only its last

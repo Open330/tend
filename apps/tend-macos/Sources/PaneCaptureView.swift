@@ -12,6 +12,9 @@ final class PaneCaptureModel: ObservableObject {
     @Published private(set) var screenContent = AttributedString(PaneCaptureModel.openingPlaceholder)
     /// Plain text of `screenContent`, for the copy action.
     private(set) var screenText = PaneCaptureModel.openingPlaceholder
+    /// The capture `screenContent` was drawn from, as text; nil until a
+    /// screen is shown. Set together with it, so it is what the person sees.
+    @Published private(set) var shownScreen: String?
     /// Terminal cells in the widest line of `screenContent`, for fitting the
     /// preview font to the panel width.
     @Published private(set) var columns = 0
@@ -36,6 +39,7 @@ final class PaneCaptureModel: ObservableObject {
     private var isApplicationActive = NSApp.isActive
     private var hasLoaded = false
     private var source = CaptureSource.placeholder
+    private var sourceScreen: String?
     private var wakeableSleep: Task<Void, Error>?
     private var renderGeneration: UInt64 = 0
     private var needsRender = true
@@ -105,7 +109,8 @@ final class PaneCaptureModel: ObservableObject {
     private func render() async {
         renderGeneration &+= 1
         let generation = renderGeneration
-        let source = source, palette = TerminalCapturePalette.palette(for: colorScheme)
+        let source = source, sourceScreen = sourceScreen
+        let palette = TerminalCapturePalette.palette(for: colorScheme)
         let opening = Self.openingPlaceholder, unavailable = Self.unavailablePlaceholder
         let result = await Task.detached(priority: .userInitiated) {
             let formatter = TerminalCaptureFormatter(palette: palette)
@@ -124,6 +129,7 @@ final class PaneCaptureModel: ObservableObject {
         screenText = text
         columns = width
         screenContent = trimmed
+        if shownScreen != sourceScreen { shownScreen = sourceScreen }
         needsRender = false
     }
 
@@ -147,6 +153,7 @@ final class PaneCaptureModel: ObservableObject {
             let changed = nextSource != source
             if changed {
                 source = nextSource
+                sourceScreen = capture.screenText
                 needsRender = true
             }
             if needsRender { await render() }
@@ -166,6 +173,8 @@ struct PaneCaptureView: View {
     @StateObject private var model: PaneCaptureModel
     private let target: TendPaneTarget
     private let showsHeader: Bool
+    /// Told of the screen shown here whenever it changes.
+    private let onScreen: ((String?) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var followsBottom = true
@@ -177,9 +186,10 @@ struct PaneCaptureView: View {
     private static let viewport = "pane-capture-viewport"
     private static let content = "pane-capture-content"
 
-    init(client: TendIPCClient, target: TendPaneTarget, showsHeader: Bool = true) {
+    init(client: TendIPCClient, target: TendPaneTarget, showsHeader: Bool = true, onScreen: ((String?) -> Void)? = nil) {
         self.target = target
         self.showsHeader = showsHeader
+        self.onScreen = onScreen
         _model = StateObject(wrappedValue: PaneCaptureModel(client: client, target: target))
     }
 
@@ -301,7 +311,9 @@ struct PaneCaptureView: View {
             }
         }
         .task { await model.run() }
+        .onChange(of: onScreen == nil ? nil : model.shownScreen) { onScreen?($0) }
         .onAppear {
+            onScreen?(model.shownScreen)
             model.setVisible(true)
             model.setApplicationActive(scenePhase == .active)
             model.setColorScheme(colorScheme)
