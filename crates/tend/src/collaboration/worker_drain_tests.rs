@@ -290,9 +290,9 @@ async fn a_worker_whose_subagents_run_in_the_background_is_not_retired() {
     let registry = crate::state::Store::shared();
     let mut claude = worker();
     claude.agent_kind = AgentKind::ClaudeCode;
-    let start = OffsetDateTime::now_utc() - time::Duration::minutes(5);
-    // A stop that leaves one running, then one that leaves none.
-    for (minute, agents) in [(1, 1), (2, 0)] {
+    let now = OffsetDateTime::now_utc();
+    // A count too old to believe, a recent one, then a stop that leaves none.
+    for (minutes_ago, agents, kept) in [(25 * 60, 1, false), (5, 1, true), (4, 0, false)] {
         registry
             .apply(&crate::AgentEvent::TurnStopped {
                 id: crate::AgentId {
@@ -312,15 +312,15 @@ async fn a_worker_whose_subagents_run_in_the_background_is_not_retired() {
                     ..Default::default()
                 }),
                 idle_confirmed: false,
-                at: start + time::Duration::minutes(minute),
+                at: now - time::Duration::minutes(minutes_ago),
             })
             .await;
         let row = registry.by_session(&claude.agent_session_id).await.unwrap();
         let candidate = store.drain_candidate(&claude, &[row], &policy()).await;
         assert_eq!(
             candidate.reason == "active_child_work",
-            agents > 0,
-            "{agents} running: {}",
+            kept,
+            "{agents} running {minutes_ago}m ago: {}",
             candidate.reason
         );
     }

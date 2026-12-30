@@ -185,6 +185,20 @@ pub(super) fn load_drains(conn: &Connection) -> Result<Vec<WorkerDrainRecord>, C
     Ok(records)
 }
 
+/// How long a stop's count of running background agents is believed. When
+/// they end Claude takes another turn, whose stop counts again; should that
+/// stop be lost, the count must not keep an idle worker for good.
+const BACKGROUND_AGENTS_BELIEVED: time::Duration = time::Duration::hours(24);
+
+fn runs_background_agents(agent: &Agent, now: OffsetDateTime) -> bool {
+    agent.background.is_some_and(|work| {
+        work.agents > 0
+            && work
+                .at
+                .is_none_or(|at| now - at < BACKGROUND_AGENTS_BELIEVED)
+    })
+}
+
 impl CollaborationStore {
     fn persist_drain(&self, record: &WorkerDrainRecord) -> Result<(), CollaborationError> {
         if let Some(database) = &self.database {
@@ -512,7 +526,7 @@ impl CollaborationStore {
             "unknown_agent_row"
         } else if row.is_some_and(|a| {
             !a.subagents.is_empty()
-                || a.background.is_some_and(|work| work.agents > 0)
+                || runs_background_agents(a, OffsetDateTime::now_utc())
                 || a.workload.process_count > 0
                 || a.workload.subagent_count > 0
         }) {
