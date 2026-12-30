@@ -72,7 +72,7 @@ fn timestamp(at: time::OffsetDateTime) -> Option<String> {
 /// `last_notification` outlives the wait that produced it: a resolved prompt
 /// leaves it set while the agent works or idles. Report it only while the
 /// current state still needs someone (the same states `needs_attention` counts).
-fn current_attention(agent: &tend::Agent) -> Option<String> {
+pub fn current_attention(agent: &tend::Agent) -> Option<String> {
     matches!(
         agent.state,
         tend::AgentState::WaitingInput | tend::AgentState::WaitingChoice | tend::AgentState::Error
@@ -83,11 +83,106 @@ fn current_attention(agent: &tend::Agent) -> Option<String> {
 }
 
 fn fleet_agent_row(agent: &tend::Agent) -> Value {
-    json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
+    let mut row = json!({"pane":agent.pane,"socket":agent.tmux_socket,"kind":agent.kind,
         "agent_session_id":agent.session_id,"state":agent.state,
-        "rate_limit_scope":agent.rate_limit_scope,"rate_limit_source":agent.rate_limit_source,
-        "rate_limited_until":agent.rate_limited_until.and_then(timestamp),
-        "attention":current_attention(agent)})
+        "last_activity_at":timestamp(agent.last_activity_at),
+        "attention":current_attention(agent)});
+    add_state_evidence(&mut row, agent);
+    row
+}
+
+/// Whether `agent` is only a pane's placeholder: a process or a screen showed
+/// it, and no hook or command line has named its session.
+fn session_unknown(agent: &tend::Agent) -> bool {
+    agent
+        .session_id
+        .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+}
+
+/// What an idle agent left running or scheduled. An agent that reported none
+/// says all zeros; one that reported nothing is `"unknown"`, not done.
+pub fn background_evidence(agent: &tend::Agent) -> Option<Value> {
+    (agent.state == tend::AgentState::Idle).then(|| {
+        agent
+            .background
+            .map_or_else(|| json!("unknown"), |background| json!(background))
+    })
+}
+
+/// What a caller must weigh before it hands work to `agent` or calls it done:
+/// the same for a local and a Fleet summary.
+pub fn add_state_evidence(row: &mut Value, agent: &tend::Agent) {
+    if let Some(background) = background_evidence(agent) {
+        row["background"] = background;
+    }
+    if session_unknown(agent) {
+        row["agent_session"] = json!("unknown");
+    }
+    if let Some(evidence) = agent.state_source {
+        row["state_source"] = json!(evidence.source);
+    }
+    if let Some(since) = agent.working_unverified_since.and_then(timestamp) {
+        row["working_unverified_since"] = json!(since);
+    }
+    if let Some(at) = agent.last_response_at.and_then(timestamp) {
+        row["last_response_at"] = json!(at);
+    }
+    if let Some(scope) = &agent.rate_limit_scope {
+        row["rate_limit_scope"] = json!(scope);
+    }
+    if let Some(source) = &agent.rate_limit_source {
+        row["rate_limit_source"] = json!(source);
+    }
+    if let Some(until) = agent.rate_limited_until.and_then(timestamp) {
+        row["rate_limited_until"] = json!(until);
+    }
+}
+
+/// The live agent of one pane of a Fleet host, from the published list. One
+/// that ended is not the pane's agent, as in [`fleet_view`].
+fn fleet_pane_agent<'a>(
+    snapshot: &'a tend::fleet::FleetSnapshot,
+    alias: &str,
+    key: &tend::PaneKey,
+) -> Option<&'a tend::Agent> {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
+    let remote = host.remote.as_ref()?;
+    let panes = crate::fleet_cli::panes_by_kind(remote);
+    let (kind, pane) = panes
+        .iter()
+        .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
+    tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents)
+        .filter(|agent| agent.state != tend::AgentState::Stopped)
+}
+
+/// The session a message to one pane of a Fleet host goes to, by the same
+/// rows that host may deliver to (`collaboration::participants_from`): not a
+/// background task the pane also shows, a placeholder, or a row left from an
+/// earlier server that had a pane of this id.
+pub fn fleet_pane_session(
+    snapshot: &tend::fleet::FleetSnapshot,
+    alias: &str,
+    key: &tend::PaneKey,
+) -> Option<String> {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
+    let remote = host.remote.as_ref()?;
+    let panes = crate::fleet_cli::panes_by_kind(remote);
+    let (kind, pane) = panes
+        .iter()
+        .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
+    let addressable: Vec<tend::Agent> = remote
+        .agents
+        .iter()
+        .filter(|agent| {
+            agent.state != tend::AgentState::Stopped
+                && agent.kind != tend::AgentKind::Task
+                && !session_unknown(agent)
+        })
+        .cloned()
+        .collect();
+    let addressable = tend::collaboration::without_earlier_servers(addressable, &remote.panes);
+    tend::topology::agent_in_pane(*kind, pane, &panes, &addressable)
+        .map(|agent| agent.session_id.clone())
 }
 
 /// One pane of a Fleet host and its agent, from the published list: no
@@ -99,13 +194,10 @@ pub fn fleet_pane_view(
 ) -> Option<Value> {
     let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
     let remote = host.remote.as_ref()?;
-    let panes = crate::fleet_cli::panes_by_kind(remote);
-    let (kind, pane) = panes
+    crate::fleet_cli::panes_by_kind(remote)
         .iter()
         .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
-    // One that ended is not the pane's agent, as in `fleet_view`.
-    let agent = tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents)
-        .filter(|agent| agent.state != tend::AgentState::Stopped);
+    let agent = fleet_pane_agent(snapshot, alias, key);
     Some(json!({"host":alias,"host_state":host.state,"pane_key":key,
         "observed_at":timestamp(remote.observed_at),"agent":agent.map(fleet_agent_row)}))
 }
@@ -217,6 +309,46 @@ mod tests {
         let remote = snapshot.hosts[0].remote.as_mut().unwrap();
         remote.panes[0].window_id = "@7".into();
         assert!(fleet_pane_view(&snapshot, "dev", &key).is_none());
+    }
+
+    /// A caller decides the same way about a local and a remote agent.
+    #[test]
+    fn local_and_fleet_rows_carry_the_same_evidence() {
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let mut agent = crate::tests::agent("s", Some("%1"), tend::AgentState::Idle, "p");
+        let evidence = |agent: &tend::Agent| {
+            let mut local = json!({});
+            add_state_evidence(&mut local, agent);
+            let fleet = fleet_agent_row(agent);
+            for (field, value) in local.as_object().unwrap() {
+                assert_eq!(&fleet[field], value, "{field}");
+            }
+            fleet
+        };
+        let row = evidence(&agent);
+        assert_eq!(row["background"], "unknown");
+        assert!(row.get("agent_session").is_none());
+        assert!(row.get("rate_limited_until").is_none());
+
+        agent.session_id = "synthetic-7:default:%1".into();
+        agent.background = Some(tend::state::BackgroundWork::default());
+        agent.rate_limited_until = Some(at);
+        agent.last_response_at = Some(at);
+        agent.state_source = Some(tend::provenance::StateProvenance {
+            source: tend::provenance::StateSource::Screen,
+            at,
+            deterministic_at: None,
+        });
+        let row = evidence(&agent);
+        assert_eq!(row["background"]["shells"], 0);
+        assert_eq!(row["agent_session"], "unknown");
+        assert_eq!(row["state_source"], "screen");
+        assert_eq!(row["rate_limited_until"], "1970-01-01T00:00:00Z");
+        assert_eq!(row["last_response_at"], "1970-01-01T00:00:00Z");
+
+        // What a working agent has in the background is not known yet.
+        agent.state = tend::AgentState::Working;
+        assert!(evidence(&agent).get("background").is_none());
     }
 
     #[tokio::test]

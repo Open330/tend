@@ -102,7 +102,7 @@ pub(crate) async fn bind_paneless_codex(
     }
     bound
         + store
-            .correlate_paneless_codex_union(&panes, &scan.hosts)
+            .correlate_paneless_codex_union(&scan.possible_hosts(&panes), &scan.hosts)
             .await
 }
 

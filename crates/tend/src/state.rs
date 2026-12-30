@@ -2092,6 +2092,9 @@ enum PlaceholderStart {
     Keeps,
     /// The row is about another agent, which left.
     Replaces,
+    /// Keep the row, which only its screen had named, and give it the kind of
+    /// the process found there.
+    Names,
     /// Mint or revive as any start does.
     Starts,
 }
@@ -2116,6 +2119,7 @@ fn placeholder_start(agents: &HashMap<String, Agent>, id: &AgentId) -> Placehold
         Some(row) if row.kind == AgentKind::Task || !same_pane(row) => PlaceholderStart::Keeps,
         Some(row) if !crate::discovery::row_is_agent(row, id.kind) => PlaceholderStart::Replaces,
         Some(row) if row.state == AgentState::Stopped => PlaceholderStart::Starts,
+        Some(row) if row.kind != id.kind => PlaceholderStart::Names,
         Some(_) => PlaceholderStart::Keeps,
     }
 }
@@ -2728,6 +2732,15 @@ impl Store {
             if matches!(ev, AgentEvent::Started { .. }) {
                 let start = placeholder_start(&agents, id);
                 if start == PlaceholderStart::Keeps {
+                    return;
+                }
+                if start == PlaceholderStart::Names {
+                    if let Some(row) = agents.get_mut(&id.session_id) {
+                        row.kind = id.kind;
+                    }
+                    drop(agents);
+                    self.dirty.notify_one();
+                    self.changes.send_replace(());
                     return;
                 }
                 if !reconcile_pane_for_started(
@@ -4085,7 +4098,8 @@ impl Store {
         // cwd -> candidate codex panes (those carrying a synthetic codex row).
         let mut panes_by_cwd: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
         for (sid, a) in agents.iter() {
-            if a.kind != AgentKind::Codex || !is_synthetic(sid) {
+            // A stopped placeholder is about an agent that left the pane.
+            if a.kind != AgentKind::Codex || !is_synthetic(sid) || a.state == AgentState::Stopped {
                 continue;
             }
             let Some(pane_id) = a.pane.clone() else {
@@ -8559,6 +8573,8 @@ mod tests {
             assert_eq!(after.len(), 1);
             assert_eq!(after[0].state, AgentState::WaitingInput, "{kind:?}");
             assert_eq!(after[0].last_activity_at, before[0].last_activity_at);
+            // The process proves which agent it is, so the row says so.
+            assert_eq!(after[0].kind, AgentKind::Codex, "{kind:?}");
             assert!(transitions.try_recv().is_err(), "{kind:?}");
         }
     }
@@ -9226,6 +9242,53 @@ mod tests {
                 .await,
             0
         );
+    }
+
+    /// The Codex of a stopped placeholder left the pane, so another thread in
+    /// the same directory is not in it.
+    #[tokio::test]
+    async fn a_stopped_codex_placeholder_hosts_no_paneless_thread() {
+        let at = datetime!(2026-04-24 12:00:00 UTC);
+        let id = |sid: &str, pane: Option<&str>, cwd: Option<&str>| AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: sid.into(),
+            surface: None,
+            pane: pane.map(str::to_owned),
+            cwd: cwd.map(str::to_owned),
+        };
+        let mut left = pane("%1");
+        left.current_path = "/left".into();
+        for (ended, adopted) in [(false, 1), (true, 0)] {
+            let store = Store::shared();
+            let placeholder = id("synthetic-%1", Some("%1"), None);
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder.clone(),
+                    at,
+                })
+                .await;
+            if ended {
+                store
+                    .apply(&AgentEvent::SessionEnded {
+                        id: placeholder,
+                        at,
+                    })
+                    .await;
+            }
+            store
+                .apply(&AgentEvent::Started {
+                    id: id("elsewhere", None, Some("/left")),
+                    at,
+                })
+                .await;
+            let live = std::slice::from_ref(&left);
+            assert_eq!(
+                store.correlate_paneless_codex_union(live, &[]).await,
+                adopted,
+                "ended: {ended}"
+            );
+        }
     }
 
     /// A `code_mode_host` codex splits into a synthetic pane placeholder
