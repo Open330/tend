@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- A follow-up without a `work` id that repeats, word for word, one this device sent to another agent in the same folder is refused while that one is open, for up to an hour, and for ten minutes after it completed. It was refused only in the first minute. After a failure it can be sent again. The same issue key with other text still counts for one minute.
 - `tend watch` opens on who waits for you: the agents that wait, longest first as in `tend go`, what each one asks, and the live screen of the selected one. Enter goes there and Tab shows every session, window and pane as before. A `view`, `layout` or `screen` under `[watch]` in config.toml still opens the tree. The `?` help is no longer cut off on a short terminal, and there it lists only the keys of that screen.
 - `tend status` says less when little waits: it names an agent by the window name you gave it, as `tend watch` does, drops the project line when at most five agents wait, all in one project and none urgent, and says how to answer. A window name that tmux made up from the program is not used, and a task goes by its words rather than its id, here and in `tend watch`.
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.

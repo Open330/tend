@@ -2348,7 +2348,36 @@ async fn work_release_rechecks_conflicts_and_board_only_shows_own_receipts() {
 }
 
 #[tokio::test]
-async fn work_legacy_duplicate_filter_has_a_short_window() {
+async fn work_recent_completion_guards_exact_repeats_but_allows_retries() {
+    use crate::collaboration::RequestStatus;
+    for (status, age, expected) in [
+        (RequestStatus::Completed, 20, StatusCode::CONFLICT),
+        (RequestStatus::Completed, 601, StatusCode::OK),
+        (RequestStatus::Failed, 20, StatusCode::OK),
+    ] {
+        let rig = rig(json!([
+            agent("s1", "%3", "idle"),
+            agent("s2", "%4", "idle")
+        ]))
+        .await;
+        let text = "fix the failing parser test";
+        assert_eq!(rig.send(&key(), "s1", text).await.0, StatusCode::OK);
+        rig.state.devices.age_followups(3700);
+        rig.state.devices.followup_list()[0].outcome.reply =
+            Some(super::followup_outcome::ReplySummary {
+                status,
+                at: super::followup::now_unix() - age,
+                evidence: super::followup_outcome::EvidenceCounts::default(),
+                links: Vec::new(),
+                withheld: 0,
+            });
+        assert_eq!(rig.send(&key(), "s2", text).await.0, expected);
+        assert_eq!(rig.sends(), if expected == StatusCode::OK { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn work_legacy_duplicate_filter_distinguishes_text_from_issue() {
     let rig = rig(json!([
         agent("s1", "%3", "idle"),
         agent("s2", "%4", "idle")
@@ -2358,6 +2387,8 @@ async fn work_legacy_duplicate_filter_has_a_short_window() {
     let (_, first) = rig.send(&key(), "s1", text).await;
     assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::CONFLICT);
     rig.state.devices.age_followups(61);
+    assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::CONFLICT);
+    rig.state.devices.age_followups(3540);
     assert_eq!(rig.send(&key(), "s2", text).await.0, StatusCode::OK);
     // The length is for the text alone: an issue key counts at any.
     assert_eq!(rig.send(&key(), "s1", "ABC-7 fix").await.0, StatusCode::OK);

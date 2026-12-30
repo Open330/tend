@@ -341,6 +341,22 @@ impl Followup {
         }
     }
 
+    // Old clients lack work revisions. Only exact substantial instructions
+    // get a longer guard. An issue prefix can cover independent subtasks.
+    fn conflicts_with_instruction(&self, next: &Self, at: i64) -> bool {
+        let age = at.saturating_sub(self.created_at);
+        if next.text_digest.is_some() && self.text_digest == next.text_digest {
+            return (self.holds_work() && age < 3600)
+                || self.outcome.reply.as_ref().is_some_and(|reply| {
+                    reply.status == RequestStatus::Completed && at.saturating_sub(reply.at) < 600
+                });
+        }
+        age < 60
+            && next.issue_digest.is_some()
+            && self.issue_digest == next.issue_digest
+            && self.holds_work()
+    }
+
     /// The host mailbox request this follow-up is (or will be).
     fn request_id(&self) -> String {
         format!("dispatch-{}", self.id)
@@ -630,14 +646,10 @@ impl Devices {
                     && f.host == followup.host
                     && f.session_id != followup.session_id
                     && f.project == followup.project
-                    && at.saturating_sub(f.created_at) < 60
-                    && ((followup.text_digest.is_some() && f.text_digest == followup.text_digest)
-                        || (followup.issue_digest.is_some()
-                            && f.issue_digest == followup.issue_digest))
-                    && f.holds_work()
+                    && f.conflicts_with_instruction(&followup, at)
             })
         {
-            return Ok(Reserved::WorkConflict("matching instruction or issue prefix pending in another session of this project; follow that session or use a distinct work id for independent work".into()));
+            return Ok(Reserved::WorkConflict("matching instruction or issue prefix active or recently completed in another session of this project; follow that session or use a distinct work id for independent work".into()));
         }
         // The same text to the same session under another key is new work
         // that repeats an earlier follow-up: counted, and the first named.
