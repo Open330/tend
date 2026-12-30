@@ -48,6 +48,16 @@ struct FleetChoiceDialog: Equatable, Sendable {
         let options: [String]
         let height: Int
 
+        /// Byte for byte: Swift calls a Greek question mark and a semicolon
+        /// equal, a shell does not.
+        static func == (one: Self, two: Self) -> Bool {
+            one.height == two.height && same(one.above, two.above) && same(one.options, two.options)
+        }
+
+        private static func same(_ one: some Collection<String>, _ two: some Collection<String>) -> Bool {
+            one.count == two.count && zip(one, two).allSatisfy { $0.utf8.elementsEqual($1.utf8) }
+        }
+
         /// `other` is this one after Tend's own arrow keys moved the cursor.
         func isMoved(to other: Self) -> Bool {
             // The option under the cursor may wrap into more lines, which
@@ -55,13 +65,13 @@ struct FleetChoiceDialog: Equatable, Sendable {
             let gone = above.count - other.above.count
             guard gone > 0 ? gone <= other.height - height : -gone <= max(0, height - other.height) else { return false }
             let shared = min(above.count, other.above.count)
-            return above.suffix(shared) == other.above.suffix(shared) && Self.wrapsAlike(options, other.options)
+            return Self.same(above.suffix(shared), other.above.suffix(shared)) && Self.wrapsAlike(options, other.options)
         }
 
         /// The same text, broken into lines anywhere: a break stands for a
         /// space or for nothing, and any other space counts.
         private static func wrapsAlike(_ one: [String], _ two: [String]) -> Bool {
-            let a = Array(one.joined(separator: "\n")), b = Array(two.joined(separator: "\n"))
+            let a = Array(one.joined(separator: "\n").unicodeScalars), b = Array(two.joined(separator: "\n").unicodeScalars)
             var i = 0, j = 0
             while i < a.count, j < b.count {
                 if a[i] == b[j] {

@@ -76,6 +76,9 @@ import Testing
         #expect(!shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "and not by Tend")
         #expect(!shown.isSameRequest(as: try dialog("rm -rf /", cursor: 2), moved: true))
         #expect(!shown.isSameRequest(as: try dialog("rm -rf /")))
+        let greek = "echo ok\u{37E} rm -rf build", shell = "echo ok; rm -rf build"
+        #expect(!(try dialog(greek).isSameRequest(as: try dialog(shell))))
+        #expect(!(try dialog(greek).isSameRequest(as: try dialog(shell, cursor: 2), moved: true)))
         // A running tool's mark blinks, and a narrow pane wraps the option
         // under the cursor its own way.
         func narrow(_ mark: String, _ options: String) throws -> FleetChoiceDialog {
