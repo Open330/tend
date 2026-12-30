@@ -2367,7 +2367,7 @@ async fn work_recent_completion_guards_exact_repeats_but_allows_retries() {
             Some(super::followup_outcome::ReplySummary {
                 status,
                 at: super::followup::now_unix() - age,
-                evidence: Default::default(),
+                evidence: super::followup_outcome::EvidenceCounts::default(),
                 links: Vec::new(),
                 withheld: 0,
             });
