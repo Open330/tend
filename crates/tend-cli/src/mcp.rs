@@ -2685,11 +2685,7 @@ fn agent_status_summary(
     if let Some(context_used_pct) = agent.context_used_pct {
         value["context_used_pct"] = json!(context_used_pct);
     }
-    // An idle agent that goes on by itself when this finishes. All zero:
-    // it has nothing left to wait for; absent: it did not say.
-    if let Some(background) = agent.background.filter(|_| agent.state == AgentState::Idle) {
-        value["background"] = json!(background);
-    }
+    crate::mcp_output::add_state_evidence(&mut value, agent);
     value
 }
 
@@ -3939,29 +3935,65 @@ pub(crate) async fn call_peer(
     }
 }
 
+/// The agent session that holds `pane` on `host`, to address the request to it
+/// and not to whoever holds the pane when it arrives. `None`, which addresses
+/// the pane, when the host cannot honour a pin or the session is not known.
+fn fleet_pane_session(
+    snapshot: &tend::fleet::FleetSnapshot,
+    host: &str,
+    pane: &tend::PaneKey,
+) -> Option<String> {
+    let known = snapshot.hosts.iter().find(|known| known.alias == host)?;
+    if !known
+        .capabilities
+        .iter()
+        .any(|c| c == tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY)
+    {
+        return None;
+    }
+    crate::mcp_output::fleet_pane_agent(snapshot, host, pane)
+        .filter(|agent| !crate::mcp_output::session_unknown(agent))
+        .map(|agent| agent.session_id.clone())
+}
+
 /// Durable sender receipt written before any remote effect. A restarted caller
 /// can recover the deterministic request ID without inventing another task.
+/// Returns the session the request is addressed to: `session`, or on a retry
+/// the one the first attempt named, whoever holds the pane by now.
 fn persist_peer_dispatch(
     id: &str,
     host: &str,
     node_id: &tend::NodeId,
     pane: &tend::PaneKey,
     request: &NewRequest,
-) -> anyhow::Result<()> {
-    use crate::owner_only::OwnerOnly;
-    use std::io::Write;
+    session: Option<String>,
+) -> anyhow::Result<Option<String>> {
     let root =
         tend::paths::default_node_id_file().ok_or_else(|| anyhow::anyhow!("no data directory"))?;
     let dir = root
         .parent()
         .ok_or_else(|| anyhow::anyhow!("no data parent"))?
         .join("dispatches/peer-outbox");
-    std::fs::create_dir_all(&dir)?;
+    journal_peer_dispatch(&dir, id, host, node_id, pane, request, session)
+}
+
+fn journal_peer_dispatch(
+    dir: &std::path::Path,
+    id: &str,
+    host: &str,
+    node_id: &tend::NodeId,
+    pane: &tend::PaneKey,
+    request: &NewRequest,
+    session: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    use crate::owner_only::OwnerOnly;
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{id}.json"));
     let mut contract = serde_json::to_value(request)?;
     // Agent state/cwd changes between retries are advisory, not a new task.
     contract.as_object_mut().unwrap().remove("initiator");
-    let value = json!({"host":host,"node_id":node_id,"pane_key":pane,"request":contract,"request_id":format!("dispatch-{id}")});
+    let mut value = json!({"host":host,"node_id":node_id,"pane_key":pane,"request":contract,"request_id":format!("dispatch-{id}"),"session":session});
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3973,17 +4005,22 @@ fn persist_peer_dispatch(
             file.sync_all()?;
             // Windows cannot open a directory as a file; NTFS journals the create.
             #[cfg(unix)]
-            std::fs::File::open(&dir)?.sync_all()?;
+            std::fs::File::open(dir)?.sync_all()?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let mut existing: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            // Absent from a journal an older version wrote: it named none.
+            let first = existing["session"].take();
+            value["session"].take();
+            existing["session"].take();
             if existing != value {
                 anyhow::bail!("dispatch_id already journals a different target or payload");
             }
+            return Ok(first.as_str().map(str::to_owned));
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(())
+    Ok(session)
 }
 
 /// Durable colleague call across a named physical Fleet host.
@@ -4096,16 +4133,26 @@ async fn fleet_call_peer(
     else {
         return error_result("target NodeId unavailable; refusing an unpinned peer dispatch");
     };
-    if let Err(error) = persist_peer_dispatch(&dispatch_id, host, node_id, &pane_key, &request) {
-        return error_result(&format!("cannot journal dispatch before sending: {error}"));
-    }
+    let session = match persist_peer_dispatch(
+        &dispatch_id,
+        host,
+        node_id,
+        &pane_key,
+        &request,
+        fleet_pane_session(&snapshot, host, &pane_key),
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            return error_result(&format!("cannot journal dispatch before sending: {error}"))
+        }
+    };
     let result = match client
         .fleet_execute(
             host,
             &tend::FleetOperation::CollaborationSend {
                 pane: pane_key.clone(),
                 request: Box::new(request),
-                session: None,
+                session: session.clone(),
             },
         )
         .await
@@ -4115,7 +4162,8 @@ async fn fleet_call_peer(
             return json_result(&json!({
                 "sent": null, "final_reply_received": false, "reason": "delivery_unknown",
                 "dispatch_id": dispatch_id, "request_id": format!("dispatch-{dispatch_id}"),
-                "host": host, "pane_key": pane_key, "error": error.to_string(),
+                "host": host, "pane_key": pane_key, "agent_session_id": session,
+                "error": error.to_string(),
                 "next_step": "Look up this exact request first. Retry only with the same dispatch_id and unchanged payload; never create a replacement automatically."
             }))
         }
@@ -6258,14 +6306,16 @@ async fn wait_for_state(
                         changed |= transition.from != transition.to;
                         last_state = Some(transition.to);
                         if changed && until.matches(transition.to) {
-                            return json_result(&json!({
+                            let mut matched = json!({
                                 "changed": true,
                                 "matched": true,
                                 "until": wait_until_label(until),
                                 "from": transition.from,
                                 "to": transition.to,
                                 "agent": &*transition.agent,
-                            }));
+                            });
+                            add_idle_evidence(&mut matched, &transition.agent);
+                            return json_result(&matched);
                         }
                     }
                     Ok(Some(_)) => {}
@@ -6288,14 +6338,16 @@ async fn wait_for_state(
                     }
                     if let (true, Some(state), Some(agent)) = (changed, state, agent) {
                         if until.matches(state) {
-                            return json_result(&json!({
+                            let mut matched = json!({
                                 "changed": true,
                                 "matched": true,
                                 "reconciled": true,
                                 "until": wait_until_label(until),
                                 "to": state,
                                 "agent": agent,
-                            }));
+                            });
+                            add_idle_evidence(&mut matched, &agent);
+                            return json_result(&matched);
                         }
                     }
                 }
@@ -6322,6 +6374,29 @@ async fn wait_for_state(
         outcome,
     )
     .await
+}
+
+/// Idle is a finished turn, not finished work: say beside the match what the
+/// agent left running, or that it did not say.
+fn add_idle_evidence(matched: &mut Value, agent: &Agent) {
+    let Some(background) = crate::mcp_output::background_evidence(agent) else {
+        return;
+    };
+    let note = match agent.background {
+        Some(left) if left.is_empty() => None,
+        Some(left) => Some(format!(
+            "The turn ended but the agent left work running ({}); it goes on by itself.",
+            left.label()
+        )),
+        None => Some(
+            "The turn ended; this agent does not report background work, so check its result."
+                .to_owned(),
+        ),
+    };
+    matched["background"] = background;
+    if let Some(note) = note {
+        matched["note"] = json!(note);
+    }
 }
 
 fn current_agent(agents: Vec<Agent>) -> Option<Agent> {
@@ -11481,6 +11556,101 @@ mod tests {
 
         tx.send(()).unwrap();
         daemon.await.unwrap();
+    }
+
+    /// A Fleet request goes to the session that holds the pane now, and a
+    /// retry to the one the first attempt named, whoever holds it by then.
+    #[test]
+    fn a_fleet_request_is_addressed_to_the_session_in_the_pane() {
+        let mut host = crate::fleet_watch::tests::host();
+        host.capabilities = vec![tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY.to_owned()];
+        let remote = host.remote.as_mut().unwrap();
+        let key = tend::PaneKey::from_pane(HostKind::Tmux, &remote.panes[0]);
+        let holder = |session: &str| {
+            let mut agent = crate::tests::agent(session, Some("%1"), AgentState::Idle, "p");
+            agent.tmux_socket = Some("default".into());
+            agent
+        };
+        remote.agents = vec![holder("first")];
+        let mut snapshot = tend::fleet::FleetSnapshot {
+            generated_at: time::OffsetDateTime::now_utc(),
+            hosts: vec![host],
+        };
+        let pinned = |snapshot: &_| fleet_pane_session(snapshot, "dev", &key);
+        assert_eq!(pinned(&snapshot).as_deref(), Some("first"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let node = tend::NodeId::generate();
+        let request = |body: &str| {
+            new_request_from_args(
+                &json!({}),
+                RequestKind::Question,
+                body.into(),
+                true,
+                WorkMode::ReadOnly,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let journal = |body: &str, session: Option<String>| {
+            journal_peer_dispatch(dir.path(), &id, "dev", &node, &key, &request(body), session)
+        };
+        assert_eq!(
+            journal("q", pinned(&snapshot)).unwrap().as_deref(),
+            Some("first")
+        );
+        snapshot.hosts[0].remote.as_mut().unwrap().agents = vec![holder("second")];
+        assert_eq!(pinned(&snapshot).as_deref(), Some("second"));
+        assert_eq!(
+            journal("q", pinned(&snapshot)).unwrap().as_deref(),
+            Some("first"),
+            "a retry keeps its recipient"
+        );
+        assert!(journal("other", pinned(&snapshot)).is_err());
+        // A journal from before the pin named nobody, and stays so.
+        let path = dir.path().join(format!("{id}.json"));
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("session");
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert_eq!(journal("q", pinned(&snapshot)).unwrap(), None);
+
+        // A pane whose session is not known, and a host that cannot honour a
+        // pin, are addressed by pane as before.
+        snapshot.hosts[0].remote.as_mut().unwrap().agents = vec![holder("synthetic-7:default:%1")];
+        assert_eq!(pinned(&snapshot), None);
+        snapshot.hosts[0].remote.as_mut().unwrap().agents = vec![holder("second")];
+        snapshot.hosts[0].capabilities.clear();
+        assert_eq!(pinned(&snapshot), None);
+    }
+
+    #[test]
+    fn an_idle_match_says_what_the_agent_left_running() {
+        let evidence = |background| {
+            let mut agent = crate::tests::agent("s", Some("%1"), AgentState::Idle, "p");
+            agent.background = background;
+            let mut matched = json!({"matched": true});
+            add_idle_evidence(&mut matched, &agent);
+            matched
+        };
+        let done = evidence(Some(tend::state::BackgroundWork::default()));
+        assert_eq!(done["background"]["agents"], 0);
+        assert!(done.get("note").is_none(), "{done}");
+        let left = evidence(Some(tend::state::BackgroundWork {
+            agents: 2,
+            ..Default::default()
+        }));
+        assert!(
+            left["note"].as_str().unwrap().contains("2 agents"),
+            "{left}"
+        );
+        let silent = evidence(None);
+        assert_eq!(silent["background"], "unknown");
+        assert!(silent["note"].as_str().unwrap().contains("does not report"));
+        let mut working = json!({});
+        let agent = crate::tests::agent("s", Some("%1"), AgentState::Working, "p");
+        add_idle_evidence(&mut working, &agent);
+        assert_eq!(working, json!({}));
     }
 
     /// `render_send_result` tolerates the unknown/legacy shape and the newer

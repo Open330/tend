@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tend sees the subagents of a current Claude Code again. Claude renamed the tool that starts one from `Task` to `Agent`, so `tend watch` and `tend status` showed none. Claude also reports that call done as soon as the subagent is launched; Tend now keeps it listed until the turn ends, and `tend workers prune` leaves a worker whose last turn, within a day, ended with subagents still running.
 - `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
 
+- A Codex resumed without its shared server (`codex --no-daemon resume <id>`) that has not been prompted since is listed as Codex with its own session. It was listed as an unknown agent, so a message could not be addressed to it. An agent that only its screen had named takes its kind from its process, and `tend_status` says when its session is not known.
+- `tend_status` gives an agent on another host the same facts as a local one: its usage limit, how its state is known, its last reply, and what it left running. An idle agent that does not report background work says "unknown" instead of nothing, and `tend_wait` says so when it stops at an idle agent.
+- `tend_call_peer` to another host is delivered to the agent that is in that pane when you send it, and refused if another one took the pane before it arrived. It went to whoever was there.
+
 ### Security
 - Desktop notifications on Linux use zbus 6.11, which fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message.
 

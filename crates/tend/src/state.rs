@@ -2092,6 +2092,9 @@ enum PlaceholderStart {
     Keeps,
     /// The row is about another agent, which left.
     Replaces,
+    /// Keep the row, which only its screen had named, and give it the kind of
+    /// the process found there.
+    Names,
     /// Mint or revive as any start does.
     Starts,
 }
@@ -2116,6 +2119,7 @@ fn placeholder_start(agents: &HashMap<String, Agent>, id: &AgentId) -> Placehold
         Some(row) if row.kind == AgentKind::Task || !same_pane(row) => PlaceholderStart::Keeps,
         Some(row) if !crate::discovery::row_is_agent(row, id.kind) => PlaceholderStart::Replaces,
         Some(row) if row.state == AgentState::Stopped => PlaceholderStart::Starts,
+        Some(row) if row.kind != id.kind => PlaceholderStart::Names,
         Some(_) => PlaceholderStart::Keeps,
     }
 }
@@ -2728,6 +2732,15 @@ impl Store {
             if matches!(ev, AgentEvent::Started { .. }) {
                 let start = placeholder_start(&agents, id);
                 if start == PlaceholderStart::Keeps {
+                    return;
+                }
+                if start == PlaceholderStart::Names {
+                    if let Some(row) = agents.get_mut(&id.session_id) {
+                        row.kind = id.kind;
+                    }
+                    drop(agents);
+                    self.dirty.notify_one();
+                    self.changes.send_replace(());
                     return;
                 }
                 if !reconcile_pane_for_started(
@@ -8559,6 +8572,8 @@ mod tests {
             assert_eq!(after.len(), 1);
             assert_eq!(after[0].state, AgentState::WaitingInput, "{kind:?}");
             assert_eq!(after[0].last_activity_at, before[0].last_activity_at);
+            // The process proves which agent it is, so the row says so.
+            assert_eq!(after[0].kind, AgentKind::Codex, "{kind:?}");
             assert!(transitions.try_recv().is_err(), "{kind:?}");
         }
     }

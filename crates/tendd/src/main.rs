@@ -2265,6 +2265,7 @@ async fn enrich_from_history(
     let codex_resumes: HashSet<(String, String)> = scan
         .resume_bindings
         .into_iter()
+        .chain(scan.isolated_resumes)
         .map(|binding| (binding.session_id, binding.pane.pane_id))
         .collect();
 

@@ -256,9 +256,9 @@ fn screen_state_matches(screen: ScreenState, stored: AgentState) -> bool {
 /// Build the synthetic [`AgentId`] for a screen-detected pane. Uses the SAME
 /// [`tend::synthetic_session_id`] convention discovery mints, so a discovery
 /// placeholder and this screen row collapse onto one registry key and share the
-/// hook-eviction precedence. `kind` is always `Unknown` — the manifest name
-/// rides in the row's `model` field (set by the heartbeat the shared builder
-/// appends), not the kind.
+/// hook-eviction precedence. `kind` is always `Unknown`: a screen only names
+/// an agent, in the row's `model` field (set by the heartbeat the shared
+/// builder appends). Process discovery gives the row its kind.
 fn synthetic_id(pane: &PaneInfo) -> AgentId {
     AgentId {
         kind: AgentKind::Unknown,
@@ -472,7 +472,10 @@ impl ScreenDetector {
                     return Some((i, p, CLAUDE_WAIT_RECOVERY.clone()));
                 }
                 let direct = self.manifests.manifest_for_command(&p.current_command);
+                // A placeholder is made from what this same scan finds. Read
+                // as evidence, it would keep a pane whose agent has left.
                 let registry_kind = occupants()
+                    .filter(|a| !a.session_id.starts_with(SYNTHETIC_SESSION_PREFIX))
                     .map(|a| a.kind)
                     .find(|kind| *kind != AgentKind::Unknown);
                 // The registry knows which agent tend put on the pane; the
@@ -1678,6 +1681,32 @@ mod tests {
             !det.last_state.contains_key("%1"),
             "last_state is pruned for refined panes too, not just tracked ones",
         );
+    }
+
+    /// Discovery gives a placeholder row its kind. That must not keep the pane
+    /// a candidate once its agent has left for a shell.
+    #[tokio::test]
+    async fn a_placeholders_kind_does_not_keep_a_pane_its_agent_left() {
+        let store = Store::shared();
+        let shell = pane("%1", "zsh");
+        store
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    kind: AgentKind::Codex,
+                    ..synthetic_id(&shell)
+                },
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        assert_eq!(store.by_pane("%1").await[0].kind, AgentKind::Codex);
+        let backend: SharedBackend = Arc::new(FakeBackend::tmux(
+            vec![shell],
+            Arc::new(Mutex::new(HashMap::new())),
+        ));
+        assert!(detector(vec![backend], store)
+            .gather_candidates()
+            .await
+            .is_empty());
     }
 
     #[tokio::test]

@@ -1110,7 +1110,11 @@ impl<L: LivenessSource> Reconciler<L> {
             let adopted = self
                 .store
                 .adopt_unrowed_resumes(&scan.resume_bindings)
-                .await;
+                .await
+                + self
+                    .store
+                    .adopt_unrowed_resumes(&scan.isolated_resumes)
+                    .await;
             if adopted > 0 {
                 tracing::info!(
                     sessions = adopted,
