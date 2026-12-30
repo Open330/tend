@@ -145,7 +145,13 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             claude_permission_notice(client, &mut std::io::stdin()).await;
         }
         HookCmd::Claude { event } => {
-            let ev = run_hook::<ClaudeAdapter, _>(&event, &mut std::io::stdin())?;
+            let mut raw = Vec::new();
+            std::io::stdin().read_to_end(&mut raw)?;
+            if let Some(output) = tend::run_budget::denial("claude", &event, &raw) {
+                println!("{output}");
+                return Ok(());
+            }
+            let ev = run_hook::<ClaudeAdapter, _>(&event, &mut raw.as_slice())?;
             if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
                 println!("{output}");
             }
@@ -205,7 +211,13 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             std::process::exit(status);
         }
         HookCmd::Codex { event } => {
-            let ev = run_hook::<CodexAdapter, _>(&event, &mut std::io::stdin())?;
+            let mut raw = Vec::new();
+            std::io::stdin().read_to_end(&mut raw)?;
+            if let Some(output) = tend::run_budget::denial("codex", &event, &raw) {
+                println!("{output}");
+                return Ok(());
+            }
+            let ev = run_hook::<CodexAdapter, _>(&event, &mut raw.as_slice())?;
             if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
                 println!("{output}");
             }
