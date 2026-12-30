@@ -162,7 +162,7 @@ extension AppModel {
 // MARK: - Inbox "Needs attention" rows
 
 extension TendHostedAgent {
-    /// Live Watch identity of the pane this agent runs in, when it has one.
+    /// Explore identity of the pane this agent runs in, when it has one.
     var watchPaneIdentity: TendWatchPaneIdentity? {
         pane.map {
             TendWatchPaneIdentity(
@@ -188,7 +188,7 @@ extension TendHostedAgent {
 
 extension AppModel {
     /// What an Inbox "Needs attention" row did before it became a selection:
-    /// follow the agent's pane in Live Watch, or select the agent itself
+    /// follow the agent's pane in Explore, or select the agent itself
     /// when it is not attached to a pane.
     func openInLiveWatch(_ participant: TendHostedAgent) {
         if let pane = participant.watchPaneIdentity {

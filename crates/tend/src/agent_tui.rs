@@ -12,6 +12,7 @@ mod live_turn;
 pub(crate) mod stopped_on_error;
 
 use crate::event::AgentKind;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) use live_turn::live_turn;
@@ -1130,6 +1131,98 @@ pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool 
     })
 }
 
+/// Whether `screen` shows a choice, a permission or a question of Claude or
+/// Codex in place of its composer. A draft or a transcript can quote one, so
+/// a composer at the bottom says no, whatever is written in it.
+pub fn dialog_on_screen(screen: &str, kind: AgentKind) -> bool {
+    static MANIFESTS: OnceLock<Vec<crate::screen::AgentManifest>> = OnceLock::new();
+    let name = match kind {
+        AgentKind::ClaudeCode => "claude",
+        AgentKind::Codex => "codex",
+        _ => return false,
+    };
+    let screen = crate::screen::prepare_capture(screen, usize::MAX);
+    if composer_at_bottom(&screen, kind) {
+        return false;
+    }
+    crate::worker_startup::operator_startup_prompt(kind, &screen).is_some()
+        || dialog_is_active(&screen)
+        || MANIFESTS
+            .get_or_init(crate::screen::bundled_manifests)
+            .iter()
+            .find(|manifest| manifest.name == name)
+            .is_some_and(|manifest| {
+                manifest.classify(&screen) == Some(crate::screen::ScreenState::Blocked)
+            })
+}
+
+/// Whether the agent's own input line is the last thing on `screen` but its
+/// footer. The selected row of a menu starts with the same mark, and has
+/// another row beside it.
+fn composer_at_bottom(screen: &str, kind: AgentKind) -> bool {
+    /// Lines a footer can take below the input line.
+    const FOOTER: usize = 3;
+    let lines: Vec<&str> = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match kind {
+        AgentKind::Codex => {
+            // Blank lines stay: they are what ends a menu.
+            let lines: Vec<&str> = screen.trim_end().lines().collect();
+            let Some(at) = lines.iter().rposition(|line| line.starts_with("› ")) else {
+                return false;
+            };
+            let below = lines[at + 1..].iter().filter(|l| !l.trim().is_empty());
+            below.count() <= FOOTER && !in_menu(&lines, at)
+        }
+        AgentKind::ClaudeCode => {
+            let below = lines
+                .iter()
+                .rev()
+                .position(|line| line.trim().chars().all(|c| c == '─'));
+            below.is_some_and(|below| below <= FOOTER)
+                && claude_composer_rows(&lines).is_some_and(|rows| {
+                    rows.first()
+                        .is_some_and(|row| row.trim_start().starts_with('❯'))
+                        && !(answer_row(rows[0].trim_start().trim_start_matches('❯')).is_some()
+                            && rows.iter().skip(1).any(|row| answer_row(row).is_some()))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether the row at `at` of `lines` is one of a menu's: another answer is in
+/// the same unbroken block, however many lines a narrow pane wraps each into.
+/// A numbered list someone is typing reads the same; it is taken for a menu,
+/// since a refused prompt can be sent again and an answer cannot be taken back.
+fn in_menu(lines: &[&str], at: usize) -> bool {
+    let Some(own) = lines[at].strip_prefix("› ").and_then(answer_row) else {
+        return false;
+    };
+    let row = |line: &&&str| line.starts_with("  ") && !line.trim().is_empty();
+    let beside = |line: &&str| match (own, answer_row(line)) {
+        (0, other) => other == Some(0),
+        (_, None | Some(0)) => false,
+        (own, Some(n)) => own.abs_diff(n) == 1,
+    };
+    lines[..at].iter().rev().take_while(row).any(beside)
+        || lines[at + 1..].iter().take_while(row).any(beside)
+}
+
+/// The number of an answer row, 0 for a "Yes" or "No" without one, or `None`
+/// for a line that is no answer.
+fn answer_row(text: &str) -> Option<u32> {
+    let text = text.trim_start();
+    let word = text.split(|c: char| !c.is_alphanumeric()).next();
+    if matches!(word, Some("Yes" | "No")) {
+        return Some(0);
+    }
+    let (number, _) = text.split_once('.')?;
+    number.parse().ok()
+}
+
 /// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
 /// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
 fn has_needles(tail: &str, dialog: &Dialog) -> bool {
@@ -1211,6 +1304,106 @@ pub const CLAUDE_VALUE_OPTIONS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `screen` with its menu's cursor on each numbered row in turn.
+    fn each_row_selected(screen: &str, kind: AgentKind) -> Vec<String> {
+        let mark = if kind == AgentKind::Codex {
+            "› "
+        } else {
+            "❯ "
+        };
+        let lines: Vec<&str> = screen.lines().collect();
+        let numbered = |line: &str| {
+            let text = line.trim_start().trim_start_matches(mark);
+            answer_row(text).is_some_and(|n| n > 0)
+        };
+        let Some(from) = lines
+            .iter()
+            .rposition(|line| line.trim_start().starts_with(mark) && numbered(line))
+        else {
+            return Vec::new();
+        };
+        let block = |line: &&&str| !line.trim().is_empty();
+        let end = from + lines[from..].iter().take_while(block).count();
+        let start = from - lines[..from].iter().rev().take_while(block).count();
+        (start..end)
+            .filter(|&row| row != from && numbered(lines[row]))
+            .map(|to| {
+                let mut moved: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+                moved[from] = moved[from].replacen(mark, "  ", 1);
+                let at = moved[to].len() - moved[to].trim_start().len();
+                moved[to].replace_range(at - 2..at, mark);
+                moved.join("\n")
+            })
+            .collect()
+    }
+
+    /// Every dialog captured from a real Claude or Codex counts, and the same
+    /// text above a composer does not.
+    #[test]
+    fn a_dialog_in_place_of_the_composer_is_told_from_a_quoted_one() {
+        let claude = include_str!("screen/fixtures/claude-dialogs.txt");
+        let codex = include_str!("screen/fixtures/codex-dialogs.txt");
+        for (kind, screens, composer) in [
+            (
+                AgentKind::ClaudeCode,
+                claude,
+                "❯ \n──────────\n  ⏸ manual mode on · ? for shortcuts\n",
+            ),
+            (AgentKind::Codex, codex, "› Ask Codex to do anything\n"),
+            (
+                AgentKind::Codex,
+                codex,
+                "› half a thought\n\n  gpt-5 · ~/shop\n",
+            ),
+        ] {
+            for screen in screens.split("=== ").skip(1) {
+                let (name, screen) = screen.split_once('\n').unwrap();
+                assert!(dialog_on_screen(screen, kind), "{name}\n{screen}");
+                let quoted = format!("{screen}\n\n──────────\n{composer}");
+                assert!(!dialog_on_screen(&quoted, kind), "{name}\n{quoted}");
+                for moved in each_row_selected(screen, kind) {
+                    assert!(dialog_on_screen(&moved, kind), "{name}\n{moved}");
+                }
+            }
+        }
+        // What a person is typing is theirs, whatever it says.
+        for draft in [
+            "How do I use Esc to cancel?",
+            "Yes, please continue",
+            "1. Yes, the first one",
+            "Press enter to continue",
+        ] {
+            for (kind, screen) in [
+                (
+                    AgentKind::Codex,
+                    format!("• Done.\n\n› {draft}\n\n  gpt-5 · ~/shop\n"),
+                ),
+                (
+                    AgentKind::ClaudeCode,
+                    format!("● Done.\n\n──────────\n❯ {draft}\n──────────\n  ~/shop\n"),
+                ),
+            ] {
+                assert!(!dialog_on_screen(&screen, kind), "{screen}");
+            }
+        }
+        // A list the agent wrote is not beside a draft that answers it.
+        let listed = "• Pick one:\n\n  1. Yes, merge it\n  2. No, wait\n\n› 3. Neither\n\n  gpt-5 · ~/shop\n";
+        assert!(!dialog_on_screen(listed, AgentKind::Codex));
+        // A wrapped line of a row can start like an answer.
+        for wrapped in ["November release", "No other files"] {
+            let menu = format!(
+                "  Would you like to run the following command?\n\n  1. Yes, proceed (y)\n  2. Yes, and don't ask again for the\n     {wrapped} (p)\n› 3. No, and tell Codex what to do\n     differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+            );
+            assert!(dialog_on_screen(&menu, AgentKind::Codex), "{menu}");
+        }
+        // The older approval, whose rows have no numbers.
+        let approval = "  Allow command?\n\n› Yes, proceed\n  No, tell Codex what to do\n";
+        assert!(dialog_on_screen(approval, AgentKind::Codex));
+        let answer = "● Two ways:\n  1. Yes, merge it\n  2. No, wait\n\n──────────\n❯ \n──────────\n  ? for shortcuts\n";
+        assert!(!dialog_on_screen(answer, AgentKind::ClaudeCode));
+        assert!(!dialog_on_screen("$ \n", AgentKind::Codex));
+    }
 
     // ---- Open330/tend#275: a running, settled TUI is not a resumed one ----
 

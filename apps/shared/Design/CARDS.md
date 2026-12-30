@@ -71,8 +71,12 @@ item; one that starts closes it.
 | Where | |
 |---|---|
 | Action row | option rows (when the asker offered options), then **Accept result** · **Return…** |
+| On the Mac, with options | the options are the ways to accept: one line says, by the asker's name, that it gets the choice as its next instruction and Tend merges nothing itself, or that it can't take it now and Tend only records it; then **Return for changes**. **Accept Without Choosing** is in ⋯ |
 | An option chosen | composer with the option shown; **Cancel** · **Accept result** (primary) |
+| An option chosen, on the Mac | composer with "Your choice: %@" and the same line; **Cancel** · **Send to %@** (primary) when the asker is at its prompt, else **Accept result** |
 | Return composer | field "Note for the asker (optional)" / "요청자에게 남길 메모 (선택)"; **Cancel** · **Return** (primary, enabled without text) |
+| Told, on the Mac | after the record, an option, a note or a return is typed to the asker once, if it is still the same session at the same pane and at its prompt. One line says "Recorded and sent to %@." or "Recorded, but not sent to %@: …" with **Open Agent**; it stays above Home, in Review and on the task's page after the card has left. A plain accept and Withdraw send nothing |
+| No patch, on the Mac | one line, "No verified patch is available."; nothing at all when the asker offered options |
 | ⋯ | **Withdraw** / 철회 |
 
 ### Another host's decision this surface cannot decide

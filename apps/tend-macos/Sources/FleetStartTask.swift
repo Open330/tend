@@ -798,7 +798,7 @@ struct FleetExistingSessions: View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
             Text("Your existing sessions")
                 .font(TendType.detail.weight(.semibold))
-            Text("Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own.")
+            Text("Tend sees these terminal sessions and leaves them as they are.")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -815,7 +815,7 @@ struct FleetExistingSessions: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         if let window = session.firstWindow {
-                            Button("Show") { model.selectWatchWindow(window) }
+                            Button("Open") { model.selectWatchWindow(window) }
                                 .buttonStyle(.tendSecondary)
                                 .controlSize(.small)
                         }

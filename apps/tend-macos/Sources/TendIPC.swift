@@ -425,6 +425,9 @@ extension TendAgent {
     /// What it says it needs now (tendd's `current_notice`): an answered
     /// question stays in `lastNotification` while it works on or idles.
     var currentNotice: String? { ["working", "idle", "stopped"].contains(state) ? nil : lastNotification }
+
+    /// `currentNotice` as the person reads it.
+    var shownNotice: String? { currentNotice.map(FleetBoard.noticeWords) }
 }
 
 struct TendAgentWorkload: Decodable, Hashable, Sendable {
@@ -1201,8 +1204,12 @@ struct TendIPCResponse: Decodable, Sendable {
     /// with another shape: that reads as nil rather than failing the reply.
     let swap: TendLenient<TendSwapHealth>?
     let swapAccounts: [TendProviderCandidates]?
+    /// `send_prompt`: the text is in the pane; its Return was taken.
+    var sent: Bool? = nil
+    var submitted: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
+        case sent, submitted
         case ok, error, capabilities, agents, sessions, session, output, capture, fleet, swap, generation
         case minProtocol = "min_protocol"
         case maxProtocol = "max_protocol"
@@ -1401,6 +1408,10 @@ actor TendIPCClient {
     static let sessionWaitCapability = "session_wait_v1"
     static let askSubscribeCapability = "ask_subscribe"
     static let pipelineSubscribeCapability = "pipeline_subscribe"
+    /// A decision checked against its round, and a retry known as one.
+    static let decisionSubmissionCapability = "decision_submission_v1"
+    /// `send_prompt` refuses an agent that is not at its prompt.
+    static let promptGateCapability = "send_prompt_state_gate_v1"
     static let daemonBootIDCapability = "daemon_boot_id_v1"
 
     let socketPath: String
@@ -1928,16 +1939,26 @@ actor TendIPCClient {
 
     /// Decides a review item; the answer carries what accepting it did to
     /// its task (`work_close`, `work_accept_done_v1`).
+    /// Under `key`, tendd refuses it when the result was filed again since
+    /// `generation` or decided by someone else, and takes a retry as the
+    /// same decision. An older daemon records without either check.
     @discardableResult
-    func decideReview(id: String, disposition: TendReviewDisposition, note: String?) async throws -> TendReviewItem? {
+    func decideReview(
+        id: String, generation: UInt64, key: UUID, disposition: TendReviewDisposition, note: String?
+    ) async throws -> TendReviewItem? {
+        let checked = capabilities.contains(Self.decisionSubmissionCapability)
         var request: [String: Any] = [
             "protocol": Self.protocolVersion,
-            "kind": "review_dispose",
+            "kind": checked ? "review_dispose_submitted" : "review_dispose",
             "id": id,
             "disposition": disposition.rawValue,
             "by": ["kind": "user", "label": "Tend.app"],
         ]
         if let note, !note.isEmpty { request["note"] = note }
+        if checked {
+            request["generation"] = generation
+            request["submission"] = ["key": key.uuidString.lowercased(), "actor": "mac:local", "by": "Tend.app"]
+        }
         return try await call(request).reviewItem
     }
 
@@ -2232,6 +2253,28 @@ actor TendIPCClient {
         guard result.accepted else {
             throw TendIPCError.server(result.message ?? "Prompt was rejected")
         }
+    }
+
+    /// Types `text` into this Mac's pane and presses Return, only while
+    /// `session` is still in it and at its prompt: tendd checks both while
+    /// it holds the pane. False when the text went in and Return did not.
+    func sendIfAtPrompt(pane: TendPaneInfo, session: String, text: String) async throws -> Bool {
+        guard capabilities.contains(Self.promptGateCapability), capabilities.contains(Self.decisionSubmissionCapability) else {
+            throw TendIPCError.server(String(localized: "tendd on this Mac is too old to send it."))
+        }
+        let response = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "send_prompt",
+            "pane": pane.paneID,
+            "socket": pane.endpointSocket,
+            "session_id": session,
+            "text": text,
+            "submit": true,
+            "origin": "person_via_tend",
+            "force": false,
+        ], timeout: 15)
+        guard response.sent == true else { throw TendIPCError.missingField("sent") }
+        return response.submitted == true
     }
 
     func listAskEntries() async throws -> [TendAskEntry] {

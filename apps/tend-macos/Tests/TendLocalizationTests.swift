@@ -53,7 +53,7 @@ private func hasValue(_ localization: Any?) -> Bool {
     #expect(Bundle.main.localizations.contains("en"))
     let korean = try localizedBundle("ko")
     #expect(NSLocalizedString("Start Work", bundle: korean, comment: "") == "Work 시작")
-    #expect(NSLocalizedString("Open Watch", bundle: korean, comment: "") == "모니터링 열기")
+    #expect(NSLocalizedString("Open Explore", bundle: korean, comment: "") == "탐색 열기")
     #expect(NSLocalizedString("Refresh", bundle: korean, comment: "") == "새로 고침")
 }
 
@@ -74,8 +74,8 @@ private func hasValue(_ localization: Any?) -> Bool {
             == "2 hosts unreachable: a, b"
     )
     #expect(
-        String(localized: "\(1) agents · \(2) work items", bundle: english, locale: en)
-            == "1 agent · 2 work items"
+        String(localized: "\(1) agents · \(2) tasks", bundle: english, locale: en)
+            == "1 agent · 2 tasks"
     )
 }
 

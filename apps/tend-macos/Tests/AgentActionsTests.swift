@@ -261,6 +261,9 @@ private func rule(_ name: String, action: TendAutomationAction, enabled: Bool, o
     #expect(summary.dock == 3)
     #expect(summary.needsYouLine == "2 agents need you")
     #expect(TendAttentionSummary().needsYouLine == nil)
+    // Agents and decisions together lead with their sum.
+    summary.decisions = 1
+    #expect(summary.needsYouLine == "3 waiting for you (2 agents need you, 1 decision)")
 }
 
 // MARK: - Limit coverage

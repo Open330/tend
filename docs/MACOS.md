@@ -25,7 +25,7 @@ and do not control the Mac app.
 - lists tend-owned native PTY sessions;
 - starts a shell without tmux;
 - starts or converges configured `tend work up` pipelines from a native form;
-- presents a native Live Watch hierarchy across registered hosts;
+- presents a native Explore hierarchy across registered hosts;
 - attaches a libghostty surface to an existing session;
 - sends input, resize, and attach state over the owner-only Unix socket;
 - reconnects terminal output by byte offset;
@@ -198,7 +198,7 @@ agent…** opens the canonical interactive `tend work init` wizard in a native
 Shell tab for a custom setup. An older bundled CLI without `work options`
 falls back to the free-text fields.
 
-**Live Watch** is the native replacement for the common `tend watch` operator
+**Explore** is the native replacement for the common `tend watch` operator
 loop. It nests **Host → Session → Window → Pane**, labels windows with their
 logical Work identity when one exists, orders the local host first, and keeps
 each host's stable laptop/server badge visible. A one-window session expands
@@ -207,11 +207,13 @@ session summarizes each window; selecting a pane opens the working inspector.
 The pane Overview leads with the selected agent's Markdown summary and latest
 response, keeps the other agents in that window in a compact disclosure, and
 moves exact host/session/window/pane identifiers into a Details popover. The
-bottom **Live Pane** starts as a clearly marked read-only screen preview and
+bottom panel, **Its terminal**, starts as a clearly marked read-only screen preview and
 uses an explicit copy action so clicking text cannot switch renderers or alter
-wrapping. **Click to Type** attaches the exact pane in place, swaps the panel to
+wrapping. An agent that waits on you shows its question and choices at the top
+of the Overview, as on Home. **Type Here** attaches the exact pane in place, swaps the panel to
 an interactive Ghostty surface, and focuses it for immediate keyboard input.
-Raw bytes are intentionally not exposed in Live Pane.
+The message box under it is hidden while the agent waits on a choice or a
+permission. Raw bytes are intentionally not exposed there.
 
 **Provider-dialog handoff.** When a task's agent waits on a dialog its provider
 draws in the terminal (first-run setup, sign-in, folder or settings trust, a
@@ -225,7 +227,7 @@ names the patch Accept bound by its short digest and result generation.
 
 Shells and monitored panes are workspace modules. They participate in
 preview/pin tabs and can be detached into independent macOS windows. Attaching
-from Live Watch runs the bundled `tend fleet attach` inside a tendd-owned PTY
+from Explore runs the bundled `tend fleet attach` inside a tendd-owned PTY
 and reuses the bottom Live Pane instead of navigating away. **Open in Shell**
 remains available when a dedicated Shell tab is useful. A tmux detach returns
 the bottom panel to its read-only preview; in a dedicated Shell tab, the same
@@ -758,7 +760,7 @@ be revealed in Finder or opened in their default application.
 **⌘W** closes the focused tab, including when a terminal, text view or web
 preview has keyboard focus. It keeps an empty workbench open. **⇧⌘W** closes the
 window, **⇧⌘T** reopens the last closed tab, and **⌃Tab / ⌃⇧Tab** move between
-tabs. Live Watch uses **⌃⌘W** so it does not conflict with Close Window.
+tabs. Explore uses **⌃⌘W** so it does not conflict with Close Window.
 
 ## Agent actions and account switching
 

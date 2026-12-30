@@ -79,13 +79,13 @@ private func longQuestion() throws -> FleetDecision {
 @Test func aDecisionWithLongOptionsShowsEveryLine() throws {
     let decision = try longQuestion()
     for scheme in [ColorScheme.light, .dark] {
-        let card = FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true })
+        let card = FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true })
         let wrapped = try render(card, name: "decision-long-options", scheme: scheme)
         // A third option of one short line would leave the card far
         // shorter: every line of every option takes its own height.
         let short = FleetDecisionCard(
             decision: try FleetDecision.withOptions(["A", "B", "C"], from: decision),
-            openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true })
+            openRevision: { _ in }, answer: { _ in true }, decide: { _ in true })
         let compact = try render(short, name: "decision-short-options", scheme: scheme)
         #expect(wrapped.size.height > compact.size.height + 50, "\(wrapped.size) vs \(compact.size)")
     }
@@ -158,7 +158,7 @@ private func board(_ layout: FleetCardLayout, works: [FleetWork], decisions: [Fl
                 works: works.filter { $0.lane == lane },
                 decisions: lane == .needsYou ? decisions : [],
                 decisionCard: { decision in
-                    FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true })
+                    FleetDecisionCard(decision: decision, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true })
                 },
                 selectedID: selectedID,
                 select: { _ in },
@@ -182,7 +182,7 @@ private func board(_ layout: FleetCardLayout, works: [FleetWork], decisions: [Fl
         let selected = FleetTurnItem.decision(decisions[0]).id
         let detail = FleetDecisionDetail(
             decision: decisions[0],
-            card: FleetDecisionCard(decision: decisions[0], openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true }),
+            card: FleetDecisionCard(decision: decisions[0], openRevision: { _ in }, answer: { _ in true }, decide: { _ in true }),
             openAsker: {},
             close: {}
         )
@@ -194,7 +194,7 @@ private func board(_ layout: FleetCardLayout, works: [FleetWork], decisions: [Fl
         _ = try snapshot(compact, name: "home-compact", scheme: scheme, size: CGSize(width: 1400, height: 760))
         // Each emphasis card on its own, outside a scroll view.
         let cards = VStack(spacing: 8) {
-            FleetDecisionCard(decision: decisions[0], openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true })
+            FleetDecisionCard(decision: decisions[0], openRevision: { _ in }, answer: { _ in true }, decide: { _ in true })
             ForEach(works) { work in
                 FleetWorkCard(work: work, isSelected: work.id == "agent:w2", select: {})
             }
@@ -220,7 +220,7 @@ private func board(_ layout: FleetCardLayout, works: [FleetWork], decisions: [Fl
 
 @Test func theCardLayoutIsStoredByName() {
     // @AppStorage keeps the raw value; a renamed case would reset everyone.
-    #expect(FleetCardLayout.allCases.map(\.rawValue) == ["emphasis", "compact"])
+    #expect(FleetCardLayout.allCases.map(\.rawValue) == ["focus", "emphasis", "compact"])
     #expect(FleetCardLayout(rawValue: "compact") == .compact)
 }
 
@@ -263,7 +263,7 @@ private extension FleetDecision {
             lane: .needsYou,
             works: [],
             decisions: [live],
-            decisionCard: { FleetDecisionCard(decision: $0, openRevision: { _ in }, answer: { _ in true }, decide: { _, _ in true }) },
+            decisionCard: { FleetDecisionCard(decision: $0, openRevision: { _ in }, answer: { _ in true }, decide: { _ in true }) },
             cantAnswer: FleetCantAnswerGroup(decisions: folded, count: 3, canKeep: true, canCloseAll: true, initiallyExpanded: true),
             selectedID: nil,
             select: { _ in },

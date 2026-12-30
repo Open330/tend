@@ -121,6 +121,14 @@ final class FleetHomeBoard: ObservableObject, TendWindowVisibilityTracking {
         reads.forEach { decisionPoller?.request($0) }
     }
 
+    /// One read of each queue for the menu bar popover, which shows the
+    /// count with no window open.
+    func refreshDecisionsOnce() {
+        [FleetDecisionSchedule.Read.local, .remote].forEach { decisionPoller?.requestOnce($0) }
+    }
+
+    func cancelDecisionsOnce() { decisionPoller?.cancelOnce() }
+
     /// One Home's window went on or off screen.
     func setVisible(_ visible: Bool, reader: ObjectIdentifier) {
         readers[reader] = visible
@@ -326,11 +334,16 @@ struct FleetDecisionSchedule: Equatable, Sendable {
     /// Asked for since the last read began: the next one comes after
     /// `minimumGap`, not a whole period.
     private(set) var requested: Set<Read> = []
+    /// Asked for by something on screen that is not a window (the menu bar
+    /// popover): read once, even while paused.
+    private(set) var once: Set<Read> = []
 
     /// When `read` is due next; nil while one is in flight or paused.
     func due(_ read: Read) -> Date? {
-        guard !inFlight.contains(read), let period = Self.period(read, at: pace) else { return nil }
+        guard !inFlight.contains(read) else { return nil }
         let last = lastStart[read] ?? .distantPast
+        if once.contains(read) { return last.addingTimeInterval(Self.minimumGap) }
+        guard let period = Self.period(read, at: pace) else { return nil }
         return last.addingTimeInterval(requested.contains(read) ? Self.minimumGap : period)
     }
 
@@ -342,6 +355,7 @@ struct FleetDecisionSchedule: Equatable, Sendable {
             reads.append(read)
             inFlight.insert(read)
             requested.remove(read)
+            once.remove(read)
             lastStart[read] = now
         }
         let next = [Read.local, .remote].compactMap(due).min()
@@ -354,11 +368,18 @@ struct FleetDecisionSchedule: Equatable, Sendable {
     /// read in flight if there is one.
     mutating func request(_ read: Read) { requested.insert(read) }
 
+    /// Read soon whatever the pace, and only once.
+    mutating func requestOnce(_ read: Read) { once.insert(read) }
+
+    /// What asked for one read is gone before it began.
+    mutating func cancelOnce() { once.removeAll() }
+
     /// Another reader just read the same queue, so the next read can wait a
     /// period from now.
     mutating func noteRead(_ read: Read, at now: Date) {
         lastStart[read] = now
         requested.remove(read)
+        // `once` stays: that reader did not read Your turn's count.
     }
 }
 
@@ -385,6 +406,16 @@ final class FleetDecisionPoller {
 
     func request(_ read: FleetDecisionSchedule.Read) {
         schedule.request(read)
+        run()
+    }
+
+    func requestOnce(_ read: FleetDecisionSchedule.Read) {
+        schedule.requestOnce(read)
+        run()
+    }
+
+    func cancelOnce() {
+        schedule.cancelOnce()
         run()
     }
 

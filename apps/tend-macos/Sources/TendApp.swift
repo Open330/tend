@@ -141,7 +141,7 @@ enum TendTerminalKeybindings {
 
 /// How every Ghostty surface draws text. The read-only pane preview
 /// (`TerminalPreviewFont`, `PaneCaptureView`) uses the same size, padding,
-/// and palette, so switching a Live Pane from preview to Click to Type keeps
+/// and palette, so switching a Live Pane from preview to Type Here keeps
 /// each line where it was.
 enum TendTerminalAppearance {
     /// Body text size. Ghostty's own default, stated so the preview can
@@ -291,7 +291,7 @@ struct TendApp: App {
                 Button("Start task") { model.presentStartTask() }
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingWork)
-                Button("Open Watch") { model.select(.watch) }
+                Button("Open Explore") { model.select(.watch) }
                     .keyboardShortcut("w", modifiers: [.command, .control])
                 // ⌘T opens a terminal tab in every terminal and agent
                 // workbench (Terminal, Ghostty, iTerm, Orca).

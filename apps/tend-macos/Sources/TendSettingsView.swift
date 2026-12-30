@@ -683,7 +683,7 @@ private struct TendGeneralSettingsView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @AppStorage(TendPreferences.showWorkbenchOnLaunchKey) private var showWorkbenchOnLaunch = true
     @AppStorage(TendPreferences.homeAnimatesMovesKey) private var homeAnimatesMoves = true
-    @AppStorage(TendPreferences.homeCardLayoutKey) private var homeCardLayout: FleetCardLayout = .emphasis
+    @AppStorage(TendPreferences.homeCardLayoutKey) private var homeCardLayout: FleetCardLayout = .focus
     @AppStorage(TendHotKeyPreset.defaultsKey) private var agentsHotKey = TendHotKeyPreset.off.rawValue
     @ObservedObject private var globalHotKey = TendGlobalHotKey.shared
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
@@ -724,12 +724,12 @@ private struct TendGeneralSettingsView: View {
             }
 
             Section("Home") {
-                Picker("Card layout", selection: $homeCardLayout) {
+                Picker("Layout", selection: $homeCardLayout) {
                     ForEach(FleetCardLayout.allCases) { layout in
                         Text(layout.title).tag(layout)
                     }
                 }
-                TendSettingsCaption("Status emphasis shows each item as a card with its question and choices. Compact list shows one row per item and opens the details beside the board.")
+                TendSettingsCaption("Waiting first shows who waits for you and the terminal of the one you are answering. Board shows everything in columns, and Compact list shows it as rows.")
                 Toggle("Animate cards moving between lanes", isOn: $homeAnimatesMoves)
                 TendSettingsCaption("A card glides to its new lane and shows where it came from for a few seconds.")
             }

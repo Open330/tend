@@ -652,13 +652,24 @@ enum FleetBoard {
             // A generic notice says nothing about the question; say what
             // kind of answer is wanted and where to see it.
             if isGenericNotice(note) {
-                return agent.state == "waiting_choice"
+                return agent.state == "waiting_choice" || note.lowercased().contains("askuserquestion")
                     ? String(localized: "Asks you to choose. Open to see the question.")
                     : String(localized: "Waits for your answer. Open to see the question.")
             }
-            return note
+            return noticeWords(note)
         }
         return agent.status(at: now).label(now: now)
+    }
+
+    /// A notice in the person's words: hooks report some waits only by the
+    /// name of the tool.
+    static func noticeWords(_ note: String) -> String {
+        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("waiting on askuserquestion") { return String(localized: "Asks you to choose") }
+        let permission = "codex permission:"
+        guard text.lowercased().hasPrefix(permission) else { return note }
+        let what = text.dropFirst(permission.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        return what.isEmpty ? String(localized: "Asks for permission") : String(localized: "Asks for permission: \(what)")
     }
 
     /// Notices that only say an agent waits, not what for.

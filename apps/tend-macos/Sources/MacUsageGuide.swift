@@ -528,11 +528,20 @@ struct MacUsageGuideButton: View {
     @Environment(\.openWindow) private var openWindow
     var title: LocalizedStringKey = "Mac Usage Guide…"
     var topic: String?
+    /// Shown instead of the title, which stays as its name.
+    var systemImage: String?
 
     var body: some View {
-        Button(title) {
+        Button {
             MacUsageGuideNavigation.shared.topic = topic
             openWindow(id: MacUsageGuide.windowID)
+        } label: {
+            if let systemImage {
+                Label(title, systemImage: systemImage).labelStyle(.iconOnly)
+            } else {
+                Text(title)
+            }
         }
+        .help(title)
     }
 }

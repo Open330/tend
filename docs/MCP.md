@@ -247,7 +247,8 @@ carries `replaced_by` with the tool to use instead:
 A working agent, one at a permission prompt or choice menu, and a pane with no
 tracked agent are refused with `target_not_idle` and nothing is typed: text
 typed into a running turn merges with it, and a prompt or menu takes it as an
-answer. Pass `force=true` only when a person explicitly asked for that
+answer. An idle Claude or Codex that shows a choice or a permission request is
+refused the same way. Pass `force=true` only when a person explicitly asked for that
 keystroke. Work another agent should pick up belongs in the mailbox
 (`tend_send_message` / `tend_call_peer`), which waits for the recipient to be
 idle by itself. The gate is the daemon capability `send_prompt_state_gate_v1`;

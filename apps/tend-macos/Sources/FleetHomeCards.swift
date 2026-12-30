@@ -5,6 +5,9 @@ import SwiftUI
 
 /// How Home draws the items in its lanes.
 enum FleetCardLayout: String, CaseIterable, Identifiable, Sendable {
+    /// What waits for the person, one at a time, beside its terminal
+    /// (`FleetFocusHome`).
+    case focus
     /// Cards led by a status stripe, Your turn tinted, the question and
     /// its choices in an inset box.
     case emphasis
@@ -15,14 +18,16 @@ enum FleetCardLayout: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .emphasis: String(localized: "Status emphasis")
+        case .focus: String(localized: "Waiting first")
+        case .emphasis: String(localized: "Board")
         case .compact: String(localized: "Compact list")
         }
     }
 
     var systemImage: String {
         switch self {
-        case .emphasis: "rectangle.grid.1x2"
+        case .focus: "sidebar.left"
+        case .emphasis: "rectangle.split.3x1"
         case .compact: "list.bullet"
         }
     }
@@ -180,7 +185,7 @@ struct FleetWorkCard: View {
                 FleetStageBar(work: work)
             }
             FleetInsetBox {
-                Text(work.headline)
+                Text(FleetScreenQuestions.headline(work))
                     .font(work.lane == .needsYou ? TendType.body.weight(.medium) : TendType.body)
                     .foregroundStyle(work.lane == .needsYou ? TendInk.label(colorScheme) : TendInk.secondary(colorScheme))
                     .lineLimit(work.lane == .needsYou ? 4 : 2)

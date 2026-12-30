@@ -35,11 +35,11 @@ struct TendMenuBarAgent: Identifiable {
         return status.shortLabel
     }
     var connected: Bool { hosted.host.local || ["online", "version_skew"].contains(hosted.host.state) }
-    var summary: String? {
+    @MainActor var summary: String? {
         let agent = hosted.agent
         let choices = status.needsAttention
-            ? [agent.currentNotice, agent.lastResponse, agent.recap]
-            : [agent.lastResponse, agent.recap, agent.currentNotice]
+            ? [hosted.shownNotice, agent.lastResponse, agent.recap]
+            : [agent.lastResponse, agent.recap, hosted.shownNotice]
         return choices.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
     }
 }
@@ -96,6 +96,11 @@ struct TendMenuBarInputs: Equatable {
 /// Items discovered in one snapshot share a rank and use a stable id tie-break.
 @MainActor
 struct TendMenuBarAgentOrder {
+    /// The menu's last line; tasks only when there are any.
+    nonisolated static func footer(agents: Int, tasks: Int) -> String {
+        tasks == 0 ? String(localized: "\(agents) agents") : String(localized: "\(agents) agents · \(tasks) tasks")
+    }
+
     private var stamps: [String: String] = [:]
     private var ranks: [String: UInt64] = [:]
     private var revision: UInt64 = 0

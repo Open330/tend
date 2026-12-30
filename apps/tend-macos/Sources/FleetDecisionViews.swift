@@ -620,15 +620,89 @@ final class FleetDecisionFeed: ObservableObject {
 
     /// Accepts, returns or withdraws a review item on this Mac's daemon.
     /// Another host's is decided on the dashboard, never from here.
-    func decide(_ decision: FleetDecision, _ disposition: TendReviewDisposition, note: String?, model: AppModel) async -> Bool {
+    /// The asker is then told what was chosen (`FleetDecisionDelivery`).
+    func decide(_ decision: FleetDecision, _ choice: FleetReviewChoice, model: AppModel) async -> Bool {
         guard case .review(let item) = decision.source else { return false }
         guard !decision.decidedOnDashboard else {
             failures[decision.id] = String(localized: "Decide this result on the dashboard.")
             return false
         }
-        return await record(decision, model: model) {
-            try await model.client.decideReview(id: item.id, disposition: disposition, note: note)
+        return await settle(
+            decision, choice,
+            record: {
+                await self.record(decision, model: model) {
+                    _ = try await model.client.decideReview(
+                        id: item.id, generation: item.generation, key: self.submissionKey(decision, item, choice),
+                        disposition: choice.disposition, note: choice.recordedNote
+                    )
+                }
+            },
+            tell: { try await model.tellAsker($0, $1) }
+        )
+    }
+
+    /// What became of telling askers, the newest first.
+    @Published private(set) var outcomes: [FleetDecisionOutcome] = []
+    /// Reviews being recorded or whose asker is being told.
+    private var settling: Set<String> = []
+    /// Reviews this app recorded: a card still on screen after its record
+    /// (a queue read that failed) neither records nor tells again.
+    private var recorded: Set<String> = []
+
+    /// One key for one decision of one round, so that a retry after a lost
+    /// answer is the same decision to tendd, and another choice is not.
+    private var submissionKeys: [String: UUID] = [:]
+
+    func submissionKey(_ decision: FleetDecision, _ item: TendReviewItem, _ choice: FleetReviewChoice) -> UUID {
+        let submission = "\(decision.id)|\(item.generation)|\(choice.disposition.rawValue)|\(choice.recordedNote ?? "")"
+        let key = submissionKeys[submission] ?? UUID()
+        submissionKeys[submission] = key
+        return key
+    }
+
+    func dismissOutcome(_ id: String) {
+        outcomes.removeAll { $0.id == id }
+    }
+
+    /// Records the choice, then tells the asker at most once: a failed record
+    /// tells nobody and can be tried again, and a failed send is said, never
+    /// repeated or recorded twice. True when it was recorded.
+    func settle(
+        _ decision: FleetDecision,
+        _ choice: FleetReviewChoice,
+        record: () async -> Bool,
+        tell: (String, FleetDecisionRecipient) async throws -> Void
+    ) async -> Bool {
+        guard settling.insert(decision.id).inserted else { return false }
+        defer { settling.remove(decision.id) }
+        // A returned result filed again is a new round of the same review.
+        guard case .review(let item) = decision.source else { return false }
+        let round = "\(decision.id)|\(item.generation)"
+        guard !recorded.contains(round) else {
+            failures[decision.id] = String(localized: "You already decided this.")
+            return false
         }
+        guard await record() else { return false }
+        recorded.insert(round)
+        guard let text = FleetDecisionDelivery.message(summary: decision.summary, choice: choice) else { return true }
+        var problem: String?
+        var name = FleetDecisionDelivery.name(decision, hosted: nil)
+        switch choice.reach {
+        case .away(let reason):
+            problem = reason
+        case .ready(let recipient):
+            name = recipient.name
+            do {
+                try await tell(text, recipient)
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        outcomes = FleetDecisionOutcome.adding(
+            FleetDecisionOutcome(id: decision.id, name: name, agentID: decision.askerAgentID, title: decision.title, problem: problem),
+            to: outcomes
+        )
+        return true
     }
 
     func record(_ decision: FleetDecision, model: AppModel, _ body: () async throws -> Void) async -> Bool {
@@ -690,6 +764,9 @@ final class FleetDecisionDraft: ObservableObject {
     /// The review option the person chose, apart from their note: Accept
     /// sends it as the option, never as text they can edit.
     @Published fileprivate(set) var option: String?
+    /// Whether the asker could take words when this composer opened, and
+    /// which session at which pane it was.
+    @Published fileprivate(set) var reach: FleetDecisionReach?
 
     fileprivate init(id: String, owner: FleetDecisionDrafts?) {
         self.id = id
@@ -709,6 +786,17 @@ final class FleetDecisionDraft: ObservableObject {
     /// empty, optional note.
     func choose(_ option: String) {
         owner?.choose(option, for: id)
+    }
+
+    /// The asker as it is while the composer opens; one already open keeps
+    /// what it opened with.
+    func capture(_ now: FleetDecisionReach?) {
+        if !isOpen, reach != now { reach = now }
+    }
+
+    /// Accepting without an option: the note stays, the choice goes.
+    func clearOption() {
+        if option != nil { option = nil }
     }
 }
 
@@ -1086,8 +1174,11 @@ struct FleetDecisionCard: View {
     let openRevision: (FleetRevisionTarget) -> Void
     /// Replies to a human request; true when it was recorded.
     let answer: (String) async -> Bool
-    /// Disposes a review item; true when it was recorded.
-    let decide: (TendReviewDisposition, String?) async -> Bool
+    /// Disposes a review item, then tells its asker; true when it was
+    /// recorded.
+    let decide: (FleetReviewChoice) async -> Bool
+    /// The agent a review's decision goes to; nil where none is known.
+    let asker: FleetDecisionAsker?
     var openAsker: (() -> Void)?
     /// Declines a human request without an answer, with the person's
     /// reason (empty when they gave none); true when it was recorded.
@@ -1110,6 +1201,7 @@ struct FleetDecisionCard: View {
     @State private var localDraft: String?
     @State private var localMode: FleetComposerMode = .answer
     @State private var localOption: String?
+    @State private var localReach: FleetDecisionReach?
 
     init(
         decision: FleetDecision,
@@ -1117,7 +1209,8 @@ struct FleetDecisionCard: View {
         failure: String? = nil,
         openRevision: @escaping (FleetRevisionTarget) -> Void,
         answer: @escaping (String) async -> Bool,
-        decide: @escaping (TendReviewDisposition, String?) async -> Bool,
+        decide: @escaping (FleetReviewChoice) async -> Bool,
+        asker: FleetDecisionAsker? = nil,
         openAsker: (() -> Void)? = nil,
         decline: ((String) async -> Bool)? = nil,
         dashboard: URL? = nil,
@@ -1134,6 +1227,7 @@ struct FleetDecisionCard: View {
         self.openRevision = openRevision
         self.answer = answer
         self.decide = decide
+        self.asker = asker
         self.openAsker = openAsker
         self.decline = decline
         self.dashboard = dashboard
@@ -1177,6 +1271,7 @@ struct FleetDecisionCard: View {
     /// A review's option: the Accept composer with it shown apart from
     /// the note, which stays empty and optional.
     private func choose(_ option: String) {
+        captureAsker()
         if sharesDraft {
             draft.choose(option)
         } else {
@@ -1189,6 +1284,7 @@ struct FleetDecisionCard: View {
 
     /// Opens the composer for `mode`, filled with `text`.
     private func compose(_ mode: FleetComposerMode, _ text: String = "") {
+        captureAsker()
         if sharesDraft {
             draft.update(text, mode: mode)
         } else {
@@ -1199,6 +1295,36 @@ struct FleetDecisionCard: View {
             localMode = mode
             localDraft = kept ?? text
         }
+    }
+
+    private func captureAsker() {
+        guard !decision.isHumanRequest else { return }
+        if sharesDraft {
+            draft.capture(asker?.reach)
+        } else if localDraft == nil {
+            localReach = asker?.reach
+        }
+    }
+
+    private var askerNow: FleetDecisionReach { asker?.reach ?? .away(FleetDecisionDelivery.unseen) }
+
+    /// Whether the open composer's words can go to the asker: it could take
+    /// them when the composer opened and has not moved since.
+    private var composerReach: FleetDecisionReach {
+        if composing == nil { return askerNow }
+        return .current(opened: (sharesDraft ? draft.reach : localReach) ?? askerNow, now: askerNow)
+    }
+
+    private var askerName: String { asker?.name ?? FleetDecisionDelivery.name(decision, hosted: nil) }
+
+    private func caption(_ reach: FleetDecisionReach, returning: Bool) -> some View {
+        Text(verbatim: FleetDecisionDelivery.caption(
+            name: askerName, isReady: reach.isReady, returning: returning,
+            mayClose: FleetDecisionDelivery.mayCloseTask(decision)
+        ))
+        .font(TendType.meta)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Withdraw: only a review this Mac decides.
@@ -1225,7 +1351,10 @@ struct FleetDecisionCard: View {
             if let link = dashboardLink {
                 Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
             } else if canWithdraw {
-                Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
+                if canAcceptPlainly {
+                    Button("Accept Without Choosing", action: acceptPlainly)
+                }
+                Button("Withdraw") { Task { _ = await decide(FleetReviewChoice(disposition: .withdrawn)) } }
             }
             if decline != nil {
                 Button("Decline Question…") { compose(.decline) }
@@ -1243,8 +1372,11 @@ struct FleetDecisionCard: View {
                 if let openAsker {
                     Button("Open Agent", action: openAsker)
                 }
+                if canAcceptPlainly {
+                    Button("Accept Without Choosing", action: acceptPlainly)
+                }
                 if canWithdraw {
-                    Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
+                    Button("Withdraw") { Task { _ = await decide(FleetReviewChoice(disposition: .withdrawn)) } }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -1377,7 +1509,7 @@ struct FleetDecisionCard: View {
     @ViewBuilder
     private var reviewChanges: some View {
         if let evidenceModel, case .review(let item) = decision.source {
-            ResultChangesView(reviewID: item.id, host: decision.host, model: evidenceModel, autoLoad: autoLoadChanges)
+            ResultChangesView(reviewID: item.id, host: decision.host, model: evidenceModel, autoLoad: autoLoadChanges, hasOptions: !decision.options.isEmpty)
         }
     }
 
@@ -1489,6 +1621,9 @@ struct FleetDecisionCard: View {
                         }
                     }
                 }
+                if !decision.isHumanRequest {
+                    caption(askerNow, returning: false)
+                }
             }
             otherActions
         }
@@ -1509,16 +1644,32 @@ struct FleetDecisionCard: View {
                         .buttonStyle(decision.asksUnlisted(at: Date()) ? TendButtonStyle.tendSecondary : TendButtonStyle.tendGhost)
                         .help(String(localized: "Close this question without answering it"))
                 }
-            case .review(let item):
-                Button("Accept result") {
-                    if item.patchIncomplete != nil { compose(.answer) }
-                    else { Task { _ = await decide(.accepted, nil) } }
+            case .review:
+                // The asker's options are the ways to accept; accepting
+                // without one is in the overflow menu.
+                if decision.options.isEmpty {
+                    Button("Accept result", action: acceptPlainly)
+                        .buttonStyle(.tendSecondary)
                 }
-                    .buttonStyle(.tendSecondary)
                 Button("Return for changes") { compose(.decline) }
                     .buttonStyle(.tendGhost)
             }
         }
+    }
+
+    private func acceptPlainly() {
+        guard case .review(let item) = decision.source else { return }
+        if item.patchIncomplete != nil {
+            // An option chosen before is not part of a plain accept.
+            if sharesDraft { draft.clearOption() } else { localOption = nil }
+            if composing == nil || composerMode != .answer { compose(.answer) }
+        } else { Task { _ = await decide(FleetReviewChoice(disposition: .accepted)) } }
+    }
+
+    /// Accepting without one of the asker's options.
+    private var canAcceptPlainly: Bool {
+        if case .review = decision.source { return !decision.decidedElsewhere && !decision.options.isEmpty }
+        return false
     }
 
     private var composerPlaceholder: String {
@@ -1533,10 +1684,11 @@ struct FleetDecisionCard: View {
         let text = Binding(get: { answerText }, set: { composing = $0 })
         let mode = composerMode
         let canSend = FleetDecisions.canSend(mode, isQuestion: decision.isHumanRequest, text: answerText)
+        let reach = composerReach
         return VStack(alignment: .leading, spacing: 6) {
             if !decision.isHumanRequest, mode == .answer, let chosenOption {
                 Label {
-                    Text("Accept with: \(chosenOption)")
+                    Text("Your choice: \(chosenOption)")
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "checkmark.circle")
@@ -1545,12 +1697,16 @@ struct FleetDecisionCard: View {
                 .foregroundStyle(TendInk.label(colorScheme))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if case .review(let item) = decision.source, mode == .answer, let issue = item.patchIncomplete {
-                Text(verbatim: issue).font(TendType.detail).fixedSize(horizontal: false, vertical: true)
+            if mode == .answer, let patchIssue {
+                Text(verbatim: patchIssue).font(TendType.detail).fixedSize(horizontal: false, vertical: true)
             }
             TextField(composerPlaceholder, text: text, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...5)
+            if !decision.isHumanRequest,
+               FleetDecisionDelivery.message(summary: decision.summary, choice: reviewChoice(mode, reach)) != nil {
+                caption(reach, returning: mode == .decline)
+            }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
                 Button("Cancel") { composing = nil }
@@ -1565,19 +1721,55 @@ struct FleetDecisionCard: View {
                     Button("Decline") { submit { await decline?(answerText) ?? false } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
-                case (.review(let item), .answer):
-                    Button(item.patchIncomplete == nil ? String(localized: "Accept result") : String(localized: "Accept without a complete patch")) {
-                        submit { await decide(item.patchIncomplete == nil ? .accepted : .acceptIncomplete, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) }
-                    }
+                case (.review, .answer):
+                    Button(acceptTitle(reach)) { submit { await decide(reviewChoice(mode, reach)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):
-                    Button("Return for changes") { submit { await decide(.returned, FleetDecisions.reviewNote(answerText)) } }
+                    Button(returnTitle(reach)) { submit { await decide(reviewChoice(mode, reach)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 }
             }
         }
+    }
+
+    /// What the open composer decides.
+    private func reviewChoice(_ mode: FleetComposerMode, _ reach: FleetDecisionReach) -> FleetReviewChoice {
+        var incomplete = false
+        if case .review(let item) = decision.source { incomplete = item.patchIncomplete != nil }
+        return FleetReviewChoice(
+            disposition: mode == .decline ? .returned : incomplete ? .acceptIncomplete : .accepted,
+            option: mode == .answer ? chosenOption : nil,
+            note: answerText,
+            reach: reach
+        )
+    }
+
+    /// What is missing from the result's patch, said before it is accepted.
+    /// A result that never had one says so in one line, and one that only
+    /// asks for a choice does not say it at all.
+    private var patchIssue: String? {
+        guard case .review(let item) = decision.source, let issue = item.patchIncomplete else { return nil }
+        guard FleetDecisionDelivery.hasNoPatch(issue) else { return issue }
+        return decision.options.isEmpty ? String(localized: "No verified patch is available.") : nil
+    }
+
+    /// The accept button says where the choice goes, unless part of a patch
+    /// is missing: that is what the person agrees to.
+    private func acceptTitle(_ reach: FleetDecisionReach) -> String {
+        let tells = reach.isReady
+            && FleetDecisionDelivery.message(summary: decision.summary, choice: reviewChoice(.answer, reach)) != nil
+        if patchIssue != nil {
+            return tells
+                ? String(localized: "Accept incomplete patch and tell \(askerName)")
+                : String(localized: "Accept without a complete patch")
+        }
+        return tells ? String(localized: "Send to \(askerName)") : String(localized: "Accept result")
+    }
+
+    private func returnTitle(_ reach: FleetDecisionReach) -> String {
+        reach.isReady ? String(localized: "Return to \(askerName)") : String(localized: "Return for changes")
     }
 
     private func submit(_ send: @escaping () async -> Bool) {

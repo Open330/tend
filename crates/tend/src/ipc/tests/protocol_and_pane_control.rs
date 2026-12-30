@@ -544,6 +544,64 @@ async fn send_prompt_injects_text_then_submit_cr() {
     handle.await.unwrap();
 }
 
+/// A permission can be on screen while the row still says idle: a gated send
+/// reads the screen and types nothing, and an ordinary composer takes it.
+#[tokio::test]
+async fn a_gated_send_never_answers_a_dialog_an_idle_row_does_not_tell_of() {
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-send-dialog.sock");
+    let store = Store::shared();
+    store
+        .apply(&AgentEvent::TurnStopped {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: "asks".into(),
+                surface: None,
+                pane: Some("%1".into()),
+                tmux_socket: Some("default".into()),
+                cwd: None,
+            },
+            response: None,
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let (backend, sends) = RecordingBackend::new(HostKind::Tmux, true);
+    let (tx, handle) = serve(&sock, store.clone(), vec![backend.clone()]).await;
+    let client = Client::new(sock);
+    let send = |force: Option<bool>| {
+        let client = client.clone();
+        async move {
+            client
+                .send_prompt_with_gate("%1", "go on", true, Some("default"), None, force, None)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    };
+    let dialog = " Bash command\n make migrate\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel\n";
+    backend.show(&[dialog.into()]);
+    let refused = send(Some(false)).await.unwrap_err();
+    assert!(refused.contains("target_not_idle"), "{refused}");
+    assert!(refused.contains("permission"), "{refused}");
+    assert!(sends.lock().unwrap().is_empty(), "nothing typed");
+
+    backend.show(&[format!(
+        "{dialog}\n────────\n❯ \n────────\n  ? for shortcuts\n"
+    )]);
+    send(Some(false)).await.expect("its composer is on screen");
+    assert_eq!(sends.lock().unwrap().len(), 2);
+    backend.show(&[dialog.into()]);
+    send(Some(true)).await.expect("forced");
+    assert_eq!(sends.lock().unwrap().len(), 4);
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 /// `send_prompt_state_gate_v1`: a gated send types only into an Idle agent;
 /// a busy one, one at a choice menu, or an untracked pane is refused with
 /// nothing typed. Forced and legacy (no `force`) sends type as before.

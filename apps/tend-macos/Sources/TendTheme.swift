@@ -197,7 +197,7 @@ extension ButtonStyle where Self == TendIconButtonStyle {
 /// regular), on the Mac design tokens (docs/proposals/MAC_DESIGN.md):
 /// - `primary`: the accent fill (white on it is 5:1 or more; a destructive
 ///   one the danger fill), one per surface, for the action that moves work
-///   forward (Send, Start, Click to Type). Pressed is a darker opaque fill.
+///   forward (Send, Start, Type Here). Pressed is a darker opaque fill.
 /// - `secondary`: a soft fill without an outline (an outline again under
 ///   Increase Contrast), the everyday action (Details, Open in Shell).
 /// - `ghost`: no chrome until hovered, for actions inside dense rows.

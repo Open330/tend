@@ -201,7 +201,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         decision = item.decision
         turnCategory = .results
         asker = item.requestedBy.label ?? (item.requestedBy.kind == "agent" ? String(localized: "an agent") : String(localized: "a person"))
-        askerSessionID = item.target.sessionID
+        askerSessionID = item.filedBySession
         workID = item.target.work
         workspaceID = item.target.workspace
         since = item.requestedAt.flatMap(TendUsageTimestamp.parse)

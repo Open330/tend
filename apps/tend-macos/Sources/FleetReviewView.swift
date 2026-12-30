@@ -62,7 +62,15 @@ struct FleetReviewView: View {
             feed: feed,
             decisions: decisions(),
             card: decisionCard,
-            reload: { await feed.load(model.client) }
+            reload: { await feed.load(model.client) },
+            openAgent: { id in
+                model.hostedAgent(id: id).map { hosted in
+                    {
+                        dismiss()
+                        open(hosted)
+                    }
+                }
+            }
         )
         let queue = queue
         Group {
@@ -104,20 +112,13 @@ struct FleetReviewView: View {
         HStack(spacing: 12) {
             Text(showsHistory ? "Decided" : "Review")
                 .font(TendType.page)
+                .lineLimit(1)
+                .fixedSize()
             if !showsHistory {
                 Text("\(queue.count)")
                     .font(TendType.section)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Picker("Mode", selection: $mode) {
-                    ForEach(FleetReviewMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.systemImage).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("Three ways through the same results; pick the one that works best")
             }
             Spacer(minLength: 8)
             if !showsHistory {
@@ -126,9 +127,19 @@ struct FleetReviewView: View {
                         Text(scope.title).tag(scope)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .fixedSize()
+                .help("How far back to look")
+                Picker("Mode", selection: $mode) {
+                    ForEach(FleetReviewMode.allCases) { mode in
+                        Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .help("Three ways through the same results; pick the one that works best")
             }
             Button {
                 showsHistory.toggle()
@@ -137,9 +148,10 @@ struct FleetReviewView: View {
                       systemImage: showsHistory ? "chevron.backward" : "clock.arrow.circlepath")
             }
             .buttonStyle(.tendGhost)
+            .fixedSize()
             .help("What you already decided, newest first")
-            MacUsageGuideButton(title: "Review help", topic: "decisions")
-                .buttonStyle(.link)
+            MacUsageGuideButton(title: "Review help", topic: "decisions", systemImage: "questionmark.circle")
+                .buttonStyle(.tendIcon)
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
@@ -686,42 +698,54 @@ private struct FleetReviewDigest: View {
         }
     }
 
-    /// The Ask provider's organized digest of what is in the queue.
+    /// The Ask provider's organized digest of what is in the queue: one
+    /// button until someone asks for it.
     @ViewBuilder
     private var summaryBox: some View {
         let ids = queue.map(\.id)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Summary", systemImage: "wand.and.stars")
-                    .font(TendType.section)
-                if summary != nil, summaryFor != ids {
-                    Text("Out of date")
-                        .font(TendType.meta)
-                        .foregroundStyle(.orange)
-                }
+        if summary == nil, summaryError == nil {
+            HStack(spacing: 8) {
                 Spacer()
                 if summarizing { ProgressView().controlSize(.small) }
-                Button(summary == nil ? String(localized: "Summarize") : String(localized: "Summarize Again")) { summarize() }
-                    .buttonStyle(.tendSecondary)
-                    .controlSize(.small)
-                    .disabled(summarizing)
-                    .help("Ask tend's Ask provider to organize these results")
+                summarizeButton(String(localized: "Summarize"))
             }
-            if let summary {
-                MarkdownContent(source: summary, selectable: true, font: TendType.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if let summaryError {
-                Text(summaryError)
-                    .font(TendType.meta)
-                    .foregroundStyle(.red)
-            } else if !summarizing {
-                Text("Organizes these results by project and lists what needs you, using tend's Ask provider.")
-                    .font(TendType.meta)
-                    .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Summary", systemImage: "wand.and.stars")
+                        .font(TendType.section)
+                    if summary != nil, summaryFor != ids {
+                        Text("Out of date")
+                            .font(TendType.meta)
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    if summarizing { ProgressView().controlSize(.small) }
+                    summarizeButton(summary == nil ? String(localized: "Summarize") : String(localized: "Summarize Again"))
+                }
+                if let summary {
+                    MarkdownContent(source: summary, selectable: true, font: TendType.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                // Also over an earlier summary: a new one that failed must
+                // not look like the old one was made again.
+                if let summaryError {
+                    Text(summaryError)
+                        .font(TendType.meta)
+                        .foregroundStyle(.red)
+                }
             }
+            .padding(14)
+            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .padding(14)
-        .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func summarizeButton(_ title: String) -> some View {
+        Button(title) { summarize() }
+            .buttonStyle(.tendSecondary)
+            .controlSize(.small)
+            .disabled(summarizing)
+            .help("Organizes these results by project and lists what needs you, using tend's Ask provider.")
     }
 
     private func summarize() {
@@ -979,10 +1003,13 @@ struct FleetReviewRequests: View {
     let decisions: [FleetDecision]
     let card: (FleetDecision, @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard
     let reload: () async -> Void
+    /// Opens the asker of a decision whose outcome is shown.
+    var openAgent: (String) -> (() -> Void)? = { _ in nil }
     @State private var revisionTarget: FleetRevisionTarget?
 
     var body: some View {
         Group {
+            FleetDecisionOutcomes(feed: feed, inset: 20, open: openAgent)
             if !decisions.isEmpty || feed.problem != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -1009,6 +1036,7 @@ struct FleetReviewRequests: View {
                             .font(TendType.meta)
                             .foregroundStyle(.orange)
                     }
+                    // Room for one whole card before the results below.
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(decisions) { decision in
@@ -1016,8 +1044,10 @@ struct FleetReviewRequests: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 280)
+                    .frame(maxHeight: 380)
+                    .layoutPriority(1)
                 }
+                .layoutPriority(1)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
                 Divider()

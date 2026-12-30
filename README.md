@@ -144,7 +144,7 @@ fleet are all still there for when you want them; see
   up too; nothing has to be relaunched through Tend.
 - **Tells you who is waiting.** Home's Your turn on Mac, web and phone,
   notifications, the tmux status line and the `tend watch` TUI.
-- **Takes you there.** Open the task to answer it, or `tend attend` to focus
+- **Takes you there.** Open the task to answer it, or `tend go` to focus
   the pane blocked longest; `--cycle` tabs through every agent that needs you.
 - **Shows what changed.** On Mac, Changes shows the Git diff of an agent's
   folder beside its terminal, and a result an agent reports waits in Your
@@ -172,7 +172,7 @@ fleet are all still there for when you want them; see
 | `tend sidebar show` | Persistent left/right agent explorer, with matching pane colors and sidebar-aware focus zoom. [Usage](docs/SIDEBAR.md). |
 | `tend watch` | Main TUI. Opens on who waits for you and what they ask; `Tab` shows every session, window and pane with previews, prompts and the mailbox. |
 | `tend dashboard` | `tend watch` on its Work board: Works first, `P` prompts and `A` interrupts every live agent of the selected Work. |
-| `tend attend` | Jump to the agent blocked on input/choice/error longest. |
+| `tend go` | Jump to the agent blocked on input/choice/error longest. |
 | `tend stats` / `tend stats report` | Local analytics for prompt history, agent state duration, tmux foreground time, and human thinking time. |
 | `tend timeline` | Full-screen TUI timeline of agent work, waiting, errors, human interaction, and tmux foreground time. |
 | `tend stats activity` | Raw duration ledger query for debugging exactly what fed stats/report. |

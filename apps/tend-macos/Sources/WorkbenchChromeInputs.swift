@@ -113,7 +113,7 @@ struct TendSidebarInputs: Equatable {
         isListCollapsed = model.isSidebarListCollapsed
         mode = model.sidebarMode
         let feed = model.homeBoard.decisionFeed
-        homeNeedsYou = feed.turn?.counts.yourTurn ?? FleetBoard.counts(works: model.homeWorks, decisions: feed.decisions(model), marks: FleetReviewMarks()).yourTurn
+        homeNeedsYou = model.homeTurnCount
         homePartial = feed.turn.map { $0.counts.coverage == "partial" }
             ?? feed.isPartial(host: nil, localHost: model.homeBoard.localHostAlias)
         workAttention = model.workGroups.lazy.filter { $0.attentionCount > 0 }.count
@@ -379,5 +379,16 @@ final class TendWindowChrome: TendWindowVisibilityTracking {
         var labels = TendTabStripInputs(minimumCapacity: tabs.count)
         for tab in tabs where labels[tab] == nil { labels[tab] = TendTabLabel(tab, model: model) }
         return labels
+    }
+}
+
+extension AppModel {
+    /// Your turn's number, the one Home's title, its badge and the menu bar
+    /// show (COUNTS.md `your_turn`): tendd's own count, else the same rule
+    /// over what this app has read.
+    var homeTurnCount: Int {
+        let feed = homeBoard.decisionFeed
+        return feed.turn?.counts.yourTurn
+            ?? FleetBoard.counts(works: homeWorks, decisions: feed.decisions(self), marks: FleetReviewMarks()).yourTurn
     }
 }

@@ -79,15 +79,19 @@ struct TendMenuBarContent: View {
                         }
                         .frame(maxHeight: 280)
                     }
-                    Text("\(model.executionSnapshot.hostedAgents.count) agents · \(model.pipelineRuns.count) work items")
+                    Text(TendMenuBarAgentOrder.footer(agents: model.executionSnapshot.hostedAgents.count, tasks: model.pipelineRuns.count))
                         .font(TendType.detail).foregroundStyle(.secondary)
                 }
-                if let line = attention.summary.needsYouLine {
+                TendMenuBarTurnLine(model: model, feed: model.homeBoard.decisionFeed) {
+                    model.showHome()
+                    present()
+                }
+                if attention.summary.unreadReplies > 0 {
                     Button {
                         model.select(.inbox)
                         present()
                     } label: {
-                        Label(line, systemImage: "exclamationmark.circle.fill").foregroundStyle(TendMenuBarInk.attention)
+                        Label(attention.summary.unreadRepliesText, systemImage: "envelope.badge").foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain).help("Open the Inbox")
                 }
@@ -117,7 +121,7 @@ struct TendMenuBarContent: View {
                     Menu {
                         Button("Start task") { model.presentStartTask(); present() }
                             .disabled(!model.isConnected || model.isStartingWork)
-                        Button("Open Watch") { model.select(.watch); present() }
+                        Button("Open Explore") { model.select(.watch); present() }
                         Button("New Shell") { model.createShell(); dismiss() }
                             .disabled(!model.isConnected || model.isCreatingSession)
                         if #available(macOS 14.0, *) {
@@ -138,6 +142,9 @@ struct TendMenuBarContent: View {
             .padding(16)
             .frame(width: 360)
             .preferredColorScheme(TendAppearance(rawValue: appearance)?.colorScheme)
+            // No window may be reading the count this shows.
+            .onAppear { model.homeBoard.refreshDecisionsOnce() }
+            .onDisappear { model.homeBoard.cancelDecisionsOnce() }
         }
     }
 
@@ -302,4 +309,24 @@ private enum TendMenuBarInk {
     static let attention = TendMenuBarAgentAppearance.statusColor(.needsInput(""), finished: false)
     static let failure = TendMenuBarAgentAppearance.statusColor(.error, finished: false)
     static let accent = TendInk.adaptive(TendTokenColor(light: 0x0058B8, lightAlpha: 1, dark: 0x7AB8FF, darkAlpha: 1))
+}
+
+/// How many wait for the person: Home's own number, and the way there.
+private struct TendMenuBarTurnLine: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var feed: FleetDecisionFeed
+    let open: () -> Void
+
+    var body: some View {
+        let count = model.homeTurnCount
+        Group {
+            if count > 0 {
+                Button(action: open) {
+                    Label("\(String(count)) waiting for you", systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(TendMenuBarInk.attention)
+                }
+                .buttonStyle(.plain).help("Open Home")
+            }
+        }
+    }
 }

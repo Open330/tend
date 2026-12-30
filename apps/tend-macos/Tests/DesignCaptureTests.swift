@@ -56,7 +56,7 @@ struct DesignCaptureTests {
             try await settings(model, scheme: scheme)
             // The popover lists the agents the menu bar controller picked.
             let menuBar = TendMenuBarState()
-            menuBar.agents = model.executionSnapshot.hostedAgents.prefix(8).map { TendMenuBarAgent(hosted: $0, unread: false) }
+            menuBar.agents = TendMenuBarAgentOrder.popoverAgents([], hosted: model.executionSnapshot.hostedAgents, unread: [])
             try await capture(TendMenuBarContent(
                 model: model, state: menuBar, attention: model.attention,
                 dismiss: {}, select: { _ in }, selectScope: { _ in }
@@ -89,7 +89,10 @@ struct DesignCaptureTests {
     private func workbench(_ model: AppModel, scheme: ColorScheme) async throws {
         let window = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: CGSize(width: 1440, height: 900))
         defer { window.close() }
-        for (layout, name) in [(FleetCardLayout.emphasis, "home"), (.compact, "home-compact")] {
+        // Its status bar says "Connecting" for its first seconds.
+        try await window.settle(seconds: 4)
+        for _ in 0..<20 where window.text().contains("Connecting") { try await window.settle(seconds: 1) }
+        for (layout, name) in [(FleetCardLayout.focus, "home"), (.emphasis, "home-board"), (.compact, "home-compact")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             model.select(.workBoard)
             try await window.settle(seconds: 2)
@@ -120,7 +123,7 @@ struct DesignCaptureTests {
         // Home at the window's minimum size, both layouts.
         let narrow = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: Self.minimumWindow)
         defer { narrow.close() }
-        for (layout, name) in [(FleetCardLayout.emphasis, "home-narrow"), (.compact, "home-compact-narrow")] {
+        for (layout, name) in [(FleetCardLayout.focus, "home-narrow"), (.emphasis, "home-board-narrow"), (.compact, "home-compact-narrow")] {
             UserDefaults.standard.set(layout.rawValue, forKey: TendPreferences.homeCardLayoutKey)
             try await narrow.settle(seconds: 2)
             try write(narrow.image(), text: narrow.text(), name: name, scheme: scheme)
@@ -149,6 +152,9 @@ struct DesignCaptureTests {
         // review filed for it, its changes) beside the board.
         if let unit = model.homeBoard.works.first(where: { $0.agents.contains { $0.agent.agentSessionID == "s-billing" } })
             ?? model.homeBoard.works.first {
+            // In the list Home opens with, not the board.
+            UserDefaults.standard.set(FleetCardLayout.focus.rawValue, forKey: TendPreferences.homeCardLayoutKey)
+            defer { UserDefaults.standard.set(FleetCardLayout.emphasis.rawValue, forKey: TendPreferences.homeCardLayoutKey) }
             let inspector = OffscreenWindow(FleetHomeView(model: model, homeBoard: model.homeBoard, selecting: unit.id).environmentObject(model),
                                             scheme: scheme, size: CGSize(width: 1440, height: 900))
             defer { inspector.close() }
@@ -157,6 +163,8 @@ struct DesignCaptureTests {
         }
 
         model.presentStartTask()
+        // A busy runner takes longer to put the sheet up.
+        for _ in 0..<10 where window.sheetImage() == nil { try await window.settle(seconds: 1) }
         try await window.settle(seconds: 2)
         if let sheet = window.sheetImage() { try write(sheet, text: window.sheetText(), name: "home-start-work", scheme: scheme) }
         model.isPresentingWorkStart = false
@@ -165,6 +173,7 @@ struct DesignCaptureTests {
         for (selection, name) in [(TendSidebarSelection.watch, "explore"), (.inbox, "inbox"), (.ask, "ask")] {
             model.select(selection)
             try await window.settle(seconds: 3)
+            for _ in 0..<10 where window.text().contains("Opening live screen") { try await window.settle(seconds: 1) }
             try write(window.image(), text: window.text(), name: name, scheme: scheme)
         }
 
@@ -172,6 +181,9 @@ struct DesignCaptureTests {
         var details: [(TendSidebarSelection, String)] = []
         if let agent = model.hostedAgents.first { details.append((.agent(agent.id), "detail-agent")) }
         if let host = model.fleetHosts.first { details.append((.host(host.id), "detail-host")) }
+        // Opened from Explore, whose side bar stays beside it.
+        model.select(.watch)
+        try await window.settle(seconds: 1)
         for (selection, name) in details {
             model.select(selection)
             try await window.settle(seconds: 2)

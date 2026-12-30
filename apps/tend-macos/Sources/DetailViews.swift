@@ -80,21 +80,8 @@ struct WorkDetailView: View {
                     }
                 }
 
-                WorkPromptComposer(work: work, model: model)
-
-                WorkResultSection(
-                    work: work,
-                    model: model,
-                    feed: model.homeBoard.decisionFeed,
-                    openRevision: { revisionTarget = $0 },
-                    viewChanges: { start in
-                        changesStart = start
-                        tab = .changes
-                    }
-                )
-
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Collaborators")
+                    Text("Agents")
                         .font(TendType.cardTitle)
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
                         ForEach(work.participants) { participant in
@@ -126,6 +113,19 @@ struct WorkDetailView: View {
                         }
                     }
                 }
+
+                WorkResultSection(
+                    work: work,
+                    model: model,
+                    feed: model.homeBoard.decisionFeed,
+                    openRevision: { revisionTarget = $0 },
+                    viewChanges: { start in
+                        changesStart = start
+                        tab = .changes
+                    }
+                )
+
+                WorkPromptComposer(work: work, model: model)
             }
             .padding(28)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,6 +149,9 @@ private struct WorkResultSection: View {
     let viewChanges: (TaskStart?) -> Void
 
     var body: some View {
+        FleetDecisionOutcomes(feed: feed, agentIDs: Set(work.participants.map(\.id)), inset: 0) { [model] id in
+            model.hostedAgent(id: id).map { hosted in { model.select(.agent(hosted.id)) } }
+        }
         TaskResultSection(
             source: ChangesSource(work: work),
             work: ChangesSource(work: work).isLocal ? work.identity : nil,
@@ -202,11 +205,16 @@ private struct WorkParticipantCard: View {
             ?? participant.agent.kind.replacingOccurrences(of: "_", with: " ")
     }
 
+    /// What a waiting agent asks comes before what it said earlier.
     private var summary: String? {
-        participant.agent.lastResponse
+        if FleetScreenQuestion.waits(participant.agent) {
+            return FleetScreenQuestions.known(participant)
+                ?? FleetBoard.question(for: participant.agent, now: Date())
+        }
+        return participant.agent.lastResponse
             ?? participant.agent.recap
             ?? participant.agent.aiTitle
-            ?? participant.agent.currentNotice
+            ?? participant.shownNotice
             ?? participant.agent.lastPrompt
     }
 
@@ -429,7 +437,7 @@ struct FleetAgentDetailView: View {
     /// card above already shows that text (or, once it shows the prompt, the
     /// prompt). Each fact is said once on this screen.
     static func summaryBelowCard(_ agent: TendAgent, cardShown: Bool) -> String? {
-        let candidates = [agent.lastResponse, agent.recap, agent.currentNotice, agent.aiTitle, agent.lastPrompt]
+        let candidates = [agent.lastResponse, agent.recap, agent.shownNotice, agent.aiTitle, agent.lastPrompt]
         guard let summary = candidates.lazy.compactMap({ $0 }).first(where: { !$0.isEmpty }) else { return nil }
         guard cardShown else { return summary }
         if summary == InboxAgentRequestCard.waitingText(agent) || summary == agent.lastPrompt { return nil }
@@ -481,11 +489,11 @@ struct FleetAgentDetailView: View {
                             Button {
                                 model.openInLiveWatch(participant)
                             } label: {
-                                Label("Open in Watch", systemImage: "rectangle.on.rectangle")
+                                Label("Open in Explore", systemImage: "rectangle.on.rectangle")
                             }
                             .buttonStyle(.tendSecondary)
                             .disabled(participant.pane == nil)
-                            .help("Follow this agent's pane in Watch")
+                            .help("Follow this agent's pane in Explore")
                         }
                         // Whatever the enabled modules offer for this agent;
                         // nothing at all when none is switched on.
@@ -1003,7 +1011,7 @@ private struct WindowAgentReportCard: View {
     private var summary: String? {
         presentText(pane.agent?.lastResponse)
             ?? presentText(pane.agent?.recap)
-            ?? presentText(pane.agent?.currentNotice)
+            ?? presentText(pane.hosted?.shownNotice)
             ?? presentText(pane.agent?.lastPrompt)
     }
 
@@ -1340,10 +1348,11 @@ private func fleetPaneDisplayTitle(_ pane: TendWatchPane) -> String {
         ?? pane.pane.paneID
 }
 
+@MainActor
 private func fleetPaneSummary(_ pane: TendWatchPane) -> String? {
     presentText(pane.agent?.lastResponse)
         ?? presentText(pane.agent?.recap)
-        ?? presentText(pane.agent?.currentNotice)
+        ?? presentText(pane.hosted?.shownNotice)
         ?? presentText(pane.agent?.lastPrompt)
         ?? presentText(pane.pane.currentPath)
 }
@@ -1412,7 +1421,7 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Open Watch") { model.select(.watch) }
+                Button("Open Explore") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }
                     .buttonStyle(.tendSecondary)

@@ -37,12 +37,13 @@ private func agent(_ fields: [String: Any]) throws -> TendAgent {
 
 /// An answered question stays in the row's last notification; only a state
 /// that waits or failed shows it.
-@Test func anAnsweredQuestionIsNoLongerWhatTheAgentSays() throws {
+@Test @MainActor func anAnsweredQuestionIsNoLongerWhatTheAgentSays() throws {
+    let host = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "local")
     for state in ["working", "idle", "stopped"] {
         let answered = try agent(["state": state, "last_notification": "Claude asks: Which database?",
                                   "last_response": "Using Postgres."])
         #expect(answered.currentNotice == nil)
-        #expect(agentActivity(answered) == "Using Postgres.")
+        #expect(agentActivity(TendHostedAgent(host: host, agent: answered, pane: nil)) == "Using Postgres.")
     }
     let asking = try agent(["state": "waiting_choice", "last_notification": "Claude asks: Which database?"])
     #expect(asking.currentNotice == "Claude asks: Which database?")

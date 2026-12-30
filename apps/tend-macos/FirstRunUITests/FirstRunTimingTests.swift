@@ -107,7 +107,7 @@ final class FirstRunTimingTests: XCTestCase {
         phase("start")
 
         // C9-B (a): Start opens the agent's tab as a handoff, attached and
-        // focused: the person types the answers at once (no Click to Type)
+        // focused: the person types the answers at once (no Type Here)
         // and, once the dialogs are answered, Tend takes them back to the
         // task's panel on Home (no click on Home).
         require(waitEvent(events, "show claude-theme", 90), "the agent never drew its first-run dialog")
@@ -255,9 +255,9 @@ final class FirstRunTimingTests: XCTestCase {
     /// The agent's tab is in front, its Live Pane attached (typing, not the
     /// preview) and the handoff bar says Tend will come back.
     private func requireHandoff(_ how: String) {
-        require(seesText("Fitted · Interactive", 30), "\(how) did not open the agent's terminal attached (Click to Type was needed)")
+        require(seesText("Fitted · Interactive", 30), "\(how) did not open the agent's terminal attached (Type Here was needed)")
         require(element("tend.dialogHandoff.bar").waitForExistence(timeout: 5), "\(how) opened the agent's tab without the handoff")
-        if app.buttons["Click to Type"].exists { note("\(how): Click to Type still showed") }
+        if app.buttons["Type Here"].exists { note("\(how): Type Here still showed") }
         // The terminal takes the keyboard a moment after it is attached.
         usleep(800_000)
         phase("handoff_\(how == "Start" ? "start" : "action")")

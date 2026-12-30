@@ -324,7 +324,7 @@ struct TendSidebar: View {
                     Button {
                         model.select(.watch)
                     } label: {
-                        Label("Open Watch", systemImage: "rectangle.on.rectangle")
+                        Label("Open Explore", systemImage: "rectangle.on.rectangle")
                     }
                     Button {
                         model.presentHostRegistration()
@@ -945,7 +945,7 @@ struct TendSidebar: View {
                 .listRowBackground(Color.clear)
             }
         } header: {
-            Text(verbatim: "\(String(localized: "Needs attention")) · \(panes.count)")
+            Text("Agents that need you · \(panes.count)")
         }
     }
 
@@ -1225,7 +1225,7 @@ private struct NativeWatchRow: View {
                 .foregroundStyle(attentionCount > 0 ? Color.orange : Color.accentColor)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Watch")
+                Text("Explore")
                 Text("\(hostCount) hosts · \(paneCount) panes")
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)

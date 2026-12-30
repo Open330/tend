@@ -9,6 +9,12 @@ struct WatchLivePanePanel: View {
     let startAttach: () -> Void
     let stopAttach: () -> Void
     let sessionExited: () -> Void
+    /// The question read off the agent's screen, when it shows one.
+    var screenLine: String? = nil
+    /// The agent waits and its screen was not read yet.
+    var screenUnread = false
+    /// Told of the screen the preview shows.
+    var onScreen: ((String?) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
     @State private var sending = false
@@ -22,27 +28,43 @@ struct WatchLivePanePanel: View {
         pane.host.local || pane.host.mode == "control"
     }
 
+    /// The choices read off the screen are buttons above, so typing is the
+    /// second way to answer.
+    private var offersChoice: Bool {
+        !screenUnread && screenLine != nil && pane.agent.map(FleetScreenQuestion.waits) == true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
-                Label("Live Pane", systemImage: "terminal")
-                    .font(TendType.detail.weight(.semibold))
-                    .fixedSize()
+                Group {
+                    if attachedSessionID != nil, pane.agent != nil {
+                        Label("Typing goes to this agent", systemImage: "keyboard")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Its terminal", systemImage: "terminal")
+                    }
+                }
+                .font(TendType.detail.weight(.semibold))
+                .fixedSize()
                 Text(verbatim: "\(pane.host.alias) · \(pane.pane.session) › \(pane.pane.windowName) › \(pane.pane.paneID)")
                     .font(TendType.monoSmall)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text(attachedSessionID == nil ? "Read-only" : "Fitted · Interactive")
-                    .font(TendType.meta.weight(.medium))
-                    .foregroundStyle(attachedSessionID == nil ? Color.secondary : Color.green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-                    .help(
-                        attachedSessionID == nil
-                            ? "The preview preserves the pane's current tmux dimensions"
-                            : "This pane is temporarily zoomed and follows the Live Pane size; tmux settings are restored on detach"
-                    )
+                // Beside Type Here the word contradicted the button.
+                if attachedSessionID != nil || !canAttach {
+                    Text(attachedSessionID == nil ? "Read-only" : "Fitted · Interactive")
+                        .font(TendType.meta.weight(.medium))
+                        .foregroundStyle(attachedSessionID == nil ? Color.secondary : Color.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .help(
+                            attachedSessionID == nil
+                                ? "The preview preserves the pane's current tmux dimensions"
+                                : "This pane is temporarily zoomed and follows the Live Pane size; tmux settings are restored on detach"
+                        )
+                }
                 Spacer(minLength: 4)
                 if model.isAttachingPane {
                     ProgressView().controlSize(.mini)
@@ -51,9 +73,10 @@ struct WatchLivePanePanel: View {
                     Button {
                         startAttach()
                     } label: {
-                        Label("Click to Type", systemImage: "keyboard")
+                        Label("Type Here", systemImage: "keyboard")
                     }
-                    .buttonStyle(.tendPrimary)
+                    // The answers above come first when there are any.
+                    .buttonStyle(TendButtonStyle(kind: offersChoice ? .secondary : .primary))
                     .controlSize(.small)
                     .disabled(model.isAttachingPane || !canAttach)
                     .help(canAttach ? "Attach this pane here and enable keyboard input" : "This host is available in observe mode only")
@@ -61,9 +84,10 @@ struct WatchLivePanePanel: View {
                     Button {
                         stopAttach()
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        Text("Stop Typing")
                     }
-                    .buttonStyle(.tendGhost)
+                    .buttonStyle(.tendSecondary)
+                    .controlSize(.small)
                 }
             }
             .padding(.horizontal, 10)
@@ -87,28 +111,34 @@ struct WatchLivePanePanel: View {
                 PaneCaptureView(
                     client: model.client,
                     target: TendPaneTarget(host: pane.host, pane: pane.pane),
-                    showsHeader: false
+                    showsHeader: false,
+                    onScreen: onScreen
                 )
                 .id(pane.id)
-                .help(canAttach ? "Use Click to Type to enter interactive mode" : "Read-only pane preview")
+                .help(canAttach ? "Press Type Here to type in this terminal" : "Read-only pane preview")
                 .task(id: attachedSessionID) {
                     if attachedSessionID != nil, attachedSession?.exited == true {
                         sessionExited()
                     }
                 }
 
-                Divider()
+                // A choice or a permission is answered above or in the
+                // terminal; words sent here would land in its dialog.
+                if !screenUnread, pane.hosted.map({ FleetScreenQuestion.isChoice($0, screenLine: screenLine) }) != true {
+                    Divider()
 
-                PanePromptComposer(
-                    host: pane.host,
-                    pane: pane.pane,
-                    client: model.client,
-                    prompt: $prompt,
-                    sending: $sending,
-                    feedback: $feedback
-                )
-                .padding(10)
-                .background(TendSurfacePalette.sidebar(for: colorScheme))
+                    PanePromptComposer(
+                        host: pane.host,
+                        pane: pane.pane,
+                        client: model.client,
+                        agentName: pane.agent.map { FleetBoard.kindName($0.kind) },
+                        prompt: $prompt,
+                        sending: $sending,
+                        feedback: $feedback
+                    )
+                    .padding(10)
+                    .background(TendSurfacePalette.sidebar(for: colorScheme))
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -136,7 +166,7 @@ struct WatchTreeSelection: Equatable {
     let followedPane: TendWatchPaneIdentity?
 
     /// The followed pane path is only meaningful while the active editor
-    /// follows that pane: the Live Watch tool or the pane's own editor.
+    /// follows that pane: the Explore tool or the pane's own editor.
     var showsFollowedPath: Bool {
         switch editor {
         case .watch: true
@@ -560,6 +590,7 @@ private struct WatchPaneRowTrailing: View {
 }
 
 /// The tmux address and latest activity, which a row leaves to the tooltip.
+@MainActor
 private func watchPaneHelp(_ pane: TendWatchPane) -> String {
     var lines = ["\(pane.host.alias) · \(pane.pane.session) › \(pane.pane.windowName) › \(pane.pane.paneID)"]
     if let status = pane.agentStatus {
@@ -574,14 +605,17 @@ private func watchPaneHelp(_ pane: TendWatchPane) -> String {
 }
 
 /// One line on what the pane's agent last did, for rows with room for it.
+@MainActor
 func watchPaneActivity(_ pane: TendWatchPane) -> String? {
-    pane.agent.flatMap(agentActivity)
+    pane.hosted.flatMap(agentActivity)
 }
 
 /// One line on what an agent last did.
-func agentActivity(_ agent: TendAgent) -> String? {
+@MainActor
+func agentActivity(_ hosted: TendHostedAgent) -> String? {
+    let agent = hosted.agent
     let text = agent.recap?.nonEmpty
-        ?? agent.currentNotice?.nonEmpty
+        ?? hosted.shownNotice?.nonEmpty
         ?? agent.lastResponse?.nonEmpty
     return text.map { firstReadableLine($0) }
 }
@@ -722,6 +756,12 @@ struct FleetPaneInspector: View {
     @ObservedObject var model: AppModel
     let compact: Bool
     let openInShell: () -> Void
+    /// The question read off the agent's screen, when it shows one.
+    var screenLine: String? = nil
+    /// What the pane's preview below shows now.
+    var terminalScreen: String? = nil
+    /// Told what the choice buttons' own read of that screen found.
+    var onRead: (FleetChoiceDialog?, TendHostedAgent) -> Void = { _, _ in }
     @State private var showsMetadata = false
     @State private var agentsExpanded = true
     /// Overview sections the reader opened past their preview length.
@@ -748,7 +788,20 @@ struct FleetPaneInspector: View {
                     }
                 }
 
-                selectedPaneOverview
+                if let hosted = pane.hosted, FleetScreenQuestion.waits(hosted.agent) {
+                    // Words are answered in the message box below, so the
+                    // question brings no second field.
+                    FleetAgentQuestion(
+                        model: model, hosted: hosted,
+                        question: screenLine ?? FleetBoard.question(for: hosted.agent, now: .now),
+                        screenLine: screenLine, hasTerminal: true, terminalScreen: terminalScreen,
+                        open: { _ in openInShell() }, onRead: { onRead($0, hosted) }, reply: { EmptyView() }
+                    )
+                    .modifier(FleetSettles(id: FleetScreenQuestion.wait(hosted)))
+                    .frame(maxWidth: 760, alignment: .leading)
+                }
+
+                if hasOverview { selectedPaneOverview }
 
                 if let window, window.panes.contains(where: { $0.id != pane.id }) {
                     windowOverview(window)
@@ -839,6 +892,12 @@ struct FleetPaneInspector: View {
             RoundedRectangle(cornerRadius: TendTheme.panelRadius, style: .continuous)
                 .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 0.5)
         }
+    }
+
+    /// Under a waiting agent's question, only what it said besides it.
+    private var hasOverview: Bool {
+        guard let agent = pane.agent, FleetScreenQuestion.waits(agent) else { return true }
+        return agent.recap?.nonEmpty != nil || agent.lastResponse?.nonEmpty != nil || agent.lastPrompt?.nonEmpty != nil
     }
 
     @ViewBuilder
@@ -970,7 +1029,8 @@ struct FleetPaneInspector: View {
     }
 
     private func latestActivity(_ agent: TendAgent) -> (title: String, systemImage: String, source: String)? {
-        if let notice = agent.currentNotice?.nonEmpty,
+        if !FleetScreenQuestion.waits(agent),
+           let notice = agent.shownNotice?.nonEmpty,
            notice != agent.recap,
            notice != agent.lastResponse {
             return (String(localized: "Latest notice"), "bell", notice)
@@ -1009,7 +1069,7 @@ struct FleetPaneInspector: View {
         guard let agent = item.agent else { return item.pane.currentPath.nonEmpty }
         return agent.lastResponse?.nonEmpty
             ?? agent.recap?.nonEmpty
-            ?? agent.currentNotice?.nonEmpty
+            ?? item.hosted?.shownNotice?.nonEmpty
             ?? agent.lastPrompt?.nonEmpty.map(humanReadablePrompt)
     }
 

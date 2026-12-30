@@ -88,11 +88,17 @@ struct TendAttentionSummary: Equatable, Sendable {
                 ? String(localized: "1 decision")
                 : String(localized: "\(decisions) decisions"))
         }
-        if unreadReplies > 0 {
-            parts.append(unreadReplies == 1
-                ? String(localized: "1 unread reply")
-                : String(localized: "\(unreadReplies) unread replies"))
+        // Both kinds: their sum first. Agents, where Home counts tasks.
+        if parts.count == 2 {
+            parts = [String(localized: "\(agents + decisions) waiting for you (\(parts.joined(separator: ", ")))")]
         }
+        if unreadReplies > 0 { parts.append(unreadRepliesText) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var unreadRepliesText: String {
+        unreadReplies == 1
+            ? String(localized: "1 unread reply")
+            : String(localized: "\(unreadReplies) unread replies")
     }
 }
