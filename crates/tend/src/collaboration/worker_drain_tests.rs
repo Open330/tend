@@ -283,3 +283,67 @@ async fn worker_drain_owed_and_reserved_reply_wakes_exclude_retirement() {
     store.complete_reply_wakes(&batch, true).await.unwrap();
     assert!(store.work_exclusion(&worker()).await.is_none());
 }
+
+#[tokio::test]
+async fn a_worker_whose_subagents_run_in_the_background_is_not_retired() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let registry = crate::state::Store::shared();
+    let mut claude = worker();
+    claude.agent_kind = AgentKind::ClaudeCode;
+    let now = OffsetDateTime::now_utc();
+    // A count too old to believe, a recent one, then a stop that leaves none.
+    for (minutes_ago, agents, kept) in [(25 * 60, 1, false), (5, 1, true), (4, 0, false)] {
+        registry
+            .apply(&crate::AgentEvent::TurnStopped {
+                id: crate::AgentId {
+                    kind: AgentKind::ClaudeCode,
+                    session_id: claude.agent_session_id.clone(),
+                    cwd: None,
+                    pane: None,
+                    tmux_socket: None,
+                    surface: None,
+                },
+                response: Some("done".into()),
+                recap: None,
+                ai_title: None,
+                last_input: None,
+                background: Some(crate::state::BackgroundWork {
+                    agents,
+                    ..Default::default()
+                }),
+                idle_confirmed: false,
+                at: now - time::Duration::minutes(minutes_ago),
+            })
+            .await;
+        let row = registry.by_session(&claude.agent_session_id).await.unwrap();
+        let candidate = store.drain_candidate(&claude, &[row], &policy()).await;
+        assert_eq!(
+            candidate.reason == "active_child_work",
+            kept,
+            "{agents} running {minutes_ago}m ago: {}",
+            candidate.reason
+        );
+    }
+
+    // Neither a listed subagent nor a count without its time is believed for
+    // good.
+    let row = registry.by_session(&claude.agent_session_id).await.unwrap();
+    for (hours_ago, kept) in [(1, true), (25, false)] {
+        let at = now - time::Duration::hours(hours_ago);
+        let mut listed = row.clone();
+        listed.subagents = vec![crate::state::Subagent {
+            kind: "Explore".into(),
+            description: None,
+            started_at: at,
+        }];
+        let mut counted = row.clone();
+        counted.state_entered_at = at;
+        counted.background = Some(crate::state::BackgroundWork {
+            agents: 1,
+            ..Default::default()
+        });
+        for row in [listed, counted] {
+            assert_eq!(runs_subagents(&row, now), kept, "{hours_ago}h ago");
+        }
+    }
+}

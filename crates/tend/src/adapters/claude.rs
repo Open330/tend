@@ -377,6 +377,30 @@ pub struct Input {
     /// other tool's input is ignored.
     #[serde(default)]
     pub tool_input: Option<ToolInput>,
+    /// `PostToolUse` only: the tool's result. Only the `status` of a
+    /// subagent call is read ([`launched_in_background`]).
+    #[serde(default)]
+    pub tool_response: Option<serde_json::Value>,
+}
+
+/// Whether `tool` is the one Claude spawns a subagent with: `Agent`, which
+/// older versions named `Task`.
+pub(crate) fn is_subagent_tool(tool: &str) -> bool {
+    matches!(tool, "Agent" | "Task")
+}
+
+/// The tool name reported when a subagent call returned but its subagent
+/// goes on in the background, so the return does not read as its end.
+pub(crate) const SUBAGENT_LAUNCHED: &str = "Agent launched";
+
+/// Whether a subagent call returned at launch. Claude Code 2.1.358 answers
+/// so before the subagent starts, with or without `run_in_background`.
+fn launched_in_background(tool: &str, response: Option<&serde_json::Value>) -> bool {
+    is_subagent_tool(tool)
+        && response
+            .and_then(|response| response.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("async_launched")
 }
 
 /// What a `Stop` payload says is still running or scheduled, as counts.
@@ -502,12 +526,20 @@ impl HookAdapter for ClaudeAdapter {
                 at,
             },
             Event::PreToolUse => pre_tool_event(id, input.tool_name, input.tool_input, at),
-            Event::PostToolUse => AgentEvent::ToolCompleted {
-                id,
-                tool: input.tool_name.unwrap_or_else(|| "unknown".into()),
-                success: true,
-                at,
-            },
+            Event::PostToolUse => {
+                let tool = input.tool_name.unwrap_or_else(|| "unknown".into());
+                let launched = launched_in_background(&tool, input.tool_response.as_ref());
+                AgentEvent::ToolCompleted {
+                    id,
+                    tool: if launched {
+                        SUBAGENT_LAUNCHED.into()
+                    } else {
+                        tool
+                    },
+                    success: true,
+                    at,
+                }
+            }
             Event::Notification => {
                 let kind = input.notification_type.unwrap_or_default();
                 let level = match kind.as_str() {
@@ -659,13 +691,13 @@ fn pre_tool_event(
             at,
         }
     } else {
-        // Claude's `Task` tool spawns a subagent; carry its identity so the
-        // store can track it as an in-flight subagent (retired on the
-        // matching `PostToolUse`). Every other tool carries `None`.
+        // Claude's `Agent` (once `Task`) tool spawns a subagent; carry its
+        // identity so the store can track it as an in-flight subagent. Every
+        // other tool carries `None`.
         let (kind, description, command) = tool_input.map_or((None, None, None), |ti| {
             (ti.subagent_type, ti.description, ti.command)
         });
-        let subagent = (tool_name == "Task").then(|| SubagentSpec {
+        let subagent = is_subagent_tool(&tool_name).then(|| SubagentSpec {
             kind: kind.unwrap_or_else(|| "subagent".into()),
             description,
         });
@@ -943,6 +975,7 @@ mod tests {
             tool_input: None,
             background_tasks: None,
             session_crons: None,
+            tool_response: None,
         }
     }
 
@@ -1074,6 +1107,42 @@ mod tests {
         }
     }
 
+    /// Payload shapes as Claude Code 2.1.358 sent them to a hook.
+    #[test]
+    fn an_agent_call_that_returns_at_launch_is_not_the_subagents_end() {
+        let event = |event, raw: &str| {
+            ClaudeAdapter::normalize(event, serde_json::from_str(raw).unwrap(), None)
+        };
+        let started = event(
+            Event::PreToolUse,
+            r#"{"session_id":"s","tool_name":"Agent","tool_input":{"description":"probe","prompt":"p","subagent_type":"general-purpose"}}"#,
+        );
+        assert!(matches!(
+            started,
+            AgentEvent::ToolStarted { subagent: Some(spec), .. } if spec.kind == "general-purpose"
+        ));
+        for (response, tool) in [
+            (r#"{"status":"async_launched"}"#, SUBAGENT_LAUNCHED),
+            (r#"{"status":"completed"}"#, "Agent"),
+            (r#""text""#, "Agent"),
+        ] {
+            let done = event(
+                Event::PostToolUse,
+                &format!(r#"{{"session_id":"s","tool_name":"Agent","tool_response":{response}}}"#),
+            );
+            assert!(
+                matches!(&done, AgentEvent::ToolCompleted { tool: got, .. } if got == tool),
+                "{done:?}"
+            );
+        }
+        // Another tool's own status says nothing about a subagent.
+        let other = event(
+            Event::PostToolUse,
+            r#"{"session_id":"s","tool_name":"Bash","tool_response":{"status":"async_launched"}}"#,
+        );
+        assert!(matches!(other, AgentEvent::ToolCompleted { tool, .. } if tool == "Bash"));
+    }
+
     #[test]
     fn pre_tool_use_for_task_without_subagent_type_defaults() {
         // A `Task` call whose input we couldn't parse still registers a
@@ -1102,6 +1171,7 @@ mod tests {
             tool_input: None,
             background_tasks: None,
             session_crons: None,
+            tool_response: None,
         }
     }
 
@@ -1190,6 +1260,7 @@ mod tests {
             tool_input: None,
             background_tasks: None,
             session_crons: None,
+            tool_response: None,
         }
     }
 
@@ -1208,6 +1279,7 @@ mod tests {
             tool_input: None,
             background_tasks: None,
             session_crons: None,
+            tool_response: None,
         }
     }
 
