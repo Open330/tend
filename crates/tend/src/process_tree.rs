@@ -205,6 +205,24 @@ pub struct CodexPaneScan {
     pub starts: HashMap<u32, String>,
 }
 
+impl CodexPaneScan {
+    /// `panes` without those this walk read whole and found no shared Codex
+    /// in: a shell its agent left, another agent, or a `codex --no-daemon`.
+    /// A placeholder row there says Codex, but no paneless thread runs in it.
+    #[must_use]
+    pub fn possible_hosts(&self, panes: &[PaneInfo]) -> Vec<PaneInfo> {
+        let hosts: HashSet<PaneKey> = self.hosts.iter().map(PaneKey::of).collect();
+        panes
+            .iter()
+            .filter(|pane| {
+                let key = PaneKey::of(pane);
+                hosts.contains(&key) || !self.identities.get(&key).is_some_and(|walk| walk.whole)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// Agent processes in no walked pane, from the whole process table.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OutsideAgents {
@@ -1260,6 +1278,39 @@ mod tests {
         assert!(isolated_codex_host(std::slice::from_ref(&isolated)));
         let shared = proc(15, 10, 0, "codex", "codex --yolo");
         assert!(!isolated_codex_host(&[shared, isolated]));
+    }
+
+    #[test]
+    fn only_a_pane_that_may_run_a_shared_codex_can_host_a_paneless_thread() {
+        let pane = |id: &str| -> PaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "pane_id": id, "session":"tend", "window_index":"0", "pane_index":"0",
+                "tty":"", "current_command":"", "title":"", "pane_pid":10,
+                "socket":"default"
+            }))
+            .unwrap()
+        };
+        let panes = [pane("%1"), pane("%2"), pane("%3"), pane("%4")];
+        let walk = |whole| PaneIdentities {
+            whole,
+            ..PaneIdentities::default()
+        };
+        // %1 runs one, %2 was read and does not, %3 was not read to its end,
+        // and %4 was not walked.
+        let scan = CodexPaneScan {
+            hosts: vec![pane("%1")],
+            identities: [("%1", true), ("%2", true), ("%3", false)]
+                .into_iter()
+                .map(|(id, whole)| (PaneKey::of(&pane(id)), walk(whole)))
+                .collect(),
+            ..CodexPaneScan::default()
+        };
+        let left: Vec<_> = scan
+            .possible_hosts(&panes)
+            .into_iter()
+            .map(|pane| pane.pane_id)
+            .collect();
+        assert_eq!(left, ["%1", "%3", "%4"]);
     }
 
     #[test]

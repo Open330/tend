@@ -93,7 +93,7 @@ fn fleet_agent_row(agent: &tend::Agent) -> Value {
 
 /// Whether `agent` is only a pane's placeholder: a process or a screen showed
 /// it, and no hook or command line has named its session.
-pub fn session_unknown(agent: &tend::Agent) -> bool {
+fn session_unknown(agent: &tend::Agent) -> bool {
     agent
         .session_id
         .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
@@ -140,7 +140,7 @@ pub fn add_state_evidence(row: &mut Value, agent: &tend::Agent) {
 
 /// The live agent of one pane of a Fleet host, from the published list. One
 /// that ended is not the pane's agent, as in [`fleet_view`].
-pub fn fleet_pane_agent<'a>(
+fn fleet_pane_agent<'a>(
     snapshot: &'a tend::fleet::FleetSnapshot,
     alias: &str,
     key: &tend::PaneKey,
@@ -153,6 +153,34 @@ pub fn fleet_pane_agent<'a>(
         .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
     tend::topology::agent_in_pane(*kind, pane, &panes, &remote.agents)
         .filter(|agent| agent.state != tend::AgentState::Stopped)
+}
+
+/// The session a message to one pane of a Fleet host goes to, by the same
+/// rows that host may deliver to (`collaboration::participants_from`): not a
+/// background task the pane also shows, and not a placeholder.
+pub fn fleet_pane_session(
+    snapshot: &tend::fleet::FleetSnapshot,
+    alias: &str,
+    key: &tend::PaneKey,
+) -> Option<String> {
+    let host = snapshot.hosts.iter().find(|host| host.alias == alias)?;
+    let remote = host.remote.as_ref()?;
+    let panes = crate::fleet_cli::panes_by_kind(remote);
+    let (kind, pane) = panes
+        .iter()
+        .find(|(kind, pane)| &tend::PaneKey::from_pane(*kind, pane) == key)?;
+    let addressable: Vec<tend::Agent> = remote
+        .agents
+        .iter()
+        .filter(|agent| {
+            agent.state != tend::AgentState::Stopped
+                && agent.kind != tend::AgentKind::Task
+                && !session_unknown(agent)
+        })
+        .cloned()
+        .collect();
+    tend::topology::agent_in_pane(*kind, pane, &panes, &addressable)
+        .map(|agent| agent.session_id.clone())
 }
 
 /// One pane of a Fleet host and its agent, from the published list: no

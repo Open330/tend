@@ -3951,9 +3951,7 @@ fn fleet_pane_session(
     {
         return None;
     }
-    crate::mcp_output::fleet_pane_agent(snapshot, host, pane)
-        .filter(|agent| !crate::mcp_output::session_unknown(agent))
-        .map(|agent| agent.session_id.clone())
+    crate::mcp_output::fleet_pane_session(snapshot, host, pane)
 }
 
 /// Durable sender receipt written before any remote effect. A restarted caller
@@ -11588,6 +11586,19 @@ mod tests {
         };
         let pinned = |snapshot: &_| fleet_pane_session(snapshot, "dev", &key);
         assert_eq!(pinned(&snapshot).as_deref(), Some("first"));
+        // A newer task or placeholder row in the pane receives no messages.
+        for (session, kind) in [
+            ("build", tend::AgentKind::Task),
+            ("synthetic-7:default:%1", tend::AgentKind::Codex),
+        ] {
+            let mut newer = holder(session);
+            newer.kind = kind;
+            newer.last_activity_at += time::Duration::hours(1);
+            let agents = &mut snapshot.hosts[0].remote.as_mut().unwrap().agents;
+            agents.truncate(1);
+            agents.push(newer);
+            assert_eq!(pinned(&snapshot).as_deref(), Some("first"), "{session}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();

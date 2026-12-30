@@ -4098,7 +4098,8 @@ impl Store {
         // cwd -> candidate codex panes (those carrying a synthetic codex row).
         let mut panes_by_cwd: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
         for (sid, a) in agents.iter() {
-            if a.kind != AgentKind::Codex || !is_synthetic(sid) {
+            // A stopped placeholder is about an agent that left the pane.
+            if a.kind != AgentKind::Codex || !is_synthetic(sid) || a.state == AgentState::Stopped {
                 continue;
             }
             let Some(pane_id) = a.pane.clone() else {
@@ -9285,6 +9286,32 @@ mod tests {
             Some("%1"),
         );
         assert!(!snap.iter().any(|a| a.session_id == "synthetic-%1"));
+
+        // The Codex of a stopped placeholder left the pane, so another thread
+        // in the same directory is not in it.
+        let store = Store::shared();
+        store
+            .apply(&codex("synthetic-%1", Some("%1".into()), None))
+            .await;
+        store
+            .apply(&AgentEvent::SessionEnded {
+                id: AgentId {
+                    tmux_socket: None,
+                    kind: AgentKind::Codex,
+                    session_id: "synthetic-%1".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    cwd: None,
+                },
+                at: t0,
+            })
+            .await;
+        store
+            .apply(&codex("elsewhere", None, Some("/left".into())))
+            .await;
+        let mut p = pane("%1");
+        p.current_path = "/left".into();
+        assert_eq!(store.correlate_paneless_codex_union(&[p], &[]).await, 0);
 
         // Ambiguous — two paneless rows share a cwd with one candidate pane,
         // so neither is adopted (a wrong pane is worse than none).
