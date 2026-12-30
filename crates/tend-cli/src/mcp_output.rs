@@ -157,7 +157,8 @@ fn fleet_pane_agent<'a>(
 
 /// The session a message to one pane of a Fleet host goes to, by the same
 /// rows that host may deliver to (`collaboration::participants_from`): not a
-/// background task the pane also shows, and not a placeholder.
+/// background task the pane also shows, a placeholder, or a row left from an
+/// earlier server that had a pane of this id.
 pub fn fleet_pane_session(
     snapshot: &tend::fleet::FleetSnapshot,
     alias: &str,
@@ -179,6 +180,7 @@ pub fn fleet_pane_session(
         })
         .cloned()
         .collect();
+    let addressable = tend::collaboration::without_earlier_servers(addressable, &remote.panes);
     tend::topology::agent_in_pane(*kind, pane, &panes, &addressable)
         .map(|agent| agent.session_id.clone())
 }

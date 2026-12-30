@@ -183,6 +183,11 @@ pub struct CodexPaneScan {
     /// claim the pane's placeholder row as `Unknown`, so this — not a registry
     /// placeholder — is the evidence a cwd correlation needs.
     pub hosts: Vec<PaneInfo>,
+    /// Panes that cannot host such a thread whatever their placeholder row
+    /// says: the walk read them whole and found no Codex process, or a
+    /// `codex --no-daemon`. Not the complement of `hosts`: a prompt can read
+    /// like a headless subcommand (`codex "review this"`).
+    pub non_hosts: HashSet<PaneKey>,
     /// Per pane (id and endpoint), which agents run in it and which of them
     /// the walk can name. A question's subject check reads it: a session
     /// resumed and not yet prompted has no live row, and its own process is
@@ -206,18 +211,12 @@ pub struct CodexPaneScan {
 }
 
 impl CodexPaneScan {
-    /// `panes` without those this walk read whole and found no shared Codex
-    /// in: a shell its agent left, another agent, or a `codex --no-daemon`.
-    /// A placeholder row there says Codex, but no paneless thread runs in it.
+    /// `panes` without [`Self::non_hosts`].
     #[must_use]
     pub fn possible_hosts(&self, panes: &[PaneInfo]) -> Vec<PaneInfo> {
-        let hosts: HashSet<PaneKey> = self.hosts.iter().map(PaneKey::of).collect();
         panes
             .iter()
-            .filter(|pane| {
-                let key = PaneKey::of(pane);
-                hosts.contains(&key) || !self.identities.get(&key).is_some_and(|walk| walk.whole)
-            })
+            .filter(|pane| !self.non_hosts.contains(&PaneKey::of(pane)))
             .cloned()
             .collect()
     }
@@ -293,6 +292,17 @@ pub fn scan_codex_panes_with(panes: &[PaneInfo], source: &ProcessSource) -> Code
             (PaneKey::of(pane), identities)
         })
         .collect();
+    let non_hosts = scanned
+        .iter()
+        .filter(|(_, processes, walked)| {
+            isolated_codex_host(processes)
+                || (*walked
+                    && !processes
+                        .iter()
+                        .any(|process| agent_kind(process) == Some(AgentKind::Codex)))
+        })
+        .map(|(pane, _, _)| PaneKey::of(pane))
+        .collect();
     let scanned: Vec<_> = scanned
         .into_iter()
         .map(|(pane, processes, _)| (pane, processes))
@@ -315,6 +325,7 @@ pub fn scan_codex_panes_with(panes: &[PaneInfo], source: &ProcessSource) -> Code
         complete,
         outside,
         starts,
+        non_hosts,
         resume_bindings: unique_resume_bindings(
             scanned
                 .into_iter()
@@ -1000,6 +1011,46 @@ mod tests {
         }
     }
 
+    /// A pane is ruled out as a paneless thread's host only by what its walk
+    /// shows, never by a prompt that reads like a subcommand.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn only_a_pane_without_a_shared_codex_is_ruled_out_as_a_host() {
+        let pane = |pid: u32| -> PaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "pane_id": format!("%{pid}"), "session": "tend", "window_index": "0",
+                "pane_index": "0", "tty": "", "current_command": "", "title": "",
+                "pane_pid": pid, "socket": "default"
+            }))
+            .unwrap()
+        };
+        let mut table = Vec::new();
+        for (pid, command) in [
+            (10, Some("codex")),
+            (20, Some("codex review this change")),
+            (30, Some("codex --no-daemon")),
+            (40, Some("claude")),
+            (50, None),
+        ] {
+            table.push(proc(pid, 1, 0, "zsh", "-zsh"));
+            if let Some(command) = command {
+                let comm = command.split(' ').next().unwrap();
+                table.push(proc(pid + 1, pid, 1, comm, command));
+            }
+        }
+        let source = ProcessSource {
+            table: crate::process_snapshot::ProcessTable::from_processes(table),
+        };
+        // 60 has no process in the table, so nothing is known about it.
+        let panes: Vec<_> = [10, 20, 30, 40, 50, 60].map(pane).into();
+        let left: Vec<_> = scan_codex_panes_with(&panes, &source)
+            .possible_hosts(&panes)
+            .into_iter()
+            .map(|pane| pane.pane_pid)
+            .collect();
+        assert_eq!(left, [10, 20, 60]);
+    }
+
     /// Only a walk of every pane, from a table that was read, says what is
     /// not running.
     #[cfg(not(target_os = "linux"))]
@@ -1278,39 +1329,6 @@ mod tests {
         assert!(isolated_codex_host(std::slice::from_ref(&isolated)));
         let shared = proc(15, 10, 0, "codex", "codex --yolo");
         assert!(!isolated_codex_host(&[shared, isolated]));
-    }
-
-    #[test]
-    fn only_a_pane_that_may_run_a_shared_codex_can_host_a_paneless_thread() {
-        let pane = |id: &str| -> PaneInfo {
-            serde_json::from_value(serde_json::json!({
-                "pane_id": id, "session":"tend", "window_index":"0", "pane_index":"0",
-                "tty":"", "current_command":"", "title":"", "pane_pid":10,
-                "socket":"default"
-            }))
-            .unwrap()
-        };
-        let panes = [pane("%1"), pane("%2"), pane("%3"), pane("%4")];
-        let walk = |whole| PaneIdentities {
-            whole,
-            ..PaneIdentities::default()
-        };
-        // %1 runs one, %2 was read and does not, %3 was not read to its end,
-        // and %4 was not walked.
-        let scan = CodexPaneScan {
-            hosts: vec![pane("%1")],
-            identities: [("%1", true), ("%2", true), ("%3", false)]
-                .into_iter()
-                .map(|(id, whole)| (PaneKey::of(&pane(id)), walk(whole)))
-                .collect(),
-            ..CodexPaneScan::default()
-        };
-        let left: Vec<_> = scan
-            .possible_hosts(&panes)
-            .into_iter()
-            .map(|pane| pane.pane_id)
-            .collect();
-        assert_eq!(left, ["%1", "%3", "%4"]);
     }
 
     #[test]

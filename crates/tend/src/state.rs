@@ -9244,6 +9244,53 @@ mod tests {
         );
     }
 
+    /// The Codex of a stopped placeholder left the pane, so another thread in
+    /// the same directory is not in it.
+    #[tokio::test]
+    async fn a_stopped_codex_placeholder_hosts_no_paneless_thread() {
+        let at = datetime!(2026-04-24 12:00:00 UTC);
+        let id = |sid: &str, pane: Option<&str>, cwd: Option<&str>| AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: sid.into(),
+            surface: None,
+            pane: pane.map(str::to_owned),
+            cwd: cwd.map(str::to_owned),
+        };
+        let mut left = pane("%1");
+        left.current_path = "/left".into();
+        for (ended, adopted) in [(false, 1), (true, 0)] {
+            let store = Store::shared();
+            let placeholder = id("synthetic-%1", Some("%1"), None);
+            store
+                .apply(&AgentEvent::Started {
+                    id: placeholder.clone(),
+                    at,
+                })
+                .await;
+            if ended {
+                store
+                    .apply(&AgentEvent::SessionEnded {
+                        id: placeholder,
+                        at,
+                    })
+                    .await;
+            }
+            store
+                .apply(&AgentEvent::Started {
+                    id: id("elsewhere", None, Some("/left")),
+                    at,
+                })
+                .await;
+            let live = std::slice::from_ref(&left);
+            assert_eq!(
+                store.correlate_paneless_codex_union(live, &[]).await,
+                adopted,
+                "ended: {ended}"
+            );
+        }
+    }
+
     /// A `code_mode_host` codex splits into a synthetic pane placeholder
     /// (discovery) plus a paneless real hook row (the app-server fires hooks
     /// with no `TMUX_PANE`). Reconcile must rejoin them by cwd: the real row
@@ -9286,32 +9333,6 @@ mod tests {
             Some("%1"),
         );
         assert!(!snap.iter().any(|a| a.session_id == "synthetic-%1"));
-
-        // The Codex of a stopped placeholder left the pane, so another thread
-        // in the same directory is not in it.
-        let store = Store::shared();
-        store
-            .apply(&codex("synthetic-%1", Some("%1".into()), None))
-            .await;
-        store
-            .apply(&AgentEvent::SessionEnded {
-                id: AgentId {
-                    tmux_socket: None,
-                    kind: AgentKind::Codex,
-                    session_id: "synthetic-%1".into(),
-                    surface: None,
-                    pane: Some("%1".into()),
-                    cwd: None,
-                },
-                at: t0,
-            })
-            .await;
-        store
-            .apply(&codex("elsewhere", None, Some("/left".into())))
-            .await;
-        let mut p = pane("%1");
-        p.current_path = "/left".into();
-        assert_eq!(store.correlate_paneless_codex_union(&[p], &[]).await, 0);
 
         // Ambiguous — two paneless rows share a cwd with one candidate pane,
         // so neither is adopted (a wrong pane is worse than none).

@@ -11599,6 +11599,12 @@ mod tests {
             agents.push(newer);
             assert_eq!(pinned(&snapshot).as_deref(), Some("first"), "{session}");
         }
+        // Nor does a row from before the pane's server started.
+        let mut restarted = snapshot.clone();
+        let remote = restarted.hosts[0].remote.as_mut().unwrap();
+        remote.panes[0].server_started_at =
+            Some(remote.agents[0].started_at.unix_timestamp() + 3600);
+        assert_eq!(pinned(&restarted), None);
 
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
