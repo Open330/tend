@@ -28,7 +28,7 @@ struct FleetChoiceDialog: Equatable, Sendable {
     var selected: Int?
     /// Everything on the screen but the key hints and the cursor, uncut:
     /// what a permission is about can be anywhere in it.
-    var request = ""
+    var request: Request?
     /// The dialog's own key hints, and nothing else, follow the options: it
     /// is what the keys go to, not a dialog the agent quoted.
     var endsInHints = false
@@ -41,10 +41,50 @@ struct FleetChoiceDialog: Equatable, Sendable {
             && options.map(\.definition) == other.options.map(\.definition)
     }
 
+    /// A permission's whole screen: the lines above its options, the lines of
+    /// the options, and how many lines there are from the first option on.
+    struct Request: Equatable, Sendable {
+        let above: [String]
+        let options: [String]
+        let height: Int
+
+        func isSame(as other: Self) -> Bool {
+            // The option under the cursor may wrap into more lines, which
+            // scrolls as many off the top of a full pane.
+            let gone = above.count - other.above.count
+            guard gone > 0 ? gone <= other.height - height : -gone <= max(0, height - other.height) else { return false }
+            let shared = min(above.count, other.above.count)
+            return above.suffix(shared) == other.above.suffix(shared) && Self.wrapsAlike(options, other.options)
+        }
+
+        /// The same text, broken into lines anywhere: a break stands for a
+        /// space or for nothing, and any other space counts.
+        private static func wrapsAlike(_ one: [String], _ two: [String]) -> Bool {
+            let a = Array(one.joined(separator: "\n")), b = Array(two.joined(separator: "\n"))
+            var i = 0, j = 0
+            while i < a.count, j < b.count {
+                if a[i] == b[j] {
+                    i += 1
+                    j += 1
+                } else if a[i] == "\n" {
+                    i += 1
+                    if b[j] == " " { j += 1 }
+                } else if b[j] == "\n" {
+                    j += 1
+                    if a[i] == " " { i += 1 }
+                } else {
+                    return false
+                }
+            }
+            return i == a.count && j == b.count
+        }
+    }
+
     /// The same permission request, whatever its options are called and
     /// wherever the cursor is: nothing else on the screen differs either.
     func isSameRequest(as other: Self) -> Bool {
-        !request.isEmpty && request == other.request && isMultipleSelection == other.isMultipleSelection
+        guard let request, let theirs = other.request else { return false }
+        return request.isSame(as: theirs) && isMultipleSelection == other.isMultipleSelection
             && endsInHints && other.endsInHints
     }
 
@@ -156,25 +196,25 @@ struct FleetChoiceDialog: Equatable, Sendable {
             && text.contains("esc to ")
     }
 
-    /// The whole of `screen` down to the last line of the newest options,
-    /// without what changes while the same request waits: the cursor and how
-    /// it wraps its option, the key hints after it, and Claude's blinking
-    /// mark before a running tool.
-    private static func request(_ screen: String) -> String {
+    /// `screen` as a request, without what changes while the same one waits:
+    /// the cursor, the key hints, and Claude's blinking mark before a
+    /// running tool.
+    private static func request(_ screen: String) -> Request? {
         var lines = FleetQuickLookText.plain(screen, lines: .max).components(separatedBy: "\n")
         let own = lines.map(leftColumn)
         guard let first = own.lastIndex(where: { optionRow($0)?.number == 1 }),
-              let last = own.lastIndex(where: { optionRow($0) != nil }), first <= last else { return "" }
+              let last = own.lastIndex(where: { optionRow($0) != nil }), first <= last else { return nil }
         for index in first...last where optionRow(own[index]) != nil && isSelected(own[index]) {
             if let cursor = lines[index].firstIndex(where: { "❯›>".contains($0) }) {
                 lines[index].replaceSubrange(cursor...cursor, with: " ")
             }
         }
-        let end = own[(last + 1)...].firstIndex { $0.isEmpty || !isDetail($0) } ?? own.endIndex
         for index in 0..<first {
             if let mark = lines[index].first, "●⏺".contains(mark) { lines[index].replaceSubrange(...lines[index].startIndex, with: " ") }
         }
-        return lines[..<first].joined(separator: "\n") + "\n" + lines[first..<end].joined().filter { !$0.isWhitespace }
+        let end = own[(last + 1)...].firstIndex { $0.isEmpty || !isDetail($0) } ?? own.endIndex
+        return Request(above: Array(lines[..<first]), options: lines[first..<end].map { $0.trimmingCharacters(in: .whitespaces) },
+                       height: lines.count - first)
     }
 
     /// The dialog `screen` waits in now: nil when an empty or waiting input

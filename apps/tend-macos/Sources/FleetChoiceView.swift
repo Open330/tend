@@ -44,7 +44,7 @@ struct FleetChoicePanel<Fallback: View>: View {
         let options: [FleetChoiceDialog.Option]
         let multiple: Bool
         /// For a permission, all that is on the screen but its key hints.
-        var request: String? = nil
+        var request: FleetChoiceDialog.Request? = nil
     }
 
     private var fingerprint: Fingerprint? {

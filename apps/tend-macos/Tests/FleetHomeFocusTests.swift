@@ -81,6 +81,15 @@ import Testing
         }
         #expect(try narrow("●", "❯ 1. Yes\n  2. Always: make\n     migrate-test").isSameRequest(
             as: try narrow(" ", "  1. Yes\n❯ 2. Always: make\n                migrate-\n                test")))
+        #expect(!(try narrow("●", "❯ 1. Yes\n  2. Always: git log *").isSameRequest(as: try narrow("●", "❯ 1. Yes\n  2. Always: git log*"))))
+        // One more line of options scrolls one line off a full pane's top.
+        func scrolled(_ top: String, _ options: String) throws -> FleetChoiceDialog {
+            try #require(FleetChoiceDialog.open("\(top)make migrate-test\nProceed?\n\(options)\n\nEsc to cancel"))
+        }
+        let full = try scrolled("one\ntwo\n", "❯ 1. Yes\n  2. Always: make test")
+        #expect(full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make\n                test")))
+        #expect(!full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make test")), "nothing pushed it off")
+        #expect(!full.isSameRequest(as: try scrolled("", "  1. Yes\n❯ 2. Always: make\n                test")))
         // So is every line under the last option, however many there are.
         let long = "\n     one\n     two\n     three\n     "
         func under(_ last: String, cursor: Int = 1) throws -> FleetChoiceDialog {
