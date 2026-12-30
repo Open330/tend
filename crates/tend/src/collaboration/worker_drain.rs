@@ -511,7 +511,10 @@ impl CollaborationStore {
         } else if row.is_none() {
             "unknown_agent_row"
         } else if row.is_some_and(|a| {
-            !a.subagents.is_empty() || a.workload.process_count > 0 || a.workload.subagent_count > 0
+            !a.subagents.is_empty()
+                || a.background.is_some_and(|work| work.agents > 0)
+                || a.workload.process_count > 0
+                || a.workload.subagent_count > 0
         }) {
             "active_child_work"
         } else if p.state == AgentState::Error && policy.allow_error {

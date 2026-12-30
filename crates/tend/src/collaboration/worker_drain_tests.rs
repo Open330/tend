@@ -283,3 +283,45 @@ async fn worker_drain_owed_and_reserved_reply_wakes_exclude_retirement() {
     store.complete_reply_wakes(&batch, true).await.unwrap();
     assert!(store.work_exclusion(&worker()).await.is_none());
 }
+
+#[tokio::test]
+async fn a_worker_whose_subagents_run_in_the_background_is_not_retired() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let registry = crate::state::Store::shared();
+    let mut claude = worker();
+    claude.agent_kind = AgentKind::ClaudeCode;
+    let start = OffsetDateTime::now_utc() - time::Duration::minutes(5);
+    // A stop that leaves one running, then one that leaves none.
+    for (minute, agents) in [(1, 1), (2, 0)] {
+        registry
+            .apply(&crate::AgentEvent::TurnStopped {
+                id: crate::AgentId {
+                    kind: AgentKind::ClaudeCode,
+                    session_id: claude.agent_session_id.clone(),
+                    cwd: None,
+                    pane: None,
+                    tmux_socket: None,
+                    surface: None,
+                },
+                response: Some("done".into()),
+                recap: None,
+                ai_title: None,
+                last_input: None,
+                background: Some(crate::state::BackgroundWork {
+                    agents,
+                    ..Default::default()
+                }),
+                idle_confirmed: false,
+                at: start + time::Duration::minutes(minute),
+            })
+            .await;
+        let row = registry.by_session(&claude.agent_session_id).await.unwrap();
+        let candidate = store.drain_candidate(&claude, &[row], &policy()).await;
+        assert_eq!(
+            candidate.reason == "active_child_work",
+            agents > 0,
+            "{agents} running: {}",
+            candidate.reason
+        );
+    }
+}

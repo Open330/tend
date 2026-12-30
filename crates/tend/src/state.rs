@@ -200,9 +200,10 @@ const PROMPT_CHANNEL_CAPACITY: usize = 256;
 const MAX_SUBAGENTS: usize = 32;
 
 /// A subagent (Claude `Task` child) currently running under an agent.
-/// Presence means "in flight": entries are pushed on the Task `ToolStarted`
-/// and removed on its matching `ToolCompleted`, so the list only ever holds
-/// subagents that are still working.
+/// Entries are pushed on the `Agent`/`Task` `ToolStarted` and removed on its
+/// `ToolCompleted`. A subagent that goes on in the background reports no end
+/// of its own: the turn's stop keeps as many as Claude still counts running,
+/// so one that ended mid-turn stays listed until that stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subagent {
     /// Task `subagent_type`, e.g. `"Explore"`, `"general-purpose"`.
@@ -1634,11 +1635,11 @@ fn mutate_for_event(
                 agent.state = AgentState::Working;
                 asserted = true;
             }
-            // A completed `Task` retires the oldest in-flight subagent. We
+            // A completed subagent call retires the oldest in-flight one. We
             // match FIFO rather than by id — the hook stream carries no
             // per-call id, and parallel same-type subagents finish close
             // enough in practice.
-            if tool == "Task" && !agent.subagents.is_empty() {
+            if crate::adapters::claude::is_subagent_tool(tool) && !agent.subagents.is_empty() {
                 agent.subagents.remove(0);
             }
         }
@@ -1746,10 +1747,12 @@ fn mutate_for_event(
                 agent.state = AgentState::Idle;
                 asserted = true;
             }
-            // Turn boundary: subagents have finished (their own
-            // `ToolCompleted` fired first); clear defensively so a missed
-            // completion can't leave phantom subagents on an idle row.
-            agent.subagents.clear();
+            // Turn boundary: only what the agent says still runs in the
+            // background goes on (the newest, as the count names none), so
+            // a missed completion leaves no phantom on an idle row.
+            let running = agent.background.map_or(0, |work| work.agents as usize);
+            let ended = agent.subagents.len().saturating_sub(running);
+            agent.subagents.drain(..ended);
         }
         AgentEvent::SessionEnded { .. } => {
             asserted = true;
@@ -6369,6 +6372,65 @@ mod tests {
             })
             .await;
         assert!(store.by_session("c").await.unwrap().subagents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_subagents_stay_until_a_stop_no_longer_counts_them() {
+        let store = Store::shared();
+        let start = datetime!(2026-12-30 12:00:00 UTC);
+        let at = |secs| start + time::Duration::seconds(secs);
+        store
+            .apply(&AgentEvent::Started {
+                id: id("c"),
+                at: start,
+            })
+            .await;
+        for (n, kind) in ["Explore", "Plan"].into_iter().enumerate() {
+            let at = at(1 + i64::try_from(n).unwrap());
+            store
+                .apply(&AgentEvent::ToolStarted {
+                    id: id("c"),
+                    tool: "Agent".into(),
+                    subagent: Some(crate::event::SubagentSpec {
+                        kind: kind.into(),
+                        description: None,
+                    }),
+                    command: None,
+                    at,
+                })
+                .await;
+            store
+                .apply(&AgentEvent::ToolCompleted {
+                    id: id("c"),
+                    tool: crate::adapters::claude::SUBAGENT_LAUNCHED.into(),
+                    success: true,
+                    at,
+                })
+                .await;
+        }
+        assert_eq!(store.by_session("c").await.unwrap().subagents.len(), 2);
+
+        // The second stop is an observer's, which carries no counts.
+        for (secs, agents, left) in [(5, Some(1), 1), (6, None, 1), (7, Some(0), 0)] {
+            store
+                .apply(&AgentEvent::TurnStopped {
+                    id: id("c"),
+                    response: Some("done".into()),
+                    recap: None,
+                    ai_title: None,
+                    last_input: None,
+                    background: agents.map(|agents| BackgroundWork {
+                        agents,
+                        ..Default::default()
+                    }),
+                    idle_confirmed: false,
+                    at: at(secs),
+                })
+                .await;
+            let row = store.by_session("c").await.unwrap();
+            assert_eq!(row.subagents.len(), left, "stop at {secs}s");
+            assert!(row.subagents.iter().all(|s| s.kind == "Plan"));
+        }
     }
 
     #[tokio::test]
