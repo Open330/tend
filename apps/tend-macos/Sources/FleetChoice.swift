@@ -48,7 +48,8 @@ struct FleetChoiceDialog: Equatable, Sendable {
         let options: [String]
         let height: Int
 
-        func isSame(as other: Self) -> Bool {
+        /// `other` is this one after Tend's own arrow keys moved the cursor.
+        func isMoved(to other: Self) -> Bool {
             // The option under the cursor may wrap into more lines, which
             // scrolls as many off the top of a full pane.
             let gone = above.count - other.above.count
@@ -80,11 +81,12 @@ struct FleetChoiceDialog: Equatable, Sendable {
         }
     }
 
-    /// The same permission request, whatever its options are called and
-    /// wherever the cursor is: nothing else on the screen differs either.
-    func isSameRequest(as other: Self) -> Bool {
+    /// The same permission request: nothing on the screen but the key hints
+    /// differs. Only when Tend moved the cursor itself, moments ago, may the
+    /// cursor be elsewhere and lines be broken or scrolled another way.
+    func isSameRequest(as other: Self, moved: Bool = false) -> Bool {
         guard let request, let theirs = other.request else { return false }
-        return request.isSame(as: theirs) && isMultipleSelection == other.isMultipleSelection
+        return (moved ? request.isMoved(to: theirs) : request == theirs && selected == other.selected) && isMultipleSelection == other.isMultipleSelection
             && endsInHints && other.endsInHints
     }
 

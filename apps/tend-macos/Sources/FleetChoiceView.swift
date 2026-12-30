@@ -405,7 +405,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                         let held = target.host.local ? try await TendProviderApproval.held(for: hosted, client: model.client) : []
                         let ready = try await capture(host: target.host, pane: target.pane)
                         target = try live(seen)
-                        guard held.isEmpty, let ready, ready.isSameRequest(as: shown), ready.selected == option.number else {
+                        guard held.isEmpty, let ready, shown.isSameRequest(as: ready, moved: !moves.isEmpty), ready.selected == option.number else {
                             throw TendIPCError.server(String(localized: "The question on screen changed. Check it again before choosing."))
                         }
                         try await model.client.sendFleetKeys(host: target.host, pane: target.pane, keys: ["enter"])
@@ -415,13 +415,13 @@ struct FleetChoicePanel<Fallback: View>: View {
                 }
                 try await Task.sleep(nanoseconds: 900_000_000)
                 let after = try? await capture(host: target.host, pane: target.pane)
-                if let after, permission ? after.isSameRequest(as: shown) : after.isSameQuestion(as: shown) {
+                if let after, permission ? shown.isSameRequest(as: after, moved: true) : after.isSameQuestion(as: shown) {
                     if !permission { show(after) }
                     throw TendIPCError.server(String(localized: "The choice did not go through; the question is still on screen. Open the pane to answer."))
                 }
                 if !permission {
                     show(after)
-                } else if dialog?.isSameRequest(as: shown) == true {
+                } else if let dialog, shown.isSameRequest(as: dialog, moved: true) {
                     // Until the terminal below shows what came next.
                     show(nil)
                 }

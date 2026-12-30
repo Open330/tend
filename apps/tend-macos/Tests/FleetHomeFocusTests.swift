@@ -72,7 +72,9 @@ import Testing
         }
         let shown = try dialog("rm -rf build")
         #expect(shown.isSameRequest(as: try dialog("rm -rf build")))
-        #expect(shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "only the cursor moved")
+        #expect(shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2), moved: true), "only the cursor moved")
+        #expect(!shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "and not by Tend")
+        #expect(!shown.isSameRequest(as: try dialog("rm -rf /", cursor: 2), moved: true))
         #expect(!shown.isSameRequest(as: try dialog("rm -rf /")))
         // A running tool's mark blinks, and a narrow pane wraps the option
         // under the cursor its own way.
@@ -80,23 +82,26 @@ import Testing
             try #require(FleetChoiceDialog.open("\(mark) Applying\n\nmake migrate-test\nProceed?\n\(options)\n\nEsc to cancel"))
         }
         #expect(try narrow("●", "❯ 1. Yes\n  2. Always: make\n     migrate-test").isSameRequest(
-            as: try narrow(" ", "  1. Yes\n❯ 2. Always: make\n                migrate-\n                test")))
-        #expect(!(try narrow("●", "❯ 1. Yes\n  2. Always: git log *").isSameRequest(as: try narrow("●", "❯ 1. Yes\n  2. Always: git log*"))))
+            as: try narrow(" ", "  1. Yes\n❯ 2. Always: make\n                migrate-\n                test"), moved: true))
+        #expect(!(try narrow("●", "❯ 1. Yes\n  2. Always: git log *").isSameRequest(as: try narrow("●", "❯ 1. Yes\n  2. Always: git log*"), moved: true)))
+        // Before any key, a line broken elsewhere is another screen.
+        #expect(!(try narrow("●", "❯ 1. Yes\n  2. Always: git log\n     *").isSameRequest(as: try narrow("●", "❯ 1. Yes\n  2. Always: git log*"))))
         // One more line of options scrolls one line off a full pane's top.
         func scrolled(_ top: String, _ options: String) throws -> FleetChoiceDialog {
             try #require(FleetChoiceDialog.open("\(top)make migrate-test\nProceed?\n\(options)\n\nEsc to cancel"))
         }
         let full = try scrolled("one\ntwo\n", "❯ 1. Yes\n  2. Always: make test")
-        #expect(full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make\n                test")))
-        #expect(!full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make test")), "nothing pushed it off")
-        #expect(!full.isSameRequest(as: try scrolled("", "  1. Yes\n❯ 2. Always: make\n                test")))
+        #expect(full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make\n                test"), moved: true))
+        #expect(!full.isSameRequest(as: try scrolled("two\n", "  1. Yes\n❯ 2. Always: make test"), moved: true), "nothing pushed it off")
+        #expect(!full.isSameRequest(as: try scrolled("", "  1. Yes\n❯ 2. Always: make\n                test"), moved: true))
+        #expect(!full.isSameRequest(as: try scrolled("two\n", "❯ 1. Yes\n  2. Always: make\n     test")), "Tend moved nothing")
         // So is every line under the last option, however many there are.
         let long = "\n     one\n     two\n     three\n     "
         func under(_ last: String, cursor: Int = 1) throws -> FleetChoiceDialog {
             let rows = cursor == 1 ? "❯ 1. Yes\n  2. No" : "  1. Yes\n❯ 2. No"
             return try #require(FleetChoiceDialog.open("Proceed?\n\(rows)\(long)\(last)\n\nEsc to cancel"))
         }
-        #expect(try under("Allow deletion?").isSameRequest(as: try under("Allow deletion?", cursor: 2)))
+        #expect(try under("Allow deletion?").isSameRequest(as: try under("Allow deletion?", cursor: 2), moved: true))
         #expect(!(try under("Allow deletion?").isSameRequest(as: try under("Allow deployment?"))))
         // Options followed by another prompt were quoted, not asked.
         for end in ["Allow this edit? (y/n)", "Description: Allow this edit? (y/n)", "Press Enter to allow deletion",
