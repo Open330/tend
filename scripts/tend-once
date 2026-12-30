@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Join identical retries of one explicit, immutable, read-only step on this host."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import sqlite3
+import time
+from contextlib import contextmanager, closing
+
+TTL = 86400
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def valid(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(value, dict) or value.get('result') is None:
+        return False
+    if value.get('is_error') or value.get('error') or value.get('ok') is False:
+        return False
+    if isinstance(value['result'], str) and (
+        not value['result'].strip() or 'Tend launch budget exhausted' in value['result']
+        or 'UserPromptSubmit operation blocked by hook' in value['result']
+    ):
+        return False
+    if value.get('type') == 'result':
+        return value.get('subtype') == 'success' and value.get('is_error') is False
+    return value.get('ok') is True
+
+
+@contextmanager
+def locked(path, key):
+    with path.open('a+b') as f:
+        offset = int(key[:7],16)
+        f.seek(offset)
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    time.sleep(.2)
+        else:
+            import fcntl
+            fcntl.lockf(f, fcntl.LOCK_EX, 1, offset)
+        yield
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('task', 'step', 'revision'):
+        parser.add_argument('--'+name, required=True)
+    parser.add_argument('--input', type=Path, required=True, help='Immutable stdin snapshot')
+    parser.add_argument('--fresh', action='store_true', help='Explicitly repeat this validation')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    a = parser.parse_args()
+    cmd = a.command[1:] if a.command[:1] == ['--'] else a.command
+    if not cmd or not all(x.strip() for x in (a.task, a.step, a.revision)):
+        parser.error('nonempty identities and a command are required')
+    binary = shutil.which(cmd[0])
+    if not binary:
+        parser.error('command unavailable')
+    data = a.input.read_bytes()
+    profiles = [os.getenv(k) for k in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'VIRTUAL_ENV')]
+    st = os.stat(binary)
+    identity = [a.task, a.step, a.revision, os.getcwd(), profiles, cmd,
+                os.path.realpath(binary), st.st_size, st.st_mtime_ns, digest(data)]
+    key = digest(json.dumps(identity).encode())
+    base = Path.home()/'.local/share/tend/once'
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with locked(base/'steps.lock', key), closing(sqlite3.connect(base/'steps.db',timeout=15)) as db:
+        db.executescript("""
+          CREATE TABLE IF NOT EXISTS steps(id TEXT PRIMARY KEY, updated REAL, state TEXT, result BLOB);
+          CREATE INDEX IF NOT EXISTS expiry ON steps(updated);
+          CREATE TABLE IF NOT EXISTS counts(day INTEGER, event TEXT, n INTEGER, PRIMARY KEY(day,event));
+        """)
+        db.execute("DELETE FROM steps WHERE updated<=?", (time.time()-TTL,))
+        db.commit()
+        record = db.execute('SELECT updated,state,result FROM steps WHERE id=?',(key,)).fetchone()
+        row = json.loads(record[1]) if record else {}
+
+        def count(event):
+            db.execute("INSERT INTO counts VALUES(?,?,1) ON CONFLICT DO UPDATE SET n=n+1",
+                       (int(time.time()//86400),event))
+            db.commit()
+
+        def save(raw=None, **fields):
+            db.execute("INSERT OR REPLACE INTO steps VALUES(?,?,?,?)",
+                       (key,time.time(),json.dumps(fields),raw))
+            count(next(iter(fields)))
+
+        if record and not a.fresh and 0 <= time.time()-record[0] < TTL:
+            if row.get('running'):
+                print('Previous attempt interrupted. Verify its state before --fresh.', file=sys.stderr)
+                return 75
+            if row.get('failures', 0) >= 2:
+                count('stopped')
+                print('Identical failure repeated. Inspect inputs or use --fresh.', file=sys.stderr)
+                return 65
+            if row.get('success') and record[2]:
+                raw = record[2]
+                if digest(raw) == row['success'] and valid(raw):
+                    count('reused')
+                    print('tend-once reused', file=sys.stderr)
+                    sys.stdout.buffer.write(raw)
+                    return 0
+        else:
+            row = {}
+        save(running=True)
+        env = dict(os.environ, TEND_ONCE_TASK=a.task, TEND_ONCE_STEP=a.step)
+        proc = subprocess.run(cmd, input=data, capture_output=True, env=env)
+        sys.stderr.buffer.write(proc.stderr)
+        if proc.returncode or not valid(proc.stdout):
+            error = digest(json.dumps([proc.returncode, digest(proc.stdout), digest(proc.stderr)]).encode())
+            failures = 1 + (row.get('failures', 0) if row.get('error') == error else 0)
+            save(error=error, failures=failures)
+            print('tend-once failed or missing verified JSON result', file=sys.stderr)
+            return proc.returncode if proc.returncode > 0 else 65
+        save(proc.stdout, success=digest(proc.stdout))
+        sys.stdout.buffer.write(proc.stdout)
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(run())
