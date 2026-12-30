@@ -2679,8 +2679,8 @@ fn agent_status_summary(
     if let Some(title) = &agent.ai_title {
         value["title"] = json!(crate::truncate_cell(title, 160));
     }
-    if let Some(notification) = &agent.last_notification {
-        value["attention"] = json!(crate::truncate_cell(notification, 160));
+    if let Some(attention) = crate::mcp_output::current_attention(agent) {
+        value["attention"] = json!(attention);
     }
     if let Some(context_used_pct) = agent.context_used_pct {
         value["context_used_pct"] = json!(context_used_pct);
@@ -6242,12 +6242,16 @@ async fn wait_for_change(client: &Client, args: &Value) -> Value {
     .await;
 
     let result = match outcome {
-        Ok(WaitOutcome::Observed(t)) => json_result(&json!({
-            "changed": true,
-            "from": t.from,
-            "to": t.to,
-            "agent": &*t.agent,
-        })),
+        Ok(WaitOutcome::Observed(t)) => {
+            let mut change = json!({
+                "changed": true,
+                "from": t.from,
+                "to": t.to,
+                "agent": &*t.agent,
+            });
+            add_idle_evidence(&mut change, &t.agent);
+            json_result(&change)
+        }
         Ok(WaitOutcome::Reconciled(v)) => v,
         Ok(WaitOutcome::Closed) => json_result(&json!({
             "changed": false,
@@ -6383,6 +6387,10 @@ fn add_idle_evidence(matched: &mut Value, agent: &Agent) {
         return;
     };
     let note = match agent.background {
+        // Its question comes first: work left running does not answer it.
+        _ if agent.awaiting_reply.is_some() => {
+            Some("The turn ended with a question; the agent waits for an answer.".to_owned())
+        }
         Some(left) if left.is_empty() => None,
         Some(left) => Some(format!(
             "The turn ended but the agent left work running ({}); it goes on by itself.",
@@ -6477,14 +6485,16 @@ async fn reconcile(
         }
         let previous = baseline.get(&p).copied();
         if previous != Some(agent.state) {
-            return Some(json_result(&json!({
+            let mut change = json!({
                 "changed": true,
                 "reconciled": true,
                 // `null` when the pane is newly observed (no baseline entry).
                 "from": previous,
                 "to": agent.state,
                 "agent": agent,
-            })));
+            });
+            add_idle_evidence(&mut change, &agent);
+            return Some(json_result(&change));
         }
     }
     None
@@ -11647,6 +11657,25 @@ mod tests {
         let silent = evidence(None);
         assert_eq!(silent["background"], "unknown");
         assert!(silent["note"].as_str().unwrap().contains("does not report"));
+        let mut asked = crate::tests::agent("s", Some("%1"), AgentState::Idle, "p");
+        asked.background = Some(tend::state::BackgroundWork {
+            agents: 2,
+            ..Default::default()
+        });
+        asked.awaiting_reply = Some(tend::state::AwaitingReply {
+            question: "Which one should I use?".into(),
+            since: asked.last_activity_at,
+        });
+        let mut matched = json!({});
+        add_idle_evidence(&mut matched, &asked);
+        assert_eq!(matched["background"]["agents"], 2);
+        assert!(matched["note"].as_str().unwrap().contains("question"));
+        // A prompt that was resolved is no longer attention, as on a Fleet row.
+        asked.last_notification = Some("approve?".into());
+        let summary = |agent: &Agent| agent_status_summary(agent, None, None, None, None, None);
+        assert!(summary(&asked).get("attention").is_none());
+        asked.state = AgentState::WaitingInput;
+        assert_eq!(summary(&asked)["attention"], "approve?");
         let mut working = json!({});
         let agent = crate::tests::agent("s", Some("%1"), AgentState::Working, "p");
         add_idle_evidence(&mut working, &agent);

@@ -178,11 +178,6 @@ pub struct CodexPaneScan {
     /// `tend reload` relaunches agents this way, so this is how a registry row
     /// finds its new pane before the agent's next hook.
     pub resume_bindings: Vec<ResumeBinding>,
-    /// The same for a `codex --no-daemon resume <id>` that is its pane's
-    /// outermost agent. Its hooks name their own pane, so this only stands in
-    /// for a session that has no row yet, never moves one: after `/new` or
-    /// `/resume` the command line still names the first session.
-    pub isolated_resumes: Vec<ResumeBinding>,
     /// Panes running an interactive Codex, resumed or fresh. A thread behind
     /// the shared app-server reports no pane, and the screen detector can
     /// claim the pane's placeholder row as `Unknown`, so this — not a registry
@@ -297,13 +292,11 @@ pub fn scan_codex_panes_with(panes: &[PaneInfo], source: &ProcessSource) -> Code
         .chain(outside.unnamed.iter().map(|(pid, _)| *pid))
         .filter_map(|pid| Some((pid, crate::agent_conversation::process_start(pid)?)))
         .collect();
-    let isolated_resumes = isolated_resumes(&scanned);
     CodexPaneScan {
         identities,
         complete,
         outside,
         starts,
-        isolated_resumes,
         resume_bindings: unique_resume_bindings(
             scanned
                 .into_iter()
@@ -582,33 +575,6 @@ fn unique_resume_bindings<'a>(
                 kind,
                 pane: panes.remove(0),
             })
-        })
-        .collect()
-}
-
-/// See [`CodexPaneScan::isolated_resumes`]. A session any other pane also
-/// resumes stays unnamed.
-fn isolated_resumes(scanned: &[(&PaneInfo, Vec<ProcessInfo>)]) -> Vec<ResumeBinding> {
-    let isolated: HashMap<PaneKey, &str> = scanned
-        .iter()
-        .filter(|(_, processes)| isolated_codex_host(processes))
-        .filter_map(|(pane, processes)| {
-            let outermost = processes
-                .iter()
-                .filter(|process| agent_kind(process).is_some())
-                .min_by_key(|process| (process.depth, process.pid))?;
-            Some((PaneKey::of(pane), codex_resume_id(outermost)?))
-        })
-        .collect();
-    if isolated.is_empty() {
-        return Vec::new();
-    }
-    unique_resume_bindings(scanned.iter().cloned())
-        .into_iter()
-        .filter(|binding| {
-            isolated
-                .get(&PaneKey::of(&binding.pane))
-                .is_some_and(|session| *session == binding.session_id)
         })
         .collect()
 }
@@ -1294,49 +1260,6 @@ mod tests {
         assert!(isolated_codex_host(std::slice::from_ref(&isolated)));
         let shared = proc(15, 10, 0, "codex", "codex --yolo");
         assert!(!isolated_codex_host(&[shared, isolated]));
-    }
-
-    #[test]
-    fn an_isolated_resume_is_named_only_by_its_panes_outermost_agent() {
-        let sid = "01a0f231-262f-77a3-9d42-b36d645fefcd";
-        let pane = |id: &str| -> PaneInfo {
-            serde_json::from_value(serde_json::json!({
-                "pane_id": id, "session":"tend", "window_index":"0", "pane_index":"0",
-                "tty":"", "current_command":"aas", "title":"", "pane_pid":10,
-                "socket":"default"
-            }))
-            .unwrap()
-        };
-        let (a, b) = (pane("%25"), pane("%26"));
-        let isolated = |depth| {
-            proc(
-                20,
-                10,
-                depth,
-                "codex",
-                &format!("codex --no-daemon -c tui.resume_cwd=\"session\" --yolo resume {sid}"),
-            )
-        };
-        let named = isolated_resumes(&[(&a, vec![isolated(1)])]);
-        assert_eq!(named.len(), 1);
-        assert_eq!(
-            (named[0].session_id.as_str(), named[0].pane.pane_id.as_str()),
-            (sid, "%25")
-        );
-        // Two panes on one session, in either way of running, name neither.
-        let shared = proc(30, 11, 1, "codex", &format!("codex resume {sid}"));
-        for other in [isolated(1), shared] {
-            assert!(
-                isolated_resumes(&[(&a, vec![isolated(1)]), (&b, vec![other])]).is_empty(),
-                "ambiguous"
-            );
-        }
-        // A Codex that another agent runs is not the pane's session, and a
-        // fresh one names no session.
-        let claude = proc(15, 10, 1, "claude", "claude");
-        assert!(isolated_resumes(&[(&a, vec![claude, isolated(2)])]).is_empty());
-        let fresh = proc(20, 10, 1, "codex", "codex --no-daemon --yolo");
-        assert!(isolated_resumes(&[(&a, vec![fresh])]).is_empty());
     }
 
     #[test]

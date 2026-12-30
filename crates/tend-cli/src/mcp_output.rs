@@ -72,7 +72,7 @@ fn timestamp(at: time::OffsetDateTime) -> Option<String> {
 /// `last_notification` outlives the wait that produced it: a resolved prompt
 /// leaves it set while the agent works or idles. Report it only while the
 /// current state still needs someone (the same states `needs_attention` counts).
-fn current_attention(agent: &tend::Agent) -> Option<String> {
+pub fn current_attention(agent: &tend::Agent) -> Option<String> {
     matches!(
         agent.state,
         tend::AgentState::WaitingInput | tend::AgentState::WaitingChoice | tend::AgentState::Error
