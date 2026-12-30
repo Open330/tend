@@ -1916,10 +1916,11 @@ impl Config {
     /// validation for those.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&text).map_err(|e| CoreError::ConfigParse {
+        let mut cfg: Self = toml::from_str(&text).map_err(|e| CoreError::ConfigParse {
             path: path.to_path_buf(),
             source: Box::new(e),
         })?;
+        cfg.watch.start = WatchStart::from_file(&text);
         cfg.validate().map_err(|source| CoreError::ConfigValidate {
             path: path.to_path_buf(),
             source,
@@ -2536,9 +2537,15 @@ pub struct WatchConfig {
     /// topology layout.
     #[serde(default)]
     pub collab_layout: WatchCollabLayout,
-    /// Which list `tend watch` opens on. Defaults to `topology`.
+    /// Which list `tend watch` opens on. Unset, watch opens on who waits for
+    /// you, or on the tree when `view` or `layout` is set; see [`Self::start`].
     #[serde(default)]
     pub screen: WatchScreen,
+    /// Whether the file chose what watch opens on. Not a key of its own:
+    /// [`Config::load`] reads it from which `[watch]` keys are present,
+    /// because the parsed values cannot tell a default from a choice.
+    #[serde(skip)]
+    pub start: WatchStart,
     /// Order of the Work board screen.
     #[serde(default)]
     pub board_sort: WatchBoardSort,
@@ -2677,6 +2684,8 @@ pub enum WatchLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchScreen {
+    /// Agents that wait for the person, and what they ask.
+    Waiting,
     /// Sessions, windows and panes — everything `layout` and `view` describe.
     #[default]
     Topology,
@@ -2686,6 +2695,38 @@ pub enum WatchScreen {
     /// executions scanned for them, so a Work with no live window still
     /// has a row.
     Board,
+}
+
+/// What decides the list `tend watch` opens on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WatchStart {
+    /// Nothing was chosen: open on who waits for the person.
+    #[default]
+    Waiting,
+    /// `[watch]` sets `screen`, `view` or `layout`: open on
+    /// [`WatchConfig::screen`].
+    Configured,
+}
+
+impl WatchStart {
+    fn from_file(text: &str) -> Self {
+        let chosen = toml::from_str::<toml::Table>(text)
+            .ok()
+            .and_then(|table| {
+                let watch = table.get("watch")?.as_table()?;
+                Some(
+                    ["screen", "view", "layout"]
+                        .iter()
+                        .any(|key| watch.contains_key(*key)),
+                )
+            })
+            .unwrap_or(false);
+        if chosen {
+            Self::Configured
+        } else {
+            Self::Waiting
+        }
+    }
 }
 
 /// Expansion policy for the selectable watch topology tree.
@@ -2826,6 +2867,7 @@ impl Default for WatchConfig {
             layout: WatchLayout::Tree,
             collab_layout: WatchCollabLayout::Table,
             screen: WatchScreen::Topology,
+            start: WatchStart::default(),
             board_sort: WatchBoardSort::Attention,
             board_since: None,
             tree_expansion: WatchTreeExpansion::Focus,
@@ -3325,6 +3367,24 @@ options = []
         )
         .unwrap();
         assert!(cfg.launch_options("codex", None).is_empty());
+    }
+
+    #[test]
+    fn watch_start_follows_the_keys_the_file_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (text, want) in [
+            ("", WatchStart::Waiting),
+            ("[watch]\nsort = [\"latest\"]\n", WatchStart::Waiting),
+            // The default value, written out, is still a choice.
+            ("[watch]\nview = \"window\"\n", WatchStart::Configured),
+            ("[watch]\nlayout = \"tree\"\n", WatchStart::Configured),
+            ("[watch]\nscreen = \"waiting\"\n", WatchStart::Configured),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(Config::load(&path).unwrap().watch.start, want, "{text}");
+        }
+        assert_eq!(Config::default().watch.start, WatchStart::Waiting);
     }
 
     #[test]

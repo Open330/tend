@@ -963,9 +963,23 @@ pub(crate) fn apply_outcome_to_app(app: &mut App, outcome: ActionOutcome) {
 /// without going through ratatui. Keep this in sync with the actual
 /// keybinding matrix in `handle_event` — the overlay is the user's
 /// canonical reference.
-pub(crate) fn help_overlay_text() -> Vec<&'static str> {
+/// The first screen has its own short text: its keys are few, and the others
+/// do nothing there.
+pub(crate) fn help_overlay_text(screen: tend::config::WatchScreen) -> Vec<&'static str> {
+    if screen == tend::config::WatchScreen::Waiting {
+        return vec![
+            "Who waits for you",
+            "  Enter           go to the agent and answer it there",
+            "  j k             move",
+            "  /               find an agent",
+            "  M               mailbox, where e answers an ask",
+            "  Tab             all panes, and back; ? there lists its keys",
+            "  q               quit",
+        ];
+    }
     vec![
-        "Filter & navigation",
+        "All panes: filter & navigation",
+        "  Tab             back to who waits for you",
         "  /               filter rows; any key types into it once armed",
         "  Backspace/C-W   edit filter / delete previous word",
         "  Ctrl-U / Esc    clear filter; Esc again backs out / quits",
@@ -974,9 +988,6 @@ pub(crate) fn help_overlay_text() -> Vec<&'static str> {
         "  gg/G · Home/End first / last selectable row",
         "  PgUp/PgDn       page; Ctrl-U/Ctrl-D half page",
         "  Enter          attach via active window/pane or exact pane",
-        // One line, not two: the overlay is sized to its line count and
-        // clipped by the terminal, so a row added here pushes the last
-        // binding off a short screen.
         "  C / n / w / R  shell window / agent pane / work up / rename the row",
         "  a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete",
         "",

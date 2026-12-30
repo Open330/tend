@@ -180,13 +180,76 @@ pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
     status_text(agent)
 }
 
-fn location(agent: &Agent, panes: &[tend::tmux::PaneInfo]) -> String {
+fn location(
+    agent: &Agent,
+    agents: &[Agent],
+    panes: &[tend::tmux::PaneInfo],
+    width: usize,
+) -> String {
     let kind = if agent.kind == AgentKind::Task {
         "task"
     } else {
         crate::watch::agent_kind_short(agent.kind)
     };
-    format!("{} · {kind}", pane_display(agent, panes))
+    let name = window_label(agent, agents, panes, kind, width)
+        .unwrap_or_else(|| pane_display(agent, panes));
+    format!("{name} · {kind}")
+}
+
+/// The window name the person gave the agent, as `tend watch` shows it, when
+/// neither another window nor another agent reads the same beside `kind`
+/// in `width` cells.
+fn window_label(
+    agent: &Agent,
+    agents: &[Agent],
+    panes: &[tend::tmux::PaneInfo],
+    kind: &str,
+    width: usize,
+) -> Option<String> {
+    let pane = crate::status_handlers::located_pane(agent, panes)?;
+    if !is_given_name(&pane.window_name, &pane.current_command) {
+        return None;
+    }
+    let clean = |name: &str| {
+        let name = crate::collaboration_output::sanitize_terminal(name)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        task_words(&name).unwrap_or(name)
+    };
+    let seen = |name: &str| truncate_cell(&format!("{} · {kind}", clean(name)), width);
+    let own = seen(&pane.window_name);
+    let shared = panes.iter().any(|other| {
+        seen(&other.window_name) == own
+            && (other.socket != pane.socket
+                || other.window_id != pane.window_id
+                || (other.pane_id != pane.pane_id
+                    && agents
+                        .iter()
+                        .any(|agent| agent.pane.as_deref() == Some(&other.pane_id))))
+    });
+    (!shared).then(|| clean(&pane.window_name))
+}
+
+/// The words of a window `tend new` named after its task:
+/// `TASK-FIX-THE-LOGIN-335B4DC1` reads `fix-the-login`.
+pub(crate) fn task_words(window: &str) -> Option<String> {
+    let (words, id) = window.strip_prefix("TASK-")?.rsplit_once('-')?;
+    let id = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (id && !words.is_empty()).then(|| words.to_lowercase())
+}
+
+/// tmux names a window after the program in it until someone renames it, and
+/// Claude Code's program is its version number (`2.1.0`): neither says which agent it is.
+pub(crate) fn is_given_name(window: &str, command: &str) -> bool {
+    let name = window.trim();
+    !name.is_empty()
+        && name != command
+        && !matches!(
+            name,
+            "zsh" | "bash" | "fish" | "sh" | "node" | "claude" | "codex" | "tmux"
+        )
+        && (!name.contains('.') || name.chars().any(|c| !c.is_ascii_digit() && c != '.'))
 }
 
 fn plural(count: usize) -> &'static str {
@@ -232,7 +295,10 @@ pub(crate) fn render_triage(
             waiting_since(agent)
         };
         vec![
-            Cell::new(truncate_cell(&location(agent, panes), name_width)),
+            Cell::new(truncate_cell(
+                &location(agent, agents, panes, name_width),
+                name_width,
+            )),
             status_state_cell(&state, agent.state, theme),
             theme.right_cell(truncate_cell(&relative_time(now, since), 7), TableTone::Dim),
             Cell::new(truncate_cell(&row_text(agent, raw), prompt_width)),
@@ -308,6 +374,18 @@ pub(crate) fn render_triage(
         });
     // A few waits fit under their groups: which window asks what is the point.
     let few = (1..=FEW_WAITS).contains(&(asks.len() + waiting.len()));
+    // When the rows below are all there is, one group's header repeats them.
+    let groups = groups.map(|groups| {
+        if !few || here != local_turn || decisions.expand_turn {
+            return groups;
+        }
+        let groups = groups.replace(crate::turn_batch::EXPAND_HINT, "");
+        if groups.lines().count() == 1 && !groups.contains(" urgent") {
+            String::new()
+        } else {
+            groups
+        }
+    });
     if here > 0 && (groups.is_none() || raw || few) {
         for filter in [TurnFilter::Questions, TurnFilter::Approvals] {
             let asks = asks
@@ -447,7 +525,15 @@ pub(crate) fn render_triage(
     } else {
         0
     };
-    push_footer(&mut out, &triage, idle_sessions, decisions, local_turn > 0);
+    let mut answer = String::new();
+    // `tend go` has nowhere to take you for an agent without a pane.
+    if waiting.iter().any(|agent| agent.pane.is_some()) {
+        answer.push_str("Answer: `tend go` takes you to the agent\n");
+    }
+    if !asks.is_empty() {
+        answer.push_str("Answer an ask: `tend watch`, then M (mailbox) and e\n");
+    }
+    push_footer(&mut out, &triage, idle_sessions, decisions, &answer);
     if decisions.unobserved > 0 {
         let n = decisions.unobserved;
         let _ = writeln!(
@@ -543,17 +629,20 @@ pub(crate) fn idle_session_label(count: usize) -> String {
     format!("{count} more session{} idle > 1 day", plural(count))
 }
 
-/// The lines under the table: the idle fold, FYIs, how to answer, and any
+/// The lines under the table: how to answer, the idle fold, FYIs, and any
 /// source that could not be read.
 fn push_footer(
     out: &mut String,
     triage: &Triage<'_>,
     idle_sessions: usize,
     decisions: &Decisions,
-    your_turn: bool,
+    answer: &str,
 ) {
+    out.push_str(answer);
     let idle = triage.idle_today + triage.earlier;
-    if idle > 0 {
+    if idle > 0 && triage.earlier == 0 {
+        let _ = writeln!(out, "Idle ({idle}) — `tend status --all` lists every agent");
+    } else if idle > 0 {
         let hint = if idle_sessions == 0 {
             " — `tend status --all` lists every agent"
         } else {
@@ -581,9 +670,6 @@ fn push_footer(
             decisions.fyi,
             plural(decisions.fyi)
         );
-    }
-    if your_turn {
-        out.push_str("Answer: `tend go` jumps to the agent; `tend watch` (key e) answers an ask\n");
     }
     for source in &decisions.unavailable {
         let _ = writeln!(out, "unavailable: {source}");
@@ -924,7 +1010,8 @@ mod tests {
             render_triage(&agents, &[], &decisions, now, CliTheme::plain(), 120, false)
         };
         let few = render(FEW_WAITS);
-        assert!(few.contains("shop · local (5)"), "{few}");
+        assert!(!few.contains("shop · local"), "the rows say it all: {few}");
+        assert!(!few.contains("--expand-turn"), "{few}");
         assert!(few.contains("? Which database 0?"), "{few}");
         assert!(few.contains("? Which database 4?"), "{few}");
         let mut hooked = agent("h", AgentState::WaitingInput, Duration::minutes(4), "go");
@@ -933,6 +1020,96 @@ mod tests {
         let many = render(FEW_WAITS + 1);
         assert!(many.contains("shop · local (6)"), "{many}");
         assert!(!many.contains("Which database"), "{many}");
+    }
+
+    /// The row goes by the name the person gave the window; a name tmux made
+    /// up, or one that two windows share, says where the pane is instead.
+    #[test]
+    fn a_row_goes_by_its_window_name_when_that_names_one_agent() {
+        let mut waiting = agent("a", AgentState::WaitingInput, Duration::minutes(4), "go");
+        waiting.pane = Some("%1".into());
+        let mut pane = crate::tests::pane("%1", "work");
+        pane.window_id = "@1".into();
+        let at = |name: &str, others: &[tend::tmux::PaneInfo], agents: &[Agent]| {
+            let mut pane = pane.clone();
+            pane.window_name = name.into();
+            let mut panes = vec![pane];
+            panes.extend_from_slice(others);
+            location(&waiting, agents, &panes, 30)
+        };
+        assert_eq!(at("api", &[], &[]), "api · claude");
+        for made_up in ["", "claude", "zsh", "2.1.358"] {
+            assert_eq!(at(made_up, &[], &[]), "work:12.3 · claude", "{made_up}");
+        }
+        let mut beside = crate::tests::pane("%2", "work");
+        beside.window_id = "@1".into();
+        beside.window_name = "api".into();
+        assert_eq!(at("api", &[beside.clone()], &[]), "api · claude", "a shell");
+        let mut second = waiting.clone();
+        second.pane = Some("%2".into());
+        assert_eq!(
+            at("api", &[beside.clone()], &[second]),
+            "work:12.3 · claude"
+        );
+        beside.window_id = "@2".into();
+        assert_eq!(at("api", &[beside.clone()], &[]), "work:12.3 · claude");
+        assert_eq!(
+            at("TASK-FIX-THE-LOGIN-335B4DC1", &[], &[]),
+            "fix-the-login · claude"
+        );
+        for own in ["TASK-12", "TASK-FIX-LOGIN", "TASK-335B4DC1"] {
+            assert_eq!(at(own, &[], &[]), format!("{own} · claude"));
+        }
+        // A number is a name too; names that read the same are not told apart.
+        assert_eq!(at("101", &[], &[]), "101 · claude");
+        beside.window_name = "pay  api".into();
+        assert_eq!(at("pay api", &[beside.clone()], &[]), "work:12.3 · claude");
+        beside.window_name = format!("{}-b", "long".repeat(8));
+        let long = format!("{}-a", "long".repeat(8));
+        assert_eq!(at(&long, &[beside.clone()], &[]), "work:12.3 · claude");
+        // Alike only once the agent's kind is beside them.
+        beside.window_name = format!("{}x", "n".repeat(27));
+        assert_eq!(at(&"n".repeat(27), &[beside], &[]), "work:12.3 · claude");
+    }
+
+    /// The scan keeps a server's short name, which another can carry.
+    #[test]
+    fn a_window_of_a_same_named_server_names_no_agent() {
+        let mut waiting = agent("a", AgentState::WaitingInput, Duration::minutes(4), "go");
+        waiting.tmux_socket = Some("/a/tend".into());
+        let mut pane = crate::tests::pane("%1", "work");
+        pane.window_name = "api".into();
+        pane.socket = Some("/b/tend".into());
+        // Nor do its session and pane numbers.
+        assert_eq!(location(&waiting, &[], &[pane.clone()], 30), "%1 · claude");
+        pane.socket = Some("/a/tend".into());
+        assert_eq!(location(&waiting, &[], &[pane], 30), "api · claude");
+    }
+
+    /// Who to answer first, then what else there is; each hint only when it
+    /// applies.
+    #[test]
+    fn the_footer_says_how_to_answer_what_is_there() {
+        let now = OffsetDateTime::now_utc();
+        let render = |agents: &[Agent]| {
+            let decisions = Decisions::default();
+            render_triage(agents, &[], &decisions, now, CliTheme::plain(), 120, false)
+        };
+        let waiting = agent("w", AgentState::WaitingInput, Duration::minutes(4), "go");
+        let idle = agent("i", AgentState::Idle, Duration::minutes(4), "go");
+        let out = render(&[waiting, idle.clone()]);
+        assert!(
+            out.ends_with(
+                "Answer: `tend go` takes you to the agent\n\
+                 Idle (1) — `tend status --all` lists every agent"
+            ),
+            "{out}"
+        );
+        assert!(!render(&[idle]).contains("Answer:"));
+        // `tend go` cannot reach an agent without a pane.
+        let mut paneless = agent("p", AgentState::WaitingInput, Duration::minutes(4), "go");
+        paneless.pane = None;
+        assert!(!render(&[paneless]).contains("tend go"));
     }
 
     #[test]

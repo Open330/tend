@@ -1,6 +1,6 @@
 use super::{
     ask_composer_starts_new_conversation, is_session_target, preview_position,
-    selected_tree_target_from, watch_theme, App, CollaborationComposeTarget,
+    render_waiting_footer, selected_tree_target_from, watch_theme, App, CollaborationComposeTarget,
     CollaborationMailboxTab, Color, Frame, HintLevel, Line, MailboxHistoryScope, Modifier,
     Paragraph, PreviewContent, PreviewMode, PreviewState, Rect, Span, Style, TopologyNodeKey,
     TopologyNodeRef, TreeTarget, WatchScreen, WatchThemeSpec, WindowNode,
@@ -305,6 +305,10 @@ fn render_contextual_footer(f: &mut Frame, area: Rect, app: &App, theme: WatchTh
     // Last, so every overlay above still owns the footer while it is open.
     // The default strip advertises tree navigation and a preview, none of
     // which this screen has — a request has no children and no pane output.
+    if app.watch_cfg.screen == WatchScreen::Waiting {
+        render_waiting_footer(f, area, app, theme);
+        return true;
+    }
     if matches!(app.watch_cfg.screen, WatchScreen::Collab) {
         f.render_widget(
             Paragraph::new(Line::from(vec![

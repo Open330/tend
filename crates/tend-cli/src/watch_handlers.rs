@@ -1,9 +1,11 @@
 use super::{
     agent_move, all_panes, attend, dashboard_cmd, discovery, fleet_watch, jump_to_pane,
-    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane, jump_to_topology_pane_logged,
-    onboarding, paths, watch, Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig,
-    WatchLayoutArg, WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
+    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane_logged, onboarding, paths, watch,
+    Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig, WatchLayoutArg,
+    WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
 };
+use std::path::Path;
+use tend::config::{WatchScreen, WatchStart};
 
 /// Jump to (or list) the agent that needs you. `attend::run` picks the
 /// pane and endpoint — reusing the same selection that drives `--list` — and we perform
@@ -27,21 +29,40 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
             jump_to_pane_cmux(&backend, &target.pane);
         }
         GoRoute::Tmux => {
-            let caller = std::env::var("TMUX").ok();
-            let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
-            match tmux_go(
-                &target,
-                caller_server,
-                &tend::tmux::scanner::enumerate_sockets(),
-                tend::tmux::resolve_pane_at,
-            ) {
-                TmuxGo::Exact(key) => jump_to_topology_pane(&key),
-                TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
-                TmuxGo::Refused(why) => anyhow::bail!(why),
-                TmuxGo::Bare => jump_to_pane(&target.pane),
-            }
+            go_tmux(&target, None).await?;
         }
         GoRoute::Native => jump_to_pane(&target.pane),
+    }
+    Ok(())
+}
+
+fn tmux_route(target: &attend::Target) -> TmuxGo {
+    let caller = std::env::var("TMUX").ok();
+    let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
+    tmux_go(
+        target,
+        caller_server,
+        &tend::tmux::scanner::enumerate_sockets(),
+        tend::tmux::resolve_pane_at,
+    )
+}
+
+/// Why this terminal cannot be taken to a tmux pane, and what to do instead.
+pub(crate) fn go_blocked(target: &attend::Target) -> Option<String> {
+    match tmux_route(target) {
+        TmuxGo::Elsewhere { pane, server } => Some(handoff(&pane, &server)),
+        TmuxGo::Refused(why) => Some(why),
+        TmuxGo::Exact(_) | TmuxGo::Bare => None,
+    }
+}
+
+/// Take the person to a tmux pane, on the server it was recorded on.
+async fn go_tmux(target: &attend::Target, activity_path: Option<&Path>) -> Result<()> {
+    match tmux_route(target) {
+        TmuxGo::Exact(key) => jump_to_topology_pane_logged(&key, activity_path).await,
+        TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
+        TmuxGo::Refused(why) => anyhow::bail!(why),
+        TmuxGo::Bare => jump_to_pane_logged(&target.pane, activity_path).await,
     }
     Ok(())
 }
@@ -100,29 +121,9 @@ fn tmux_go(
     let Some(recorded) = target.endpoint.as_deref().map(str::trim) else {
         return TmuxGo::Bare;
     };
-    let server = if recorded.contains('/') {
-        std::path::PathBuf::from(recorded)
-    } else {
-        let named: Vec<_> = sockets
-            .iter()
-            .filter(|socket| socket.file_name().and_then(|name| name.to_str()) == Some(recorded))
-            .collect();
-        match named.as_slice() {
-            [one] => (*one).clone(),
-            [] => {
-                return TmuxGo::Refused(format!(
-                    "pane {} was on tmux server {recorded}, which is not running; not jumping by its id alone",
-                    target.pane
-                ))
-            }
-            _ => {
-                return TmuxGo::Refused(format!(
-                    "{} tmux servers are named {recorded}; not guessing which holds pane {}",
-                    named.len(),
-                    target.pane
-                ))
-            }
-        }
+    let server = match pin(&target.pane, recorded, sockets) {
+        Ok(server) => server,
+        Err(why) => return TmuxGo::Refused(why),
     };
     let Some(pane) = resolve(&server, &target.pane) else {
         return TmuxGo::Refused(format!(
@@ -151,6 +152,44 @@ fn tmux_go(
         pane_id: pane.pane_id.clone(),
     };
     TmuxGo::Exact(key)
+}
+
+/// The one server `target` was recorded on, or why it cannot be told.
+pub(crate) fn pin_server(
+    target: &attend::Target,
+    sockets: &[std::path::PathBuf],
+) -> std::result::Result<std::path::PathBuf, String> {
+    pin(
+        &target.pane,
+        target.endpoint.as_deref().unwrap_or_default().trim(),
+        sockets,
+    )
+}
+
+/// A recorded path as it is; a short name only when exactly one live socket
+/// has it.
+fn pin(
+    pane: &str,
+    recorded: &str,
+    sockets: &[std::path::PathBuf],
+) -> std::result::Result<std::path::PathBuf, String> {
+    if recorded.contains('/') {
+        return Ok(std::path::PathBuf::from(recorded));
+    }
+    let named: Vec<_> = sockets
+        .iter()
+        .filter(|socket| socket.file_name().and_then(|name| name.to_str()) == Some(recorded))
+        .collect();
+    match named.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "pane {pane} was on tmux server {recorded}, which is not running; not jumping by its id alone"
+        )),
+        _ => Err(format!(
+            "{} tmux servers are named {recorded}; not guessing which holds pane {pane}",
+            named.len()
+        )),
+    }
 }
 
 /// Whether two socket paths name one file: compared resolved when both
@@ -246,12 +285,33 @@ pub(super) async fn cmd_sync(client: &Client) -> Result<()> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WatchInvocation {
     pub(crate) include_paneless: bool,
+    /// `--all` or `--fold-earlier`: about the tree, so it opens the tree.
+    pub(crate) folds_tree: bool,
     pub(crate) view: Option<WatchViewArg>,
     pub(crate) layout: Option<WatchLayoutArg>,
     pub(crate) screen: Option<WatchScreenArg>,
     pub(crate) sort: Option<WatchSortArg>,
     pub(crate) theme: Option<ThemeArg>,
     pub(crate) caller_pane: Option<String>,
+}
+
+/// The list this run opens on. `--screen` wins. Otherwise who waits for you,
+/// unless the config file or a flag shaped the tree: then the tree, which is
+/// what was asked for.
+fn start_screen(cfg: &WatchConfig, invocation: &WatchInvocation) -> WatchScreen {
+    if let Some(screen) = invocation.screen {
+        return screen.into();
+    }
+    let shapes_tree = invocation.view.is_some()
+        || invocation.layout.is_some()
+        || invocation.sort.is_some()
+        || invocation.include_paneless
+        || invocation.folds_tree;
+    match (shapes_tree, cfg.start) {
+        (true, _) => WatchScreen::Topology,
+        (false, WatchStart::Configured) => cfg.screen,
+        (false, WatchStart::Waiting) => WatchScreen::Waiting,
+    }
 }
 
 pub(crate) async fn cmd_fleet_watch(
@@ -305,11 +365,13 @@ pub(crate) async fn cmd_watch(
     config_path: Option<PathBuf>,
     invocation: WatchInvocation,
 ) -> Result<()> {
+    let screen = start_screen(&cfg.watch, &invocation);
     let WatchInvocation {
         include_paneless,
+        folds_tree: _,
         view,
         layout,
-        screen,
+        screen: _,
         sort,
         theme,
         caller_pane,
@@ -323,13 +385,11 @@ pub(crate) async fn cmd_watch(
     // invocation without touching the user's ~/.config/tend/config.toml.
     let mut watch_cfg = WatchConfig {
         hide_paneless: cfg.watch.hide_paneless && !include_paneless,
+        screen,
         ..cfg.watch
     };
     if let Some(view) = view {
         watch_cfg.view = view.into();
-    }
-    if let Some(screen) = screen {
-        watch_cfg.screen = screen.into();
     }
     if let Some(layout) = layout {
         watch_cfg.layout = layout.into();
@@ -387,6 +447,9 @@ pub(crate) async fn cmd_watch(
             watch::WatchOpenTarget::TopologyPane(key) => {
                 jump_to_topology_pane_logged(&key, activity_path.as_deref()).await;
             }
+            watch::WatchOpenTarget::Go(target) => {
+                go_tmux(&target, activity_path.as_deref()).await?;
+            }
             watch::WatchOpenTarget::LegacyPane(pane_id) => {
                 jump_to_pane_logged(&pane_id, activity_path.as_deref()).await;
             }
@@ -411,6 +474,7 @@ pub(super) async fn cmd_dashboard(
         config_path,
         WatchInvocation {
             include_paneless: args.include_paneless(),
+            folds_tree: false,
             view: None,
             layout: None,
             screen: Some(WatchScreenArg::Board),
@@ -425,7 +489,64 @@ pub(super) async fn cmd_dashboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn watch_opens_on_who_waits_unless_the_tree_was_asked_for() {
+        let plain = WatchInvocation::default();
+        let cfg = WatchConfig::default();
+        assert_eq!(start_screen(&cfg, &plain), WatchScreen::Waiting);
+
+        // `[watch] view`/`layout` in the file, then each `screen` value.
+        let chosen = |screen| WatchConfig {
+            start: WatchStart::Configured,
+            screen,
+            ..WatchConfig::default()
+        };
+        for screen in [
+            WatchScreen::Topology,
+            WatchScreen::Collab,
+            WatchScreen::Board,
+            WatchScreen::Waiting,
+        ] {
+            assert_eq!(start_screen(&chosen(screen), &plain), screen);
+        }
+
+        for tree in [
+            WatchInvocation {
+                view: Some(WatchViewArg::Pane),
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                layout: Some(WatchLayoutArg::Work),
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                include_paneless: true,
+                ..WatchInvocation::default()
+            },
+            WatchInvocation {
+                folds_tree: true,
+                ..WatchInvocation::default()
+            },
+        ] {
+            assert_eq!(start_screen(&cfg, &tree), WatchScreen::Topology);
+            for screen in [
+                WatchScreen::Waiting,
+                WatchScreen::Board,
+                WatchScreen::Collab,
+            ] {
+                assert_eq!(start_screen(&chosen(screen), &tree), WatchScreen::Topology);
+            }
+        }
+        let flag = WatchInvocation {
+            screen: Some(WatchScreenArg::Waiting),
+            ..WatchInvocation::default()
+        };
+        assert_eq!(
+            start_screen(&chosen(WatchScreen::Topology), &flag),
+            WatchScreen::Waiting
+        );
+    }
 
     fn pane(id: &str, session_id: &str) -> tend::tmux::PaneInfo {
         tend::tmux::PaneInfo {

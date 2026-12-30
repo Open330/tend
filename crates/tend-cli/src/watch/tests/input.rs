@@ -540,7 +540,7 @@ fn help_overlay_lists_every_binding() {
     // Snapshot test: the help overlay is the user's canonical
     // reference, so any drift between the keybinding matrix and
     // the help text should land here loud and clear.
-    let body = help_overlay_text().join("\n");
+    let body = help_overlay_text(tend::config::WatchScreen::Topology).join("\n");
     assert!(body.contains("/               filter rows"));
     assert!(body.contains("gg/G · Home/End first / last selectable row"));
     assert!(body.contains("↑/↓ · j/k       move siblings in focus mode; visible nodes otherwise"));
@@ -555,8 +555,8 @@ fn help_overlay_lists_every_binding() {
         .contains("a/A · Ctrl-E/n ask / conversations · new mode/draft · Enter read · d/D delete"));
     assert!(body.contains("C / n / w / R  shell window / agent pane / work up / rename the row"));
     // The exit keys deliberately live in the overlay's border rather
-    // than the matrix — the body is clipped by terminal height, and
-    // "how to leave" must not be the row that falls off.
+    // than the matrix — the body scrolls, and "how to leave" must not be
+    // the row that is out of view.
     assert!(!body.contains("q/Ctrl-C quits"));
 }
 
@@ -1331,11 +1331,9 @@ fn confirm_popup_renders_without_panic_and_includes_message() {
 
 #[test]
 fn help_popup_renders_without_panic_and_includes_keybindings() {
-    // Terminal sized generously so the 60 × 90 % help popup has
-    // room for the full keybinding matrix; smaller terminals
-    // would clip the bottom sections and the test would fail
-    // for cosmetic rather than logical reasons.
-    let backend = TestBackend::new(140, 40);
+    // Tall enough for the whole keybinding matrix at once; a shorter
+    // terminal scrolls it (see the waiting tests).
+    let backend = TestBackend::new(140, 80);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut app = app_with_paneless_and_pane();
     app.help_open = true;
@@ -1348,7 +1346,7 @@ fn help_popup_renders_without_panic_and_includes_keybindings() {
         .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(
-        dump.contains("Filter & navigation"),
+        dump.contains("filter & navigation"),
         "missing filter help: {dump:?}"
     );
     assert!(

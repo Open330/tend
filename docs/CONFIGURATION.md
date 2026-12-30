@@ -690,6 +690,10 @@ survives both closing the composer and restarting watch.
 `collab_layout` controls only the collaboration-history screen; it is
 independent from the topology `layout` and can be toggled with `v`.
 
+Setting `view`, `layout` or `screen` here makes `tend watch` open that instead of
+who waits for you. Leave all three out, or set `screen = "waiting"`, to open on
+who waits.
+
 See [WATCH.md](WATCH.md) for TUI behavior, columns, sort, and keybindings.
 
 ## UI

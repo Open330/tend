@@ -170,7 +170,7 @@ fleet are all still there for when you want them; see
 | `tend status-line` | One-line tmux `status-right` summary for the active pane. |
 | `tend peek` | `prefix + q` overlay: each pane's live screen dimmed under a box with its handle (`@claude`) and tmux pane id, its agent's state, summary, and latest prompt/response; a separate Links panel below shows roles, primary/worker purpose and request/reply state, with full pane IDs and connecting arrows following the real pane layout — including how long ago you last prompted it and which pane was prompted most recently; press a digit to jump, or `|` for a scrollable reader (`Tab` toggles terminal history). |
 | `tend sidebar show` | Persistent left/right agent explorer, with matching pane colors and sidebar-aware focus zoom. [Usage](docs/SIDEBAR.md). |
-| `tend watch` | Main TUI for agents, prompts, live previews, hierarchy-aware mailbox history, and table/sequence collaboration. |
+| `tend watch` | Main TUI. Opens on who waits for you and what they ask; `Tab` shows every session, window and pane with previews, prompts and the mailbox. |
 | `tend dashboard` | `tend watch` on its Work board: Works first, `P` prompts and `A` interrupts every live agent of the selected Work. |
 | `tend attend` | Jump to the agent blocked on input/choice/error longest. |
 | `tend stats` / `tend stats report` | Local analytics for prompt history, agent state duration, tmux foreground time, and human thinking time. |
@@ -576,7 +576,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend review waiting ID --recheck RFC3339 [--note TEXT]` | Record work happening outside Tend. The asker sees the update. The re-check is the earliest of the chosen date, 30 days from now, and the decision deadline. The question also returns when the asker updates it or with `tend review waiting ID --clear`. |
 | `tend your-turn [--filter questions\|approvals\|results]` | Show the decision queue or one category. `tend review queue` also opens this queue. |
 | `tend messages list --mailbox sent` | See sent commands and their replies. `tend msg` is also available. |
-| `tend watch [--view session\|window\|pane] [--fold-earlier]` | Live workspace → work → agent TUI picker/dashboard. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
+| `tend watch [--view session\|window\|pane] [--fold-earlier]` | Who waits for you first; `Tab`, or one of these options, opens the live workspace → work → agent tree. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
 | `tend dashboard [--since today]` | The watch Work board: per-agent and Work-wide prompt/interrupt, messages and mailbox as an agent, collaboration counts, and an ACT/WACT summary. |
 | `tend attend [--cycle] [--list]` | Focus or list agents needing attention. |
 | `tend status-line [--pane %N]` | tmux status-line output. |

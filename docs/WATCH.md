@@ -18,11 +18,34 @@ tend watch --include-paneless
 tend watch --fold-earlier
 ```
 
-The default `view = "window"` groups tmux panes by window and labels each
-parent as `workspace › work`. This is an execution topology view: a session binds a
-Workspace, a window binds the current Run, and each child pane binds an agent
-session. `view = "pane"` shows one row per pane. Durable Work and external issue
-state belong to `tend dashboard`, not this topology tree.
+`tend watch` opens on who waits for you: one row per agent with its name, how
+long it has waited and what it asks, in the order `tend go` uses. Below the list
+is the selected agent's screen, live and read-only.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Go to the agent and answer it there. |
+| `j` / `k`, `↑` / `↓` | Move. |
+| `Tab` | Every session, window and pane as a tree; `Tab` again comes back. |
+| `/` | Find an agent in the tree. |
+| `M` | Open the mailbox. |
+| `?` / `q` | Help / quit. |
+
+Number keys do not answer from here. The line under the list counts working and
+idle agents, and waits that have no pane (`Tab`, then `P` shows those).
+
+`tend watch` opens the tree instead when you pass `--view`, `--layout`,
+`--sort`, `--include-paneless`, `--all` or `--fold-earlier`, or when your config
+sets `[watch] view`, `layout` or `screen`. `--screen waiting` or
+`[watch] screen = "waiting"` keeps the first screen even with a `view` or
+`layout` in the config.
+
+The rest of this page describes the tree. Its default `view = "window"` groups
+tmux panes by window and labels each parent as `workspace › work`. This is an
+execution topology view: a session binds a Workspace, a window binds the current
+Run, and each child pane binds an agent session. `view = "pane"` shows one row
+per pane. Durable Work and external issue state belong to `tend dashboard`, not
+this topology tree.
 
 The default tree is an accordion: selecting a session reveals its windows and
 folds the previously selected session. In pane view, selecting a window also
@@ -53,6 +76,8 @@ deepest visible row carries the state. Collapsed parents and nodes with multiple
 children keep their aggregate state markers.
 
 ## Common Keys
+
+These are the keys of the tree. `Tab` goes back to who waits for you.
 
 | Key | Action |
 | --- | --- |
@@ -266,9 +291,10 @@ since a flat table shows no ancestry to move within.
 
 ## Screens
 
-`tend watch` shows one of three lists, chosen with `Alt-1` / `Alt-2` /
-`Alt-3`, the `screen topology|collab|board` palette command, `--screen`, or
-`[watch] screen`.
+`tend watch` shows one of four lists. `waiting` is the first screen, described
+under [Open](#open); `Tab` switches between it and the tree. `Alt-1` / `Alt-2` /
+`Alt-3` choose the other three. The `screen waiting|topology|collab|board`
+palette command, `--screen` and `[watch] screen` choose any of them.
 
 `topology` is the session → window → pane tree, and everything `view` and
 `layout` describe applies to it. `collab` lists collaboration *requests*

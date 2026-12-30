@@ -147,12 +147,11 @@ pub(super) async fn run(
             "Started"
         };
         // The full name: `tend work pr` and `tend work cleanup` take it.
-        println!(
-            "{verb} task {} in {place} (pane {pane})",
-            task.identity.key()
-        );
+        println!("{verb} in pane {pane}");
+        println!("  task  {}", task.identity.key());
+        println!("  in    {place}");
         if task.needs_you {
-            println!("The agent is waiting for you in pane {pane}.");
+            println!("The agent is waiting for you.");
             if task.pane.is_some() {
                 crate::start::go_to_waiting_pane(pane);
             }
@@ -176,8 +175,7 @@ fn checkout_choice(args: &Args, selected: &std::path::Path) -> CheckoutChoice {
     match task_start::default_checkout(selected) {
         Ok(task_start::DefaultCheckout::Worktree { base }) => {
             eprintln!(
-                "tend: {base} is the default branch, so the task runs in a separate worktree on a branch of its own. \
-                 Pass --here to run in this checkout."
+                "tend: on {base}, so the task gets a worktree of its own (--here: this folder)"
             );
             CheckoutChoice::Worktree
         }
@@ -211,13 +209,6 @@ async fn ensure_hooks(
     // Claude takes the hooks for this session alone (`carries_hooks`):
     // nothing of the person's is edited, so there is nothing to ask.
     if crate::agent_launch::carries_hooks(program, &config.launch_options(program.label(), None)) {
-        if !args.json {
-            eprintln!(
-                "tend: your {} settings stay as they are; this task reports to Tend by itself. \
-                 For the ones you start yourself: `tend init`.",
-                program.label()
-            );
-        }
         return Ok(true);
     }
     if args.json || !crate::start::interactive() {

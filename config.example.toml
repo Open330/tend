@@ -313,9 +313,12 @@
 # Collaboration history has its own presentation axis, independent of the
 # topology layout above. `v` toggles it at runtime.
 # collab_layout = "table" # table (newest-first) | sequence (chronological)
-# Which list watch opens on. `topology` is everything view/layout describe;
+# Which list watch opens on. Unset, it is `waiting`: who waits for you and what
+# they ask (Tab shows the tree). Setting view or layout opens the tree instead,
+# unless screen says otherwise. `topology` is everything view/layout describe;
 # `collab` lists collaboration requests across every room the daemon holds.
-# screen = "topology" # (default)
+# screen = "waiting"
+# screen = "topology"
 # screen = "collab"
 # How tree children open:
 #   focus  — selected session reveals windows; selected window reveals panes
