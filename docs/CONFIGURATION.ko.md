@@ -487,6 +487,10 @@ template = "{last_response || last_prompt || last_notification}"
 `collab_layout`은 collaboration-history 화면만 제어하며 topology `layout`과
 독립적입니다. 실행 중에는 `v`로 전환할 수 있습니다.
 
+여기에 `view`, `layout`, `screen` 중 하나를 적으면 `tend watch`는 나를 기다리는
+agent 대신 그 화면을 엽니다. 셋 다 빼거나 `screen = "waiting"`으로 두면 기다리는
+agent가 먼저 나옵니다.
+
 TUI 동작, column, sort, keybinding은 [WATCH.ko.md](WATCH.ko.md)에 있습니다.
 
 ## UI

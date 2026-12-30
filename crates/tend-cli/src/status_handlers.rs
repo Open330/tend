@@ -825,6 +825,26 @@ pub(crate) fn state_style(state: AgentState) -> Style {
     }
 }
 
+/// The listed pane `a` runs in. Pane ids repeat across servers; when the row
+/// names its server, only that server's pane is this one. A listing names a
+/// tmux server by its last path part, which two servers can share.
+pub(crate) fn located_pane<'a>(
+    a: &Agent,
+    panes: &'a [tend::tmux::PaneInfo],
+) -> Option<&'a tend::tmux::PaneInfo> {
+    let raw = a.pane.as_deref()?;
+    panes.iter().find(|p| {
+        p.pane_id == raw
+            && match (a.tmux_socket.as_deref(), p.socket.as_deref()) {
+                (Some(agent), Some(pane)) => {
+                    tend::backend::pane_endpoints_match(Some(raw), agent, pane)
+                        && (!raw.starts_with('%') || tend::tmux::same_socket(pane, agent))
+                }
+                _ => true,
+            }
+    })
+}
+
 /// Pretty-print `Agent.pane` as `session:window.pane` by lookup against
 /// a pre-fetched pane list, or fall back to the raw pane id (or `-` if
 /// unknown).
@@ -843,18 +863,7 @@ pub(crate) fn pane_display(a: &Agent, panes: &[tend::tmux::PaneInfo]) -> String 
         }
         return "-".to_string();
     };
-    // Pane ids repeat across servers; when the row names its server, only
-    // that server's pane is this one.
-    let located = panes.iter().find(|p| {
-        p.pane_id == raw
-            && match (a.tmux_socket.as_deref(), p.socket.as_deref()) {
-                (Some(agent), Some(pane)) => {
-                    tend::backend::pane_endpoints_match(Some(raw), agent, pane)
-                }
-                _ => true,
-            }
-    });
-    match (located, a.tmux_session.as_deref()) {
+    match (located_pane(a, panes), a.tmux_session.as_deref()) {
         (Some(p), _) => format!("{}:{}.{}", p.session, p.window_index, p.pane_index),
         // No live listing (host unreachable from this shell): the session
         // the daemon recorded still says where the agent is.

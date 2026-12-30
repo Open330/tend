@@ -292,6 +292,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
                     selector,
                     WatchInvocation {
                         include_paneless,
+                        folds_tree: all || fold_earlier,
                         view,
                         layout,
                         screen,
@@ -318,6 +319,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
                 config_path.clone(),
                 WatchInvocation {
                     include_paneless,
+                    folds_tree: all || fold_earlier,
                     view,
                     layout,
                     screen,

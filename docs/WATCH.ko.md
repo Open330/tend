@@ -18,7 +18,28 @@ tend watch --include-paneless
 tend watch --fold-earlier
 ```
 
-기본값 `view = "window"`는 tmux window 기준으로 묶고 parent를 `workspace › work`로
+`tend watch`는 나를 기다리는 agent부터 보여 줍니다. 한 행에 이름, 기다린 시간,
+질문이 나오고 순서는 `tend go`와 같습니다. 목록 아래에는 선택한 agent의 화면이
+실시간으로 보이며, 여기서는 읽기만 합니다.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | 그 agent로 가서 답합니다. |
+| `j` / `k`, `↑` / `↓` | 이동. |
+| `Tab` | 모든 session·window·pane 트리. 다시 누르면 돌아옵니다. |
+| `/` | 트리에서 agent 찾기. |
+| `M` | mailbox 열기. |
+| `?` / `q` | 도움말 / 종료. |
+
+이 화면에서 숫자 키로 답할 수는 없습니다. 목록 아래 줄에는 작업 중인 agent와 쉬는
+agent의 수, pane 없이 기다리는 수가 나옵니다(`Tab`, `P` 순서로 누르면 보입니다).
+
+`--view`, `--layout`, `--sort`, `--include-paneless`, `--all`, `--fold-earlier`를
+쓰거나 설정에 `[watch] view`, `layout`, `screen`이 있으면 트리(또는 설정한 화면)가
+열립니다. 설정에 `view`나 `layout`이 있어도 `--screen waiting`이나
+`[watch] screen = "waiting"`을 쓰면 첫 화면이 열립니다.
+
+아래부터는 트리 설명입니다. 기본값 `view = "window"`는 tmux window 기준으로 묶고 parent를 `workspace › work`로
 표시하는 실행 topology view입니다. session은 Workspace를, window는 현재 Run을,
 child pane은 agent session을 바인딩합니다. `view = "pane"`은 pane별로 한 줄씩
 보여줍니다. 지속되는 Work와 외부 이슈 상태는 이 tree가 아니라 `tend dashboard`가
@@ -32,6 +53,8 @@ pane 보기에서 실제 window가 하나뿐인 session은 `session › window` 
 window였던 것처럼 보이지 않도록 전체 session → window → pane ancestry를 표시합니다.
 
 ## 주요 키
+
+트리에서 쓰는 키입니다. `Tab`을 누르면 나를 기다리는 agent 화면으로 돌아갑니다.
 
 | Key | Action |
 | --- | --- |
@@ -200,9 +223,10 @@ pane들은 alias 상태로 요약되기 때문입니다. 이동은 트리의 형
 
 ## 화면(Screen)
 
-`tend watch`는 세 가지 목록 중 하나를 보여주며 `Alt-1` / `Alt-2` / `Alt-3`,
-팔레트의 `screen topology|collab|board`, `--screen`, `[watch] screen`으로
-전환합니다.
+`tend watch`는 네 가지 목록 중 하나를 보여줍니다. `waiting`은 [실행](#실행)에서
+설명한 첫 화면이고 `Tab`으로 트리와 오갑니다. 나머지 셋은 `Alt-1` / `Alt-2` /
+`Alt-3`으로 고릅니다. 팔레트의 `screen waiting|topology|collab|board`, `--screen`,
+`[watch] screen`으로는 넷 모두 고를 수 있습니다.
 
 `topology`는 session → window → pane 트리이고 `view`·`layout`이 설명하는 모든
 것이 여기 적용됩니다. `collab`은 대신 협업 *request*를 나열합니다 — 커서가 놓인
