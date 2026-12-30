@@ -281,6 +281,8 @@ pub(crate) fn shown_cards(board: &Value) -> Value {
     )
 }
 
+pub(crate) const EXPAND_HINT: &str = "  --expand-turn lists the cards in each group\n";
+
 pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> bool) -> String {
     let mut groups = BTreeMap::new();
     for (id, card) in board["cards"].as_object().into_iter().flatten() {
@@ -344,7 +346,7 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
         }
     }
     if !expanded && !out.is_empty() {
-        out.push_str("  --expand-turn lists the cards in each group\n");
+        out.push_str(EXPAND_HINT);
     }
     out
 }
