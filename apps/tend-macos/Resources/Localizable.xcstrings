@@ -201,22 +201,22 @@
         }
       }
     },
-    "The request is too long to show here. Answer in its terminal." : {
+    "Tend could not tell what this agent asks. Answer in its terminal." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "요청이 길어 여기에 다 보여 줄 수 없습니다. 에이전트의 터미널에서 답하세요."
+            "value" : "이 에이전트가 무엇을 묻는지 확인하지 못했습니다. 에이전트의 터미널에서 답하세요."
           }
         }
       }
     },
-    "The whole request is in its terminal below." : {
+    "Read the request in its terminal below, then choose." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "전체 요청은 아래 터미널에 있습니다."
+            "value" : "아래 터미널에서 요청을 읽고 고르세요."
           }
         }
       }

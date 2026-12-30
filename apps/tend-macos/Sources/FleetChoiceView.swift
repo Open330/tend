@@ -43,11 +43,14 @@ struct FleetChoicePanel<Fallback: View>: View {
         let question: String
         let options: [FleetChoiceDialog.Option]
         let multiple: Bool
+        /// For a permission, all that is on the screen above its options.
+        var request: String? = nil
     }
 
     private var fingerprint: Fingerprint? {
         guard let dialog, let seen else { return nil }
-        return Fingerprint(seen: seen, question: dialog.question, options: dialog.options.map(\.definition), multiple: dialog.isMultipleSelection)
+        return Fingerprint(seen: seen, question: dialog.question, options: dialog.options.map(\.definition), multiple: dialog.isMultipleSelection,
+                           request: isPermission ? dialog.above : nil)
     }
 
     /// Own words written for a question that is no longer the one shown.
@@ -69,13 +72,13 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// cancellation showed as an error and started the read over.
     var body: some View {
         if Self.providerWait(hosted) {
-            // The request tendd holds for this agent, or, when it holds
-            // none, the agent's own dialog on its screen.
+            // The request tendd holds for this agent, or, when it is known
+            // to hold none, the agent's own dialog on its screen.
             FleetProviderPermissionPanel(model: model, hosted: hosted) {
                 VStack(alignment: .leading, spacing: 0) {
                     if dialog != nil || error != nil { choiceBody }
                 }
-                .task(id: readKey) { await load() }
+                .task(id: readKey) { if showsTerminal { await load() } }
             }
         } else {
             paneChoice
@@ -110,11 +113,9 @@ struct FleetChoicePanel<Fallback: View>: View {
 
     private var readKey: [String?] { [hosted.agent.stateEnteredAt, hosted.agent.lastNotification, screenLine] }
 
-    /// A permission too long to repeat here, with no terminal below to read
-    /// it in: nothing to press without having seen what it allows.
-    private var isUnseenRequest: Bool {
-        dialog?.before != nil && Self.providerWait(hosted) && !showsTerminal
-    }
+    /// A permission on the agent's screen. Its buttons need that screen in
+    /// view below them: what they allow is read there, not here.
+    private var isPermission: Bool { Self.providerWait(hosted) }
 
     private var choiceBody: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -133,21 +134,13 @@ struct FleetChoicePanel<Fallback: View>: View {
                 .help("Read the screen again")
                 .disabled(loading || sending)
             }
-            if let dialog, isUnseenRequest {
-                Text(verbatim: FleetScreenQuestion.line(dialog))
-                    .font(TendType.section)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("The request is too long to show here. Answer in its terminal.")
-                    .font(TendType.body)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let dialog {
-                if dialog.before != nil, Self.providerWait(hosted) {
-                    Text("The whole request is in its terminal below.")
+            if let dialog {
+                if isPermission {
+                    Text("Read the request in its terminal below, then choose.")
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                 }
-                Text(dialog.question)
+                Text(isPermission ? FleetScreenQuestion.line(dialog) : dialog.question)
                     .font(TendType.section)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -279,7 +272,10 @@ struct FleetChoicePanel<Fallback: View>: View {
 
     private func capture(host: TendFleetHostIdentity, pane: TendPaneInfo) async throws -> FleetChoiceDialog? {
         let capture = try await model.client.captureFleetPane(host: host, pane: pane)
-        return capture.screenText.flatMap(FleetChoiceDialog.open)
+        let read = capture.screenText.flatMap(FleetChoiceDialog.open)
+        // Only a dialog that is plainly the one the keys go to can allow
+        // something.
+        return isPermission && (read?.endsInHints != true || read?.isMultipleSelection == true) ? nil : read
     }
 
     /// The pane the dialog was read from, as it is now; throws unless it
@@ -360,7 +356,8 @@ struct FleetChoicePanel<Fallback: View>: View {
             do {
                 var target = try live(seen)
                 let current = try await capture(host: target.host, pane: target.pane)
-                guard let current, current.isSameQuestion(as: shown) else {
+                let permission = isPermission
+                guard let current, permission ? current.isSameRequest(as: shown) : current.isSameQuestion(as: shown) else {
                     show(current)
                     throw TendIPCError.server(String(localized: "The question on screen changed. Check it again before choosing."))
                 }
@@ -383,13 +380,28 @@ struct FleetChoicePanel<Fallback: View>: View {
                         }
                         try await model.client.sendFleetPrompt(host: target.host, pane: target.pane, text: words, submit: true)
                         ownWords = ""
+                    } else if permission {
+                        // Enter alone, on a screen that shows this request
+                        // with the cursor on this option.
+                        if !moves.isEmpty {
+                            try await model.client.sendFleetKeys(host: target.host, pane: target.pane, keys: moves)
+                            try await Task.sleep(nanoseconds: 200_000_000)
+                        }
+                        let held = target.host.local ? try await TendProviderApproval.held(for: hosted, client: model.client) : []
+                        let ready = try await capture(host: target.host, pane: target.pane)
+                        target = try live(seen)
+                        guard held.isEmpty, let ready, ready.isSameRequest(as: shown), ready.selected == option.number else {
+                            show(ready)
+                            throw TendIPCError.server(String(localized: "The question on screen changed. Check it again before choosing."))
+                        }
+                        try await model.client.sendFleetKeys(host: target.host, pane: target.pane, keys: ["enter"])
                     } else {
                         try await model.client.sendFleetKeys(host: target.host, pane: target.pane, keys: moves + ["enter"])
                     }
                 }
                 try await Task.sleep(nanoseconds: 900_000_000)
                 let after = try? await capture(host: target.host, pane: target.pane)
-                if let after, after.isSameQuestion(as: shown) {
+                if let after, permission ? after.isSameRequest(as: shown) : after.isSameQuestion(as: shown) {
                     show(after)
                     throw TendIPCError.server(String(localized: "The choice did not go through; the question is still on screen. Open the pane to answer."))
                 }
@@ -421,9 +433,11 @@ struct FleetChoicePanel<Fallback: View>: View {
 struct FleetProviderPermissionPanel<Screen: View>: View {
     let model: AppModel
     let hosted: TendHostedAgent
-    /// Shown while tendd holds no request of this agent.
+    /// Shown once tendd is known to hold no request of this agent.
     @ViewBuilder let onScreen: () -> Screen
     @State private var approvals: [TendProviderApproval] = []
+    /// The last look at tendd's queue came back, without one.
+    @State private var holdsNone = false
     @State private var resolved: Set<String> = []
     @State private var sending: Set<String> = []
     @State private var problem: String?
@@ -454,20 +468,19 @@ struct FleetProviderPermissionPanel<Screen: View>: View {
             } else if approvals.contains(where: { resolved.contains($0.id) }) {
                 Text("Sent to the agent.").font(TendType.detail).foregroundStyle(.secondary)
             }
-            if approvals.isEmpty { onScreen() }
+            if holdsNone { onScreen() }
         }
         .task(id: hosted.id) {
-            guard hosted.host.local else { return }
+            // tendd here holds requests of this Mac's agents only.
+            guard hosted.host.local else {
+                holdsNone = true
+                return
+            }
             while !Task.isCancelled {
-                if let queue = try? await model.client.decisionQueue() {
-                    approvals = queue.items.flatMap { item -> [TendProviderApproval] in
-                        guard case .agentWaiting(let waiting) = item,
-                              waiting.sessionID == hosted.agent.agentSessionID else { return [] }
-                        return waiting.providerApprovals ?? []
-                    }
-                } else {
-                    approvals = []
-                }
+                let held = try? await TendProviderApproval.held(for: hosted, client: model.client)
+                guard !Task.isCancelled else { return }
+                approvals = held ?? []
+                holdsNone = held?.isEmpty == true
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -483,6 +496,24 @@ struct FleetProviderPermissionPanel<Screen: View>: View {
         } catch {
             problem = error.localizedDescription
         }
+    }
+}
+
+extension TendProviderApproval {
+    /// The requests tendd holds for this agent, waiting on the person.
+    /// Throws when that is not known: no queue, or one cut short without
+    /// this agent in it.
+    static func held(for hosted: TendHostedAgent, client: TendIPCClient) async throws -> [Self] {
+        let queue = try await client.decisionQueue()
+        let own = queue?.items.flatMap { item -> [Self] in
+            guard case .agentWaiting(let waiting) = item,
+                  waiting.sessionID == hosted.agent.agentSessionID else { return [] }
+            return waiting.providerApprovals ?? []
+        } ?? []
+        guard let queue, !own.isEmpty || queue.truncated != true else {
+            throw TendIPCError.server(String(localized: "Tend could not tell what this agent asks. Answer in its terminal."))
+        }
+        return own
     }
 }
 

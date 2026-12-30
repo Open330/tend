@@ -48,33 +48,35 @@ import Testing
           2. No, and tell Codex what to do differently (esc)
         """))
         #expect(FleetScreenQuestion.line(command) == "Would you like to run the following command? npx pod-install ios")
-    }
+        let narrow = try #require(FleetChoiceDialog.parse("""
+          Would you like to make the following
+          edits?
 
-    /// A permission's buttons say so when the dialog is longer than what
-    /// they repeat, and a change in the part left out is another request.
-    @Test func aLongRequestKeepsItsStart() throws {
-        func screen(_ first: String) -> String {
-            let lines = ["  Bash command", "", "    \(first)"] + (1...14).map { "    echo step \($0)" }
-            return (lines + ["", "  Do you want to proceed?", "  ❯ 1. Yes", "    2. No"]).joined(separator: "\n")
-        }
-        let long = try #require(FleetChoiceDialog.open(screen("rm -rf build")))
-        #expect(long.before?.contains("rm -rf build") == true)
-        #expect(long.question.hasSuffix("Do you want to proceed?"))
-        #expect(!long.question.contains("rm -rf"))
-        #expect(!long.isSameQuestion(as: try #require(FleetChoiceDialog.open(screen("rm -rf /")))))
-        let short = try #require(FleetChoiceDialog.open("  Bash command\n\n    ls\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No"))
-        #expect(short.before == nil)
-        #expect(short.question.contains("ls"))
-        let codex = try #require(FleetChoiceDialog.open("""
-          ran  cat src/auth/middleware.rs
-
-          Would you like to run the following command?
-
-          $ npm test
+          Destination: orders.sql
 
         › 1. Yes, proceed (y)
-          2. No, and tell Codex what to do differently (esc)
+          2. No, and tell Codex what to do
+             differently (esc)
         """))
-        #expect(codex.question == "Would you like to run the following command?\n$ npm test")
+        #expect(FleetScreenQuestion.line(narrow) == "Would you like to make the following edits?")
+    }
+
+    /// A permission is compared by all that is above its options: what it
+    /// runs can start far above, past a gap, or quote a dialog's words.
+    @Test func aRequestIsTheSameOnlyWithTheSameScreenAboveIt() throws {
+        func dialog(_ first: String, cursor: Int = 1, end: String = "Esc to cancel · Tab to amend") throws -> FleetChoiceDialog {
+            let lines = ["  Bash command", "", "    \(first)", "", "", "  Would you like to continue?"]
+                + (1...80).map { "    echo step \($0)" }
+                + ["", "  Do you want to proceed?", cursor == 1 ? "  ❯ 1. Yes" : "    1. Yes", cursor == 2 ? "  ❯ 2. No" : "    2. No", "", "  \(end)"]
+            return try #require(FleetChoiceDialog.open(lines.joined(separator: "\n")))
+        }
+        let shown = try dialog("rm -rf build")
+        #expect(shown.isSameRequest(as: try dialog("rm -rf build")))
+        #expect(shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "only the cursor moved")
+        #expect(!shown.isSameRequest(as: try dialog("rm -rf /")))
+        // Options followed by another prompt were quoted, not asked.
+        let quoted = try dialog("ls", end: "Allow this edit? (y/n)")
+        #expect(!quoted.endsInHints)
+        #expect(!quoted.isSameRequest(as: quoted))
     }
 }

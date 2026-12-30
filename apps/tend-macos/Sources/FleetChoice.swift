@@ -26,16 +26,25 @@ struct FleetChoiceDialog: Equatable, Sendable {
     let options: [Option]
     /// The option the dialog's cursor is on.
     var selected: Int?
-    /// What stands above `question` in the same dialog when it is too long
-    /// to repeat in full: a permission about a long command or an edit.
-    var before: String? = nil
+    /// Everything on the screen above the first option, uncut: what a
+    /// permission is about can be anywhere in it.
+    var above = ""
+    /// The dialog's own key hints, and nothing else, follow the options: it
+    /// is what the keys go to, not a dialog the agent quoted.
+    var endsInHints = false
 
     var isMultipleSelection: Bool { options.contains { $0.isChecked != nil } }
     var checkedNumbers: Set<Int> { Set(options.filter { $0.isChecked == true }.map(\.number)) }
 
     func isSameQuestion(as other: Self) -> Bool {
-        question == other.question && before == other.before && isMultipleSelection == other.isMultipleSelection
+        question == other.question && isMultipleSelection == other.isMultipleSelection
             && options.map(\.definition) == other.options.map(\.definition)
+    }
+
+    /// The same permission request, whatever its options are called and
+    /// wherever the cursor is: nothing above the options differs either.
+    func isSameRequest(as other: Self) -> Bool {
+        isSameQuestion(as: other) && above == other.above && endsInHints && other.endsInHints
     }
 
     /// Reconcile the fresh screen's checks with the local draft, then submit.
@@ -113,7 +122,7 @@ struct FleetChoiceDialog: Equatable, Sendable {
         var question: [String] = []
         var blanks = 0
         var cursor = first.index - 1
-        while cursor >= 0 {
+        while cursor >= 0, question.count < 12 {
             let line = lines[cursor].trimmingCharacters(in: CharacterSet(charactersIn: "│ "))
             if line.hasPrefix("─") || line.hasPrefix("╭") || line.hasPrefix("┌") { break }
             if line.isEmpty {
@@ -123,18 +132,26 @@ struct FleetChoiceDialog: Equatable, Sendable {
                 continue
             }
             blanks = 0
-            // Codex titles its dialog with the question and puts the command
-            // or edit under it: what is above is the conversation.
-            let isTitle = !question.isEmpty && line.hasPrefix("Would you like to ") && line.hasSuffix("?")
             question.insert(line, at: 0)
-            if isTitle { break }
             if line.hasPrefix("☐") || line.hasPrefix("☒") { break }
             cursor -= 1
         }
-        let before = question.count > 12 ? question.dropLast(12).joined(separator: "\n") : nil
-        let text = question.suffix(12).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = question.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return FleetChoiceDialog(question: text, options: options, selected: selected, before: before)
+        let below = lines[(lastRow + 1)...].drop { !$0.isEmpty && isDetail($0) }
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "│╰╯─ ")).lowercased() }
+            .filter { !$0.isEmpty }
+        let hints = !below.isEmpty && below.count <= 2 && below.allSatisfy { $0.contains("esc") || $0.contains("enter") }
+        return FleetChoiceDialog(question: text, options: options, selected: selected,
+                                 above: aboveOptions(screen), endsInHints: hints)
+    }
+
+    /// The whole of `screen` above the newest option 1, not only its last
+    /// lines.
+    private static func aboveOptions(_ screen: String) -> String {
+        let lines = FleetQuickLookText.plain(screen, lines: .max).components(separatedBy: "\n")
+        guard let first = lines.lastIndex(where: { optionRow(leftColumn($0))?.number == 1 }) else { return "" }
+        return lines[..<first].joined(separator: "\n")
     }
 
     /// The dialog `screen` waits in now: nil when an empty or waiting input

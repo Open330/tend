@@ -51,7 +51,11 @@ enum FleetScreenQuestion {
         let lines = dialog.question.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("☐") && !$0.hasPrefix("☒") }
-        guard let asked = lines.last(where: { $0.hasSuffix("?") }) ?? lines.last else { return dialog.question }
+        guard let end = lines.lastIndex(where: { $0.hasSuffix("?") }) ?? lines.indices.last else { return dialog.question }
+        // A narrow terminal breaks the question: its next row starts small.
+        var start = end
+        while start > 0, end - start < 3, lines[start].first?.isLowercase == true { start -= 1 }
+        let asked = lines[start...end].joined(separator: " ")
         let question = asked.hasPrefix("? ") ? String(asked.dropFirst(2)) : asked
         guard let command = lines.first(where: { $0.hasPrefix("$ ") }), command != asked else { return question }
         return "\(question) \(command.dropFirst(2))"
