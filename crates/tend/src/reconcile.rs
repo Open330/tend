@@ -1089,6 +1089,7 @@ impl<L: LivenessSource> Reconciler<L> {
         // ancestry outrank the stored binding, so an idle resumed agent is not
         // left on an id that now belongs to another pane until its next hook.
         let mut codex_hosts = Vec::new();
+        let mut possible_hosts = Vec::new();
         // What the subject check may infer from this walk: what each walked
         // pane runs, and every agent process outside them, from the whole
         // table. A backend that is partial or did not answer leaves its
@@ -1117,6 +1118,7 @@ impl<L: LivenessSource> Reconciler<L> {
                     "registered running resumed agents that had no row"
                 );
             }
+            possible_hosts = scan.possible_hosts(&union_panes);
             codex_hosts = scan.hosts;
         }
         let reconcile_started = Instant::now();
@@ -1130,7 +1132,7 @@ impl<L: LivenessSource> Reconciler<L> {
         if processes_read && !union_panes.is_empty() {
             report.paneless_correlated = self
                 .store
-                .correlate_paneless_codex_union(&union_panes, &codex_hosts)
+                .correlate_paneless_codex_union(&possible_hosts, &codex_hosts)
                 .await;
         }
         // Reconcile each observation against the store sequentially, under its
