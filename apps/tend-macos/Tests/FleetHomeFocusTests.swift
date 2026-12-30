@@ -74,6 +74,21 @@ import Testing
         #expect(shown.isSameRequest(as: try dialog("rm -rf build")))
         #expect(shown.isSameRequest(as: try dialog("rm -rf build", cursor: 2)), "only the cursor moved")
         #expect(!shown.isSameRequest(as: try dialog("rm -rf /")))
+        // A running tool's mark blinks, and a narrow pane wraps the option
+        // under the cursor its own way.
+        func narrow(_ mark: String, _ options: String) throws -> FleetChoiceDialog {
+            try #require(FleetChoiceDialog.open("\(mark) Applying\n\nmake migrate-test\nProceed?\n\(options)\n\nEsc to cancel"))
+        }
+        #expect(try narrow("●", "❯ 1. Yes\n  2. Always: make\n     migrate-test").isSameRequest(
+            as: try narrow(" ", "  1. Yes\n❯ 2. Always: make\n                migrate-\n                test")))
+        // So is every line under the last option, however many there are.
+        let long = "\n     one\n     two\n     three\n     "
+        func under(_ last: String, cursor: Int = 1) throws -> FleetChoiceDialog {
+            let rows = cursor == 1 ? "❯ 1. Yes\n  2. No" : "  1. Yes\n❯ 2. No"
+            return try #require(FleetChoiceDialog.open("Proceed?\n\(rows)\(long)\(last)\n\nEsc to cancel"))
+        }
+        #expect(try under("Allow deletion?").isSameRequest(as: try under("Allow deletion?", cursor: 2)))
+        #expect(!(try under("Allow deletion?").isSameRequest(as: try under("Allow deployment?"))))
         // Options followed by another prompt were quoted, not asked.
         for end in ["Allow this edit? (y/n)", "Description: Allow this edit? (y/n)", "Press Enter to allow deletion",
                     "Press enter to confirm", "Esc to cancel · Enter to delete", "Esc to cancel, or type yes"] {

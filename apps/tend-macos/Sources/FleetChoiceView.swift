@@ -43,14 +43,14 @@ struct FleetChoicePanel<Fallback: View>: View {
         let question: String
         let options: [FleetChoiceDialog.Option]
         let multiple: Bool
-        /// For a permission, all that is on the screen above its options.
+        /// For a permission, all that is on the screen but its key hints.
         var request: String? = nil
     }
 
     private var fingerprint: Fingerprint? {
         guard let dialog, let seen else { return nil }
         return Fingerprint(seen: seen, question: dialog.question, options: dialog.options.map(\.definition), multiple: dialog.isMultipleSelection,
-                           request: isPermission ? dialog.above : nil)
+                           request: isPermission ? dialog.request : nil)
     }
 
     /// Own words written for a question that is no longer the one shown.

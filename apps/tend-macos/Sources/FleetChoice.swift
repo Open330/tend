@@ -26,9 +26,9 @@ struct FleetChoiceDialog: Equatable, Sendable {
     let options: [Option]
     /// The option the dialog's cursor is on.
     var selected: Int?
-    /// Everything on the screen above the first option, uncut: what a
-    /// permission is about can be anywhere in it.
-    var above = ""
+    /// Everything on the screen but the key hints and the cursor, uncut:
+    /// what a permission is about can be anywhere in it.
+    var request = ""
     /// The dialog's own key hints, and nothing else, follow the options: it
     /// is what the keys go to, not a dialog the agent quoted.
     var endsInHints = false
@@ -42,9 +42,10 @@ struct FleetChoiceDialog: Equatable, Sendable {
     }
 
     /// The same permission request, whatever its options are called and
-    /// wherever the cursor is: nothing above the options differs either.
+    /// wherever the cursor is: nothing else on the screen differs either.
     func isSameRequest(as other: Self) -> Bool {
-        isSameQuestion(as: other) && above == other.above && endsInHints && other.endsInHints
+        !request.isEmpty && request == other.request && isMultipleSelection == other.isMultipleSelection
+            && endsInHints && other.endsInHints
     }
 
     /// Reconcile the fresh screen's checks with the local draft, then submit.
@@ -143,7 +144,7 @@ struct FleetChoiceDialog: Equatable, Sendable {
             .filter { !$0.isEmpty }
         let hints = below.count <= 2 && isHints(below.joined(separator: " "))
         return FleetChoiceDialog(question: text, options: options, selected: selected,
-                                 above: aboveOptions(screen), endsInHints: hints)
+                                 request: request(screen), endsInHints: hints)
     }
 
     /// Exactly the key hints Claude and Codex end a permission with ("Esc to
@@ -155,12 +156,25 @@ struct FleetChoiceDialog: Equatable, Sendable {
             && text.contains("esc to ")
     }
 
-    /// The whole of `screen` above the newest option 1, not only its last
-    /// lines.
-    private static func aboveOptions(_ screen: String) -> String {
-        let lines = FleetQuickLookText.plain(screen, lines: .max).components(separatedBy: "\n")
-        guard let first = lines.lastIndex(where: { optionRow(leftColumn($0))?.number == 1 }) else { return "" }
-        return lines[..<first].joined(separator: "\n")
+    /// The whole of `screen` down to the last line of the newest options,
+    /// without what changes while the same request waits: the cursor and how
+    /// it wraps its option, the key hints after it, and Claude's blinking
+    /// mark before a running tool.
+    private static func request(_ screen: String) -> String {
+        var lines = FleetQuickLookText.plain(screen, lines: .max).components(separatedBy: "\n")
+        let own = lines.map(leftColumn)
+        guard let first = own.lastIndex(where: { optionRow($0)?.number == 1 }),
+              let last = own.lastIndex(where: { optionRow($0) != nil }), first <= last else { return "" }
+        for index in first...last where optionRow(own[index]) != nil && isSelected(own[index]) {
+            if let cursor = lines[index].firstIndex(where: { "❯›>".contains($0) }) {
+                lines[index].replaceSubrange(cursor...cursor, with: " ")
+            }
+        }
+        let end = own[(last + 1)...].firstIndex { $0.isEmpty || !isDetail($0) } ?? own.endIndex
+        for index in 0..<first {
+            if let mark = lines[index].first, "●⏺".contains(mark) { lines[index].replaceSubrange(...lines[index].startIndex, with: " ") }
+        }
+        return lines[..<first].joined(separator: "\n") + "\n" + lines[first..<end].joined().filter { !$0.isWhitespace }
     }
 
     /// The dialog `screen` waits in now: nil when an empty or waiting input
