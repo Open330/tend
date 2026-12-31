@@ -64,14 +64,20 @@ def summarize(paths, bindings=(), *, inventory=False):
                 continue  # Never add the parent's aggregate or a tool result's reported usage.
             mid = message.get("id")
             usage = message.get("usage")
-            if not identifier(mid) or not isinstance(usage, dict):
+            if not identifier(mid):
                 counts["missing_usage_or_id"] += 1
+                continue
+            who = (sid, agent if identifier(agent) else None)
+            if not isinstance(usage, dict):
+                counts["missing_usage_or_id"] += 1
+                events[mid].add((*who, None))
                 continue
             values = tuple(usage.get(field) for field in FIELDS)
             if not all(type(v) is int and v >= 0 for v in values):
                 counts["invalid_usage"] += 1
                 continue
-            events[mid].add((sid, agent if identifier(agent) else None, values))
+            # A gateway that reports nothing writes zeros. No real response has none: unknown, not free.
+            events[mid].add((*who, values if any(values) else None))
 
     parents = defaultdict(set)
     for key, sources in calls.items():
@@ -99,17 +105,21 @@ def summarize(paths, bindings=(), *, inventory=False):
     totals = defaultdict(Counter)
     direct = defaultdict(Counter)
     for variants in events.values():
-        amounts = {values for _, _, values in variants}
-        if len(amounts) != 1:
+        amounts = {values for _, _, values in variants if values}
+        if len(amounts) > 1:
             counts["conflicting_usage"] += 1
             continue
         owners = {owner(sid, agent) for sid, agent, _ in variants}
         request = next(iter(owners)) if len(owners) == 1 else None
-        tokens = dict(zip(FIELDS, amounts.pop()))
-        tokens["messages"] = 1
+        if amounts:
+            tokens = dict(zip(FIELDS, amounts.pop()))
+            tokens["messages"] = 1
+        else:
+            tokens = {"unmeasured_messages": 1}
         totals[request].update(tokens)
-        if inventory and len(variants) == 1:
-            sid, agent, _ = next(iter(variants))
+        places = {(sid, agent) for sid, agent, _ in variants}
+        if inventory and len(places) == 1:
+            sid, agent = next(iter(places))
             edges = parents.get((sid, agent), ())
             if len(edges) == 1:
                 edge, = edges

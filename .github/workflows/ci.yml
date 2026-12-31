@@ -84,6 +84,7 @@ jobs:
       - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/test_collaboration_cost_audit.py
       - run: python3 scripts/test_request_usage.py
+      - run: python3 scripts/test_tend_once.py
       - run: python3 scripts/test_check_tend_readiness.py
       - run: python3 -m unittest discover -s scripts -p 'test_reliability_*.py'
       # `tend health` on synthetic idle, burst and failure ledgers in a

@@ -81,3 +81,7 @@ class Once(unittest.TestCase):
         self.assertEqual(self.invoke(fresh=True).returncode,0)
         self.assertEqual(self.count(),3)
         db.close()
+
+
+if __name__ == '__main__':
+    unittest.main()
