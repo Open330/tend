@@ -87,6 +87,17 @@ class RequestUsage(unittest.TestCase):
         self.assertEqual(report["unattributed"]["messages"], 2)
         self.assertEqual([c["direct_usage"]["messages"] for c in report["calls"]], [1, 1])
 
+    def test_unmeasured_usage_is_unknown_not_zero(self):
+        for value in (dict.fromkeys(usage(), 0), None):
+            gateway = message()
+            gateway["message"]["usage"] = value
+            report = self.report([*spawn(), gateway], inventory=True)
+            self.assertEqual(report["requests"], {"req_1": {"unmeasured_messages": 1}})
+            self.assertEqual(report["calls"][0]["direct_usage"], {"unmeasured_messages": 1})
+            # A replay that does carry the counts is the measurement.
+            report = self.report([*spawn(), gateway, message()])
+            self.assertEqual(report["requests"], {"req_1": dict(messages=1, **usage())})
+
     def test_session_isolation(self):
         other = message()
         other["sessionId"] = "other"
