@@ -62,7 +62,8 @@ globalThis.document = {
 };
 globalThis.window = { location: { hash: "", pathname: "/home", search: "", origin: "http://dash", replace() {} } };
 globalThis.history = { replaceState() {}, pushState() {} };
-const stored = new Map();
+// These read the board's lanes: the Board layout, chosen as a browser keeps it.
+const stored = new Map([["tend.home.cardLayout", "emphasis"]]);
 globalThis.localStorage = {
   getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k),
   key: (i) => [...stored.keys()][i] ?? null, get length() { return stored.size; },

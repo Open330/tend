@@ -20,7 +20,7 @@
 //! | Address | the socket path | a pipe name derived from that path |
 //! | Exclusivity | bind fails on an existing path | `first_pipe_instance` |
 //! | Protection | `chmod 0600` after bind | creation flags + the default DACL |
-//! | Peer identity | `SO_PEERCRED` | none — see [`PeerIdentity`] |
+//! | Peer identity | `SO_PEERCRED` | client pid only — see [`PeerIdentity`] |
 //! | Teardown | unlink the socket file | the pipe dies with its last handle |
 //! | Blocking client | a second synchronous socket | unsupported |
 //!
@@ -35,14 +35,10 @@ pub use imp::{BlockingStream, Listener, ReadHalf, Stream, WriteHalf};
 
 /// Credentials of the process on the other end of a connection.
 ///
-/// Populated from `SO_PEERCRED` on Unix. Every field is `None` on Windows:
-/// recovering the client pid needs `GetNamedPipeClientProcessId`, and the
-/// workspace sets `unsafe_code = "forbid"`, so calling it would take a new
-/// dependency. Callers already treat missing credentials as an unknown actor —
-/// `observe_collaboration_actor` maps `None` to
-/// `CollaborationClientKind::Unknown` — so this is the existing degradation
-/// rather than a new path. It does leave collaboration provenance weaker on
-/// Windows: a message's origin shows as unverified there.
+/// Populated from `SO_PEERCRED` on Unix. On Windows only `pid` is known, from
+/// `GetNamedPipeClientProcessId`: the process that opened the client end. It
+/// names a process only together with that process's creation time, since
+/// Windows reuses pids quickly (see `proc_ancestry::process_born`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerIdentity {
     pub pid: Option<u32>,
@@ -436,9 +432,16 @@ mod imp {
             tokio::io::split(self)
         }
 
-        /// Always empty — see [`PeerIdentity`].
+        /// The client's pid, on the server end of a connection; empty when
+        /// Windows does not say. See [`PeerIdentity`].
         pub fn peer_identity(&self) -> PeerIdentity {
-            PeerIdentity::default()
+            let Stream::Server(server) = self else {
+                return PeerIdentity::default();
+            };
+            PeerIdentity {
+                pid: client_process_id(server).ok().filter(|pid| *pid != 0),
+                ..PeerIdentity::default()
+            }
         }
 
         /// A connected pair, for tests that drive a handler without a daemon.
@@ -469,6 +472,21 @@ mod imp {
             server.connect().await?;
             Ok((Stream::Server(server), Stream::Client(client)))
         }
+    }
+
+    /// `GetNamedPipeClientProcessId` through `interprocess`, which takes an
+    /// owned handle: a duplicate, so the tokio server keeps its own. Nothing
+    /// is read or written through the duplicate.
+    fn client_process_id(server: &NamedPipeServer) -> io::Result<u32> {
+        use interprocess::os::windows::named_pipe::{pipe_mode, PipeStream};
+        use std::os::windows::io::AsHandle as _;
+
+        let handle = server.as_handle().try_clone_to_owned()?;
+        let pipe = PipeStream::<pipe_mode::None, pipe_mode::Bytes>::try_from(handle)
+            .map_err(|_| io::Error::other("not a named pipe"))?;
+        // Dropping it would otherwise flush, which waits for the client.
+        pipe.assume_flushed();
+        pipe.client_process_id()
     }
 
     // Both pipe types are `Unpin`, so `get_mut` projects without `unsafe`.
@@ -635,6 +653,50 @@ mod imp {
             // Only the leading `\\.\pipe\` may contain backslashes.
             assert_eq!(text.matches('\\').count(), 4);
             assert!(!text.contains(' '));
+        }
+
+        /// The server learns the pid of whoever opened the client end: this
+        /// process, or a child that writes to the pipe.
+        #[tokio::test]
+        async fn a_server_reads_the_pid_that_opened_the_pipe() {
+            let (server, client) = Stream::pair().await.unwrap();
+            assert_eq!(server.peer_identity().pid, Some(std::process::id()));
+            assert_eq!(client.peer_identity(), PeerIdentity::default());
+
+            let endpoint = std::env::temp_dir().join(format!(
+                "tend-peer-{}-{:p}.sock",
+                std::process::id(),
+                &server
+            ));
+            let listener = Listener::bind(&endpoint).unwrap();
+            // `ping` keeps the redirection open while the pid is read.
+            let redirect = format!(
+                "ping -n 4 127.0.0.1 >{}",
+                pipe_name(&endpoint).to_string_lossy()
+            );
+            let mut child = std::process::Command::new("cmd")
+                .args(["/d", "/c", &redirect])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let pid = accepted.peer_identity().pid;
+            // Reading through the stream still works after the query.
+            let (mut read, _write) = accepted.into_split();
+            let mut byte = [0];
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::io::AsyncReadExt::read_exact(&mut read, &mut byte),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            // `cmd` itself or `ping`, which inherits the handle it opened.
+            assert_eq!(pid, Some(child.id()));
+            child.wait().unwrap();
         }
 
         /// `tend init`'s detection probes the daemon from synchronous code.

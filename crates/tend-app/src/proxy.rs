@@ -2,13 +2,11 @@
 //!
 //! The `WebView` loads Home from the app's own origin and every request it
 //! makes comes here; the app forwards it over a proved connection and adds
-//! the token, so the page never holds it. Only what Home uses is forwarded:
-//! its pages and assets, the health, board, Fleet and decision reads, and
-//! the audited decision writes (answer or decide an item, mark a finished
-//! unit looked at). Pane prompts, Fleet commands, terminal input, work
-//! control and operator administration are refused even though the token
-//! would allow them. `/api/access` is refused too: without it the page
-//! hides Explore, Settings, pane links and Start Work, which need those.
+//! the token, so the page never holds it. Only what reads, answers or
+//! decides on Home is forwarded. Pane prompts, terminal input, Fleet
+//! commands, work control and administration are refused even though the
+//! token would allow them, and the page hides their controls in the app.
+//! [`ROUTES`] is the whole decision; `docs/WINDOWS.md` gives the reasons.
 
 use crate::client::{Client, ClientError, Response};
 
@@ -16,6 +14,125 @@ use crate::client::{Client, ClientError, Response};
 pub const SCHEME: &str = "tend";
 /// The origin the page sees.
 pub const ORIGIN: &str = "http://tend.localhost";
+
+/// What the window may do with one path of the dashboard's API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// Forwarded as a read (`GET`, `HEAD`).
+    Get,
+    /// Forwarded as a write (`POST`).
+    Post,
+    /// A `POST` forwarded only when its body answers a permission request
+    /// with `deny` ([`denies`]).
+    PostDeny,
+    /// Never forwarded, whatever the method.
+    Refused,
+}
+
+/// Every API path Home's scripts name, `*` standing for one segment. A test
+/// reads those scripts and fails on a path that is not listed here, so a new
+/// route is decided, not forwarded or refused by accident.
+pub const ROUTES: &[(&str, Rule)] = &[
+    // Reading Home.
+    ("/api/health", Rule::Get),
+    ("/api/home", Rule::Get),
+    ("/api/fleet", Rule::Get),
+    ("/api/decisions", Rule::Get),
+    ("/api/decisions/history", Rule::Get),
+    ("/api/decisions/reviews/*/evidence", Rule::Get),
+    // Asks what became of a decision already sent; sends nothing.
+    ("/api/decisions/submissions", Rule::Post),
+    // Answering and deciding what Home lists.
+    ("/api/decisions/requests/*", Rule::Post),
+    ("/api/decisions/reviews/*", Rule::Post),
+    ("/api/decisions/provider-permissions/*", Rule::PostDeny),
+    ("/api/decisions/keep", Rule::Post),
+    ("/api/decisions/seen", Rule::Post),
+    ("/api/decisions/close-unanswerable", Rule::Post),
+    ("/api/decisions/older", Rule::Post),
+    // Putting a card off, or noting that it is seen.
+    ("/api/decisions/later", Rule::Post),
+    ("/api/decisions/outside", Rule::Post),
+    ("/api/decisions/triage", Rule::Post),
+    ("/api/home/dismiss-seen", Rule::Post),
+    ("/api/home/reviewed", Rule::Post),
+    // Refused. Without /api/access the page hides Explore, Settings, pane
+    // links and Start Work.
+    ("/api/access", Rule::Refused),
+    // Pane output, pane prompts and terminal input.
+    ("/api/panes/*/output", Rule::Refused),
+    ("/api/panes/*/output/stream", Rule::Refused),
+    ("/api/panes/*/prompt", Rule::Refused),
+    ("/api/panes/*/abort", Rule::Refused),
+    // Types a result's choice into the asking agent: terminal input.
+    ("/api/home/tell", Rule::Refused),
+    // The record of words typed to a pane: follows a refused prompt.
+    ("/api/home/instruction", Rule::Refused),
+    // Work control: starting, steering, assigning and finishing tasks.
+    ("/api/work-control/up", Rule::Refused),
+    ("/api/work-control/prompt", Rule::Refused),
+    ("/api/work-control/task-options", Rule::Refused),
+    ("/api/work-control/task-preview", Rule::Refused),
+    ("/api/work-control/task-start", Rule::Refused),
+    // `taskPath` builds `/api/tasks/{workspace}/{work}/{pr,commit,cleanup}`.
+    ("/api/tasks/*/*/*", Rule::Refused),
+    ("/api/home/assign-self", Rule::Refused),
+    // Explore's collaboration messages.
+    ("/api/collaboration", Rule::Refused),
+    ("/api/works", Rule::Refused),
+    // Sign-in belongs to a browser; the app already holds the token.
+    ("/auth/login", Rule::Refused),
+    ("/auth/logout", Rule::Refused),
+    ("/auth/enroll", Rule::Refused),
+    // Access, device, sharing and external-participant administration.
+    ("/api/devices", Rule::Refused),
+    ("/api/devices/lookup", Rule::Refused),
+    ("/api/devices/approve", Rule::Refused),
+    ("/api/devices/pairing-qr", Rule::Refused),
+    ("/api/devices/remove-all", Rule::Refused),
+    ("/api/devices/*/remove", Rule::Refused),
+    ("/api/devices/*/limit", Rule::Refused),
+    ("/api/operators", Rule::Refused),
+    ("/api/operators/*/remove", Rule::Refused),
+    ("/api/viewers", Rule::Refused),
+    ("/api/viewers/*/remove", Rule::Refused),
+    ("/api/shares", Rule::Refused),
+    ("/api/shares/status", Rule::Refused),
+    ("/api/shares/check", Rule::Refused),
+    ("/api/shares/*/revoke", Rule::Refused),
+    ("/api/external/assignments", Rule::Refused),
+    ("/api/external/engagements", Rule::Refused),
+    ("/api/external/engagements/*/revoke", Rule::Refused),
+    ("/api/external/outbound", Rule::Refused),
+    ("/api/external/outbound/*/result", Rule::Refused),
+    ("/api/external/outbound/*/status", Rule::Refused),
+    ("/api/external/outbound/*/renew", Rule::Refused),
+    ("/api/external/participants", Rule::Refused),
+    ("/api/external/participants/link", Rule::Refused),
+    ("/api/external/participants/*/revoke", Rule::Refused),
+    ("/api/external/participants/*/standing-text", Rule::Refused),
+    (
+        "/api/external/participants/*/end-standing-text",
+        Rule::Refused,
+    ),
+];
+
+/// The rule for `path` (no query), if [`ROUTES`] lists it.
+fn rule(path: &str) -> Option<Rule> {
+    ROUTES
+        .iter()
+        .find(|(pattern, _)| {
+            let mut segments = path.split('/');
+            pattern
+                .split('/')
+                .all(|want| match (want, segments.next()) {
+                    ("*", Some(got)) => single_segment(got),
+                    (want, got) => got == Some(want),
+                })
+                && segments.next().is_none()
+        })
+        .map(|(_, rule)| *rule)
+}
 
 /// Whether the Home window may send this request.
 #[must_use]
@@ -26,25 +143,27 @@ pub fn allowed(method: &str, path: &str) -> bool {
     }
     match method {
         "GET" | "HEAD" => {
-            matches!(
-                path,
-                "/home"
-                    | "/needs"
-                    | "/api/health"
-                    | "/api/home"
-                    | "/api/fleet"
-                    | "/api/decisions"
-                    | "/api/decisions/history"
-            ) || path.strip_prefix("/static/").is_some_and(asset_path)
+            matches!(path, "/home" | "/needs")
+                || rule(path) == Some(Rule::Get)
+                || path.strip_prefix("/static/").is_some_and(asset_path)
         }
-        "POST" => {
-            matches!(path, "/api/home/reviewed" | "/api/decisions/later")
-                || ["/api/decisions/requests/", "/api/decisions/reviews/"]
-                    .iter()
-                    .any(|prefix| path.strip_prefix(prefix).is_some_and(single_segment))
-        }
+        "POST" => matches!(rule(path), Some(Rule::Post | Rule::PostDeny)),
         _ => false,
     }
+}
+
+/// Whether `body` denies a permission request. Allowing one lets the agent
+/// run the command, which the app does not forward. The fields are the
+/// daemon's own, so an extra or repeated one is refused here as there.
+fn denies(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        #[serde(rename = "session_id")]
+        _session_id: String,
+        choice: String,
+    }
+    serde_json::from_slice::<Answer>(body).is_ok_and(|answer| answer.choice == "deny")
 }
 
 fn single_segment(id: &str) -> bool {
@@ -118,6 +237,15 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// A refused request. The JSON `error` matters: Home takes a 403 without
+    /// one for a lost sign-in and drops everything on the page.
+    fn refused(why: &str) -> Self {
+        Self {
+            content_type: Some("application/json".into()),
+            ..Self::text(403, &serde_json::json!({ "error": why }).to_string())
+        }
+    }
+
     fn text(status: u16, text: &str) -> Self {
         Self {
             status,
@@ -139,10 +267,14 @@ pub fn handle(
     body: &[u8],
 ) -> Reply {
     if !allowed(method, path_and_query) {
-        return Reply::text(403, "not available in the Tend app");
+        return Reply::refused("not available in the Tend app");
     }
     if body.len() > BODY_LIMIT {
         return Reply::text(413, "request too large");
+    }
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("");
+    if rule(path) == Some(Rule::PostDeny) && !denies(body) {
+        return Reply::refused("allow this request in a browser, not in the Tend app");
     }
     let headers: Vec<(&str, &str)> = content_type
         .filter(|_| method == "POST")
@@ -194,6 +326,22 @@ mod tests {
             ("POST", "/api/decisions/later"),
             ("POST", "/api/decisions/requests/req_18e8_1"),
             ("POST", "/api/decisions/reviews/rv_b884376fd0844f2e"),
+            (
+                "GET",
+                "/api/decisions/reviews/rv_b884376fd0844f2e/evidence?host=mini",
+            ),
+            (
+                "POST",
+                "/api/decisions/provider-permissions/0191f0c1-7a2b-7c3d-9e4f-000000000001",
+            ),
+            ("POST", "/api/decisions/seen"),
+            ("POST", "/api/decisions/keep"),
+            ("POST", "/api/decisions/older"),
+            ("POST", "/api/decisions/outside"),
+            ("POST", "/api/decisions/triage"),
+            ("POST", "/api/decisions/close-unanswerable"),
+            ("POST", "/api/decisions/submissions"),
+            ("POST", "/api/home/dismiss-seen"),
         ] {
             assert!(allowed(method, path), "{method} {path}");
         }
@@ -228,8 +376,134 @@ mod tests {
             ("POST", "/api/decisions/requests/%2e%2e"),
             ("GET", "/static/%2e%2e/api/agents"),
             ("GET", "/static/a%5cb"),
+            ("POST", "/api/decisions/reviews/rv_1/evidence"),
+            ("GET", "/api/decisions/reviews/rv_1/evidence/x"),
+            ("GET", "/api/decisions/reviews//evidence"),
+            ("POST", "/api/home/instruction"),
+            ("POST", "/api/home/tell"),
+            ("POST", "/api/external/participants/1/standing-text"),
+            ("POST", "/api/tasks/app/TASK-7/pr"),
+            ("GET", "/api/external/outbound/1/result"),
         ] {
             assert!(!allowed(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_permission_request_can_only_be_denied() {
+        let server = fake_server(Some("k"), None);
+        let client = Client::new(dashboard(server.addr, "k"));
+        let send = |body: &str| {
+            handle(
+                &client,
+                "POST",
+                "/api/decisions/provider-permissions/p1",
+                Some("application/json"),
+                body.as_bytes(),
+            )
+            .status
+        };
+        for body in [
+            r#"{"session_id":"s","choice":"allow_once"}"#,
+            r#"{"session_id":"s","choice":"deny","choice":"allow_once"}"#,
+            r#"{"session_id":"s","choice":"allow_once","choice":"deny"}"#,
+            r#"{"session_id":"s","choice":"deny","also":1}"#,
+            r#"{"choice":"deny"}"#,
+            "deny",
+        ] {
+            assert_eq!(send(body), 403, "{body}");
+        }
+        assert!(server.seen.lock().unwrap().is_empty());
+        assert_eq!(send(r#"{"session_id":"s","choice":"deny"}"#), 200);
+    }
+
+    /// The API paths a script names in a string literal, `${…}` read as `*`,
+    /// without the query.
+    fn api_paths(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for line in source.lines() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for (at, quote) in line.match_indices(['"', '\'', '`']) {
+                let rest = &line[at + 1..];
+                if !rest.starts_with("/api/") && !rest.starts_with("/auth/") {
+                    continue;
+                }
+                let mut path = String::new();
+                let mut chars = rest.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if quote.starts_with(c) || c == '?' || c == '#' {
+                        break;
+                    }
+                    if c != '$' || chars.peek() != Some(&'{') {
+                        path.push(c);
+                        continue;
+                    }
+                    let mut depth = 0;
+                    for c in chars.by_ref() {
+                        match c {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    // Appended to a name, not a segment: the query string.
+                    if path.ends_with('/') {
+                        path.push('*');
+                    }
+                }
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// `home.mjs` and every script it imports, directly or not.
+    fn homes_scripts() -> Vec<(String, String)> {
+        let web =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tend/src/dashboard/web");
+        let mut names = vec!["home.mjs".to_owned()];
+        let mut scripts = Vec::new();
+        while scripts.len() < names.len() {
+            let name = names[scripts.len()].clone();
+            let source = std::fs::read_to_string(web.join(&name)).expect("a script Home imports");
+            for import in ["from \"./", "import(\"./"] {
+                for rest in source.split(import).skip(1) {
+                    let next = rest.split('"').next().unwrap_or("").to_owned();
+                    if !names.contains(&next) {
+                        names.push(next);
+                    }
+                }
+            }
+            scripts.push((name, source));
+        }
+        scripts
+    }
+
+    #[test]
+    fn every_route_home_names_is_forwarded_or_refused_on_purpose() {
+        let mut found = Vec::new();
+        for (name, source) in homes_scripts() {
+            for path in api_paths(&source) {
+                assert!(
+                    ROUTES.iter().any(|(pattern, _)| *pattern == path),
+                    "{name} names {path}: decide in proxy.rs ROUTES whether the Windows \
+                     app forwards it; if not, hide its control in the app"
+                );
+                found.push(path);
+            }
+        }
+        // The reader still reads: a literal, a segment and a query suffix.
+        for path in [
+            "/api/home",
+            "/api/decisions/reviews/*/evidence",
+            "/api/tasks/*/*/*",
+        ] {
+            assert!(found.iter().any(|p| p == path), "{path} not read");
         }
     }
 
@@ -284,6 +558,7 @@ mod tests {
             b"{}",
         );
         assert_eq!(reply.status, 403);
+        assert_eq!(reply.body, br#"{"error":"not available in the Tend app"}"#);
         assert!(server.seen.lock().unwrap().is_empty());
         let reply = handle(
             &client,

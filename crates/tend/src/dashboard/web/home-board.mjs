@@ -128,7 +128,7 @@ function statusLine(agent) {
   return line ? { text: line } : { key: "state", state: agent.state };
 }
 
-function kindName(kind) {
+export function kindName(kind) {
   const k = String(kind || "agent");
   return k === "claude_code" ? "claude" : k;
 }
@@ -1136,4 +1136,104 @@ export function unannouncedExpiries(rows, announced) {
     const mark = JSON.stringify([key, stage]);
     return !announced.has(mark) && announced.add(mark);
   });
+}
+
+// ---- Waiting first (FleetHomeFocus.swift, FleetDecisionDelivery.swift) ----
+
+/// What waits for the person, the longest wait first; what has no time last.
+export function focusItems(board) {
+  const data = board.lanes.needsYou;
+  const at = (unit) => (unit.since && Date.parse(unit.since)) || Infinity;
+  return [...(data.approvals || []), ...data.groups.flatMap((group) => group.units)]
+    .sort((a, b) => (at(a) === at(b) ? 0 : at(a) - at(b)));
+}
+
+/// The item to show after the waiting list changed: `current` while it still
+/// waits, or when it was not from this list; else the one after it in the old
+/// order, else the first.
+export function nextFocus(current, old, ids) {
+  if (!current) return ids[0] ?? null;
+  if (ids.includes(current)) return current;
+  const index = old.indexOf(current);
+  if (index < 0) return current;
+  return old.slice(index + 1).find((id) => ids.includes(id)) ?? ids[0] ?? null;
+}
+
+/// The item the Next button goes to; null when there is no other.
+export function followingFocus(current, ids) {
+  const index = ids.indexOf(current);
+  if (index < 0) return ids[0] ?? null;
+  return ids.length < 2 ? null : ids[(index + 1) % ids.length];
+}
+
+/// What only the board shows: set aside, notes, planned, older.
+export function focusElsewhere(board) {
+  const data = board.lanes.needsYou;
+  const lists = [data.older, data.deferred, data.account, data.waiting, board.backlog, board.scheduled];
+  return lists.reduce((sum, list) => sum + (list?.length || 0), 0)
+    + (data.fyi?.count || 0) + (data.cantAnswer?.count || 0) + (data.external?.count || 0);
+}
+
+function oneLine(text, limit, keepSpaces = false) {
+  let line = String(text ?? "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/(?!\u200D)[\p{Cf}\p{Co}\p{Cn}]/gu, "");
+  if (!keepSpaces) line = line.split(" ").filter(Boolean).join(" ");
+  const chars = [...line];
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : line;
+}
+
+/// One line for the asking agent, in English, as the Mac sends it; null when
+/// there is nothing to tell: a plain accept, or a withdrawal.
+export function tellMessage(summary, { disposition, option = null, note = "" }) {
+  const quoted = (text, limit) => {
+    const line = oneLine(text, limit, true);
+    return line.includes('"') ? `“${line}”` : `"${line}"`;
+  };
+  const result = quoted(summary, 160);
+  const said = oneLine(note, 2000);
+  if (disposition === "returned") {
+    const returned = `The person returned your result ${result} for changes`;
+    return said ? `${returned}: ${said}` : `${returned}.`;
+  }
+  if (disposition !== "accepted" && disposition !== "accept_without_complete_patch") return null;
+  if (!option && !said) return null;
+  const decided = option ? `chose ${quoted(option, 512)}` : "accepted it";
+  const noted = said ? ` Note: ${said}${/[.!?…]$/u.test(said) ? "" : "."}` : "";
+  return `About your result ${result}: the person ${decided}.${noted} Carry on with that.`;
+}
+
+/// The agent that filed the result `unit`, wherever the board lists it.
+export function askerAgent(board, unit) {
+  if (!board || unit.remote) return null;
+  const all = [];
+  for (const lane of LANES) {
+    const data = board.lanes[lane];
+    const units = [...data.groups.flatMap((group) => group.units), ...(data.older || []),
+      ...Object.values(data.folds || {}).flat(), ...(data.deferred || []), ...(data.account || []), ...(data.waiting || [])];
+    for (const work of units) if (work.type === "work") all.push(...(work.agents || []), ...(work.helpers || []), ...(work.focus ? [work.focus] : []));
+  }
+  const local = all.filter((agent) => !agent.remote);
+  if (unit.askerSession) return local.find((agent) => agent.session === unit.askerSession) || null;
+  if (!unit.pane) return null;
+  return local.find((agent) => agent.pane === unit.pane && (!unit.socket || agent.socket === unit.socket)) || null;
+}
+
+/// Whether the asker takes words now. tendd checks the same as it types
+/// (`POST /api/home/tell`); this is what the card says before the press.
+export function askerReach(board, unit) {
+  if (unit.remote) return { ready: false, why: "host" };
+  const agent = askerAgent(board, unit);
+  if (!agent) return { ready: false, why: "unseen" };
+  const name = kindName(agent.kind);
+  if (!agent.pane || !agent.session) return { ready: false, why: "terminal", name };
+  if (agent.state === "waiting_choice" || agent.state === "waiting_input") return { ready: false, why: "choice", name };
+  if (agent.state !== "idle") return { ready: false, why: agent.state === "working" ? "working" : "prompt", name };
+  return { ready: true, name, session: agent.session, pane: agent.pane, socket: agent.socket || null, since: agent.since || null };
+}
+
+/// What holds for a choice made on a card opened at `opened`, as things are
+/// `now`: ready only while it is the same session, pane and state.
+export function currentReach(opened, now) {
+  if (!opened.ready) return opened;
+  if (!now.ready) return now;
+  return opened.session === now.session && opened.pane === now.pane && opened.since === now.since ? now : { ready: false, why: "moved", name: now.name };
 }

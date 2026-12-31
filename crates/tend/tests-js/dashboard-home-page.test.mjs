@@ -84,7 +84,8 @@ globalThis.document = {
 let replaced = null;
 globalThis.window = { location: { hash: "#token=t0ken&item=req_9", pathname: "/home", search: "" } };
 globalThis.history = { replaceState: (_s, _t, url) => { replaced = url; window.location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } };
-const stored = new Map();
+// These read the board's lanes: the Board layout, chosen as a browser keeps it.
+const stored = new Map([["tend.home.cardLayout", "emphasis"]]);
 globalThis.localStorage = {
   getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k),
   key: (i) => [...stored.keys()][i] ?? null, get length() { return stored.size; },
@@ -2300,5 +2301,39 @@ test("Stale offers three choices and Close opens a signed preview before applyin
   } finally {
     status.home = 404;
     serverBoard = null;
+  }
+});
+
+test("in the Windows app's window, what its proxy refuses is not offered", async () => {
+  const waiting = {
+    kind: "agent_waiting", agent_kind: "claude_code", session_id: "s-app", pane: "%34",
+    state: "waiting_choice", since: recent, message: "Provider permission requested",
+    provider_approvals: [{ id: "app-request", session_id: "s-app", tool: "Bash", detail: "echo fixture" }],
+  };
+  status.home = 404;
+  queue.hosts[0].queue.items.push(waiting);
+  historyBody = { hosts: [{ alias: "mba", local: true, history: { items: [{
+    kind: "review", id: "rv_app", summary: "Fixed",
+    target: { kind: "work", workspace: "app", work: "TASK-9" },
+    disposition: { kind: "accepted", at: recent }, work_close: { state: "done" },
+  }] } }] };
+  const action = (text) => find(lanes(), (node) => node.tag === "button" && node.text.includes(text));
+  try {
+    window.location.origin = "http://tend.localhost";
+    status.access = 403;
+    await home.refresh();
+    // A new credential reads the board again.
+    await settle();
+    assert.ok(action("Deny"));
+    assert.equal(action("Allow once"), null);
+    assert.equal(action("Create PR"), null);
+    assert.equal(action("Clean up"), null);
+    assert.match(lanes().text, /open the dashboard in a browser/);
+  } finally {
+    delete window.location.origin;
+    status.access = 200;
+    historyBody = { hosts: [] };
+    queue.hosts[0].queue.items.pop();
+    await home.refresh();
   }
 });

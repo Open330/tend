@@ -14,14 +14,23 @@ installing Tend and before starting `tendd`.
     python3 scripts/migrate-from-muxa.py            # show the plan
     python3 scripts/migrate-from-muxa.py --apply    # do it
 
+On Windows it also covers %APPDATA%\\muxa and %LOCALAPPDATA%\\muxa, the
+PowerShell profiles, rmux's config, the Claude and Codex homes under
+%APPDATA%\\aas\\profiles, the muxad process and Muxa's Task Scheduler tasks:
+
+    py scripts\\migrate-from-muxa.py              # show the plan
+    py scripts\\migrate-from-muxa.py --apply      # do it
+
 Standard library only; needs Python 3.8+. TOML files (Tend's config.toml,
-Codex's config.toml) are only edited under Python 3.11+, which can check the
-result; with an older Python they are reported for a manual edit.
+Codex's config.toml) are only edited when the result can be checked: Python
+3.11+, or an older one with the `tomli` parser (pip carries a copy). Otherwise
+they are reported for a manual edit.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import json
 import os
 import platform
@@ -37,12 +46,58 @@ from pathlib import Path
 try:  # Python 3.11+
     import tomllib
 except ImportError:  # pragma: no cover
-    tomllib = None
+    try:  # the same parser, installed or as pip carries it
+        import tomli as tomllib
+    except ImportError:
+        try:
+            from pip._vendor import tomli as tomllib
+        except ImportError:
+            tomllib = None
 
 HOME = Path.home()
 MACOS = platform.system() == "Darwin"
+WINDOWS = platform.system() == "Windows"
 STAMP = time.strftime("%Y%m%d-%H%M%S")
-UID = os.getuid()
+UID = os.getuid() if hasattr(os, "getuid") else None
+APPDATA = Path(os.environ.get("APPDATA") or HOME / "AppData/Roaming")
+LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData/Local")
+
+
+def account_home() -> Path | None:
+    """The signed-in account's profile folder, whatever USERPROFILE says."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32, advapi32, userenv = (ctypes.WinDLL(n) for n in ("kernel32", "advapi32", "userenv"))
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        userenv.GetUserProfileDirectoryW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            return None
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        found = userenv.GetUserProfileDirectoryW(token, buffer, ctypes.byref(size))
+        kernel32.CloseHandle(token)
+        return Path(buffer.value) if found else None
+    except (OSError, AttributeError):
+        return None
+
+
+def redirected_profile() -> bool:
+    """Windows: the profile variables point somewhere other than this
+    account's own folder (a test or a scratch setup). Processes, scheduled
+    tasks, the registry and live rmux servers belong to the real account, so
+    they are then left alone. Fails closed when the account is unknown."""
+    if not WINDOWS:
+        return False
+    home = account_home()
+    if home is None:
+        return True
+    root = os.path.normcase(os.path.abspath(home))
+    inside = [os.path.normcase(os.path.abspath(p)).startswith(root + os.sep) for p in (APPDATA, LOCALAPPDATA)]
+    return os.path.normcase(os.path.abspath(HOME)) != root or not all(inside)
 
 OLD_SERVICE = "dev.muxa.mac.ask-provider"
 NEW_SERVICE = "dev.tend.mac.ask-provider"
@@ -76,8 +131,13 @@ PATH_FRAGMENTS = [
     (re.compile(r"\bmuxa(-\d+)?\.sock\b"), r"tend\1.sock"),
     (re.compile(r"/tmp/muxad\.(log|err)\b"), r"/tmp/tendd.\1"),
 ]
+# The same directories as Windows paths spell them: one or (inside a JSON or
+# TOML string) two backslashes, or forward slashes.
+PATH_FRAGMENTS.append((re.compile(
+    r"((?:AppData(?:\\{1,2}|/)(?:Roaming|Local)|%(?:LOCAL)?APPDATA%|\$env:(?:LOCAL)?APPDATA)(?:\\{1,2}|/))"
+    r"muxa(?=\\|/|\"|'|\s|$)", re.I), r"\1tend"))
 # The CLI and daemon as a bare command word, not part of a path or a name.
-COMMAND_WORD = re.compile(r"(?<![\w./@-])muxa(d?)(?![\w.-])")
+COMMAND_WORD = re.compile(r"(?<![\w./\\@-])muxa(d?)((?:\.exe)?)(?![\w.-])")
 ENV_NAME = re.compile(r"\bMUXA_([A-Z0-9_]+)")
 TMUX_OPTION = re.compile(r"@muxa([_-])")
 # MCP tool names in prompt templates, skills and permission rules:
@@ -90,35 +150,47 @@ MCP_TOOL = re.compile(r"(?<![\w./@-])muxa_(?=[a-z])")
 def moved_paths(text: str) -> str:
     for src, dst in MOVES:
         variants = [(src, dst)]
-        if src.startswith(str(HOME) + "/"):
-            rel_s, rel_d = src[len(str(HOME)):], dst[len(str(HOME)):]
+        if os.sep == "\\":
+            variants += [(src.replace("\\", sep), dst.replace("\\", sep)) for sep in ("/", "\\\\")]
+        if src.startswith(str(HOME) + os.sep):
+            rel_s = src[len(str(HOME)):].replace(os.sep, "/")
+            rel_d = dst[len(str(HOME)):].replace(os.sep, "/")
             variants += [("~" + rel_s, "~" + rel_d), ("$HOME" + rel_s, "$HOME" + rel_d)]
         for s, d in variants:
-            text = re.sub(re.escape(s) + r"(?=/|\"|'|\s|$)", lambda _m, d=d: d, text, flags=re.M)
+            text = re.sub(re.escape(s) + r"(?=/|\\|\"|'|\s|$)", lambda _m, d=d: d, text, flags=re.M)
     return text
 
 
-def rename_executable(command: str) -> str:
-    """`muxa …`, `/opt/bin/muxa …` or `…/muxad` as the program of a command
-    line: rename the program, keep its directory and the arguments."""
-    match = re.match(r"\s*[\"']?(\S*?)[\"']?(?:\s|$)", command)
-    if not match:
-        return command
-    program = match.group(1)
-    head, slash, base = program.rpartition("/")
-    if base not in ("muxa", "muxad"):
-        return command
-    renamed = head + slash + ("tend" if base == "muxa" else "tendd")
-    return command[:match.start(1)] + renamed + command[match.end(1):]
+OLD_PROGRAM = re.compile(r"muxa(d?)((?:\.exe)?)", re.I)
 
 
 def rename_program_path(path: str) -> str:
     """An MCP `command` or a fleet `tend_path` is the executable itself, spaces
-    and all: rename only its file name."""
-    head, slash, base = path.rpartition("/")
-    if base in ("muxa", "muxad"):
-        return head + slash + ("tend" if base == "muxa" else "tendd")
-    return path
+    and all: rename only its file name. A Windows path into a folder that has
+    no Tend binary (~\\.cargo\\bin after installing a release) becomes the bare
+    name, found on PATH."""
+    cut = max(path.rfind("/"), path.rfind("\\")) + 1
+    head, base = path[:cut], path[cut:]
+    match = OLD_PROGRAM.fullmatch(base)
+    if not match:
+        return path
+    renamed = "tend" + ("d" if match.group(1) else "") + match.group(2)
+    if WINDOWS and re.match(r"[A-Za-z]:", head):
+        target = head.replace("\\\\", "\\") + renamed
+        if not os.path.exists(target if match.group(2) else target + ".exe"):
+            return renamed[:len(renamed) - len(match.group(2))]
+    return head + renamed
+
+
+def rename_executable(command: str) -> str:
+    """`muxa …`, `/opt/bin/muxa …`, `"C:\\…\\muxa.exe" …` or `…/muxad` as the
+    program of a command line: rename the program, keep the arguments."""
+    match = re.match(r"\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))", command)
+    if not match:
+        return command
+    group = next(i for i in (1, 2, 3) if match.group(i) is not None)
+    renamed = rename_program_path(match.group(group))
+    return command[:match.start(group)] + renamed + command[match.end(group):]
 
 
 def config_toml(text: str) -> str:
@@ -138,7 +210,9 @@ def surgical_rename(text: str) -> str:
     """For files that mix Muxa's entries with the user's own: rename commands,
     env vars, tmux options and Muxa's own paths, but leave other values (a
     repo checked out at ~/code/muxa, a cwd, a URL) alone. Muxa's managed
-    blocks are its own text and are renamed in full."""
+    blocks are its own text and are renamed in full, or dropped when `tend
+    init` already wrote the same block."""
+    text = drop_duplicate_blocks(text)
     out, inside = [], False
     for line in text.splitlines(keepends=True):
         if ">>> muxa managed (" in line:
@@ -156,12 +230,85 @@ def surgical_rename(text: str) -> str:
             line = TMUX_OPTION.sub(r"@tend\1", line)
             line = MCP_SERVER_PREFIX.sub(lambda m: "mcp__tend__" + ("tend_" if m.group(1) else ""), line)
             line = MCP_TOOL.sub("tend_", line)
-            line = COMMAND_WORD.sub(lambda m: "tend" + ("d" if m.group(1) else ""), line)
+            line = COMMAND_WORD.sub(lambda m: "tend" + ("d" if m.group(1) else "") + m.group(2), line)
             line = line.replace("muxa-collaboration", "tend-collaboration")
         if inside and "<<< tend managed (" in line:
             inside = False
         out.append(line)
     return "".join(out)
+
+
+MANAGED_BLOCK = re.compile(
+    r"^[^\n]*>>> muxa managed \(([^)\n]*)\) >>>[^\n]*\n.*?<<< muxa managed \(\1\) <<<[^\n]*(?:\n|$)(?:\r?\n)?",
+    re.M | re.S)
+
+
+def drop_duplicate_blocks(text: str) -> str:
+    """Renaming a Muxa managed block next to Tend's own block of the same
+    name would leave two: remove Muxa's instead."""
+    return MANAGED_BLOCK.sub(
+        lambda m: "" if f">>> tend managed ({full_rename(m.group(1))}) >>>" in text else m.group(0), text)
+
+
+def bare_command(command: str) -> str:
+    """A hook command line with its program reduced to the name, for telling
+    whether two entries run the same thing."""
+    match = re.match(r"\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))(.*)", command, re.S)
+    if not match:
+        return command
+    program = next(g for g in match.group(1, 2, 3) if g is not None)
+    program = re.sub(r"\.exe$", "", re.split(r"[\\/]", program)[-1], flags=re.I)
+    return " ".join([program] + match.group(4).split())
+
+
+def is_old_command(command: str) -> bool:
+    return re.match(r"muxad?(\s|$)", bare_command(command)) is not None
+
+
+def renamed_command(command: str) -> str:
+    return bare_command(surgical_rename(rename_executable(command)))
+
+
+def matcher_of(group: dict):
+    matcher = group.get("matcher")
+    return None if matcher in (None, "", "*") else matcher
+
+
+def tend_commands(groups: list) -> set:
+    return {(matcher_of(g), bare_command(h.get("command", "")))
+            for g in groups if isinstance(g, dict)
+            for h in g.get("hooks") or [] if isinstance(h, dict)}
+
+
+def drop_duplicate_hooks(hooks):
+    """`{event: [{matcher, hooks: [{command}]}]}` where `tend init` already
+    added Tend's hook beside Muxa's: remove Muxa's entry, since renaming it
+    would run the Tend hook twice."""
+    if not isinstance(hooks, dict):
+        return hooks
+    out = {}
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            out[event] = groups
+            continue
+        have_already = tend_commands(groups)
+        kept = []
+        for group in groups:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                entries = [h for h in group["hooks"] if not (
+                    isinstance(h, dict) and is_old_command(str(h.get("command", "")))
+                    and (matcher_of(group), renamed_command(str(h["command"]))) in have_already)]
+                if not entries and group["hooks"]:
+                    continue
+                if len(entries) != len(group["hooks"]):
+                    group = {**group, "hooks": entries}
+            kept.append(group)
+        out[event] = kept
+    return out
+
+
+def fix_hooks(node):
+    return fix_commands(drop_duplicate_hooks(node))
 
 
 def json_strings(value, fn):
@@ -229,7 +376,7 @@ def atomic_write(path: Path, text: str):
     mode = path.stat().st_mode & 0o7777 if path.exists() else 0o600
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tend-migrate-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
@@ -245,6 +392,7 @@ class Migration:
         self.verbose = verbose
         self.done = 0
         self.notes: list[str] = []
+        self.daemon_left_running = False
 
     def step(self, what: str):
         self.done += 1
@@ -262,7 +410,7 @@ class Migration:
             return
         try:
             with owner_lock(target):
-                old = target.read_text(encoding="utf-8")
+                old = read_text(target)
                 new = transform(old)
                 if new == old:
                     return False
@@ -271,45 +419,59 @@ class Migration:
                     if len(self.notes) > noted:
                         pass  # the validator already explained why
                     elif tomllib is None:
-                        self.note(f"{path} needs renaming, but editing TOML safely needs Python 3.11+. "
+                        self.note(f"{path} needs renaming, but editing TOML safely needs Python 3.11+ (or tomli). "
                                   f"Run the script with python3.11 (or newer), or edit it by hand.")
                     else:
                         self.note(f"{path}: the renamed file would not parse, so it was left unchanged. Edit it by hand.")
                     return
                 self.step(f"rewrite {path}" + (f" (→ {target})" if target != path else ""))
                 if self.verbose:
-                    for a, b in zip(old.splitlines(), new.splitlines()):
-                        if a != b:
-                            print(f"      - {a.strip()[:110]}\n      + {b.strip()[:110]}")
+                    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0):
+                        if line[:1] in "-+" and line[:3] not in ("---", "+++") and line[1:].strip():
+                            print(f"      {line[0]} {line[1:].strip()[:110]}")
                 if not self.apply:
                     return True
-                if target.read_text(encoding="utf-8") != old:
+                if read_text(target) != old:
                     self.note(f"{path} changed while migrating; run the script again.")
                     return False
                 shutil.copy2(target, target.with_name(f"{target.name}.muxa-migrate-{STAMP}"))
                 atomic_write(target, new)
                 return True
-        except (UnicodeDecodeError, PermissionError):
+        except UnicodeDecodeError:
+            if WINDOWS and b"m\0u\0x\0a\0" in target.read_bytes():
+                self.note(f"{path} is UTF-16 and mentions muxa; edit it by hand.")
+            return
+        except PermissionError:
             return
         except RuntimeError as err:
             self.note(str(err))
 
     def edit_json(self, path: Path, transform):
         def text_transform(text: str) -> str:
+            bom = "\ufeff" if text.startswith("\ufeff") else ""
+            newline = "\r\n" if "\r\n" in text else "\n"
+            text_in, text = text, text[len(bom):]
             try:
                 data = json.loads(text)
             except json.JSONDecodeError:
                 self.note(f"{path} is not valid JSON; check it by hand for muxa entries.")
-                return text
+                return text_in
             new = transform(json.loads(text))
-            return text if new == data else json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+            if new == data:
+                return text_in
+            return bom + (json.dumps(new, indent=2, ensure_ascii=False) + "\n").replace("\n", newline)
         self.edit(path, text_transform)
 
     def move(self, src: Path, dst: Path):
         if not src.exists() and not src.is_symlink():
             return
         if dst.exists() and (not dst.is_dir() or any(dst.iterdir())):
-            self.note(f"{dst} already exists, so {src} was left in place. Merge them by hand.")
+            only = sorted(p.name for p in src.iterdir() if not (dst / p.name).exists()) if src.is_dir() else []
+            self.note(f"{dst} already exists, so {src} was left in place. Merge them by hand."
+                      + (f" Only in {src.name}: {', '.join(only)}." if only and WINDOWS else ""))
+            return
+        if WINDOWS and self.apply and self.daemon_left_running:
+            self.note(f"{src} was not moved because muxad is still running. Stop it and run the script again.")
             return
         MOVES.append((str(src), str(dst)))
         self.step(f"move {src} → {dst}")
@@ -317,14 +479,25 @@ class Migration:
             if dst.exists():
                 dst.rmdir()
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
+            if WINDOWS:
+                # A rename fails whole when a file is open; shutil.move would
+                # copy and then delete half of the directory.
+                try:
+                    os.rename(src, dst)
+                except OSError as err:
+                    MOVES.pop()
+                    self.done -= 1
+                    self.note(f"could not move {src} (is a Muxa program still running?): {err}")
+            else:
+                shutil.move(str(src), str(dst))
 
     def run(self, cmd: list[str], label: str) -> bool:
         """Run one service command; a failure is reported, never shown as done."""
         self.step(label)
         if not self.apply:
             return True
-        done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              errors="replace")
         if done.returncode != 0:
             why = (done.stderr.strip().splitlines() or ["exit status %d" % done.returncode])[-1]
             self.note(f"{label} failed: {why[:160]}")
@@ -336,6 +509,156 @@ class Migration:
         if self.apply:
             shutil.copy2(path, path.with_name(f"{path.name}.muxa-migrate-{STAMP}"))
             path.unlink()
+
+
+def read_text(path: Path) -> str:
+    """With its line endings as they are, so a rewrite keeps them."""
+    with open(path, encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+# --------------------------------------------------------------------------- #
+# Windows: processes, Task Scheduler, profile folders
+# --------------------------------------------------------------------------- #
+
+def powershell(script: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    """Windows PowerShell without a profile. PSModulePath is dropped: one
+    inherited from PowerShell 7 hides 5.1's ScheduledTasks module."""
+    environ = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    environ.update(env or {})
+    script = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script
+    try:
+        return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=90, env=environ)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return subprocess.CompletedProcess([], 1, "", str(err))
+
+
+def powershell_json(script: str) -> list | None:
+    done = powershell(script)
+    if done.returncode != 0:
+        return None
+    if not done.stdout.strip():
+        return []
+    try:
+        data = json.loads(done.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, list) else [data]
+
+
+# Only this account's processes: another user's muxad is not ours.
+PROCESS_QUERY = (
+    "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+    "Get-CimInstance Win32_Process -Filter \"Name='muxad.exe' OR Name='muxa.exe'\" | "
+    "Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $me } | "
+    "Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress")
+
+TASK_QUERY = (
+    "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+    "Get-ScheduledTask | ForEach-Object { $run=($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) "
+    "-join '; '; if ($_.TaskName -match 'muxa' -or $run -match 'muxad?\\.exe') { [pscustomobject]@{ "
+    "Name=$_.TaskName; Path=$_.TaskPath; Run=$run; "
+    "Mine=($_.TaskName -eq \"muxa-daemon-$me\" -or $_.TaskName -eq 'muxa-restore') } } } | ConvertTo-Json -Compress")
+
+
+def muxa_processes(m: Migration) -> list:
+    found = powershell_json(PROCESS_QUERY)
+    if found is None:
+        m.note("Could not list processes; make sure muxad is stopped before applying.")
+        m.daemon_left_running = True
+        return []
+    return found
+
+
+def stop_windows_services(m: Migration):
+    """Stop muxad and remove Muxa's own logon tasks (each exported first)."""
+    processes = muxa_processes(m)
+    for proc in processes:
+        if proc["Name"].lower() != "muxad.exe":
+            continue
+        pid = int(proc["ProcessId"])
+        m.step(f"stop the running muxad (pid {pid}, {proc.get('ExecutablePath')})")
+        if not m.apply:
+            continue
+        socket = re.search(r'"?--socket"?\s+(?:"([^"]+)"|([^\s"]+))', proc.get("CommandLine") or "")
+        cli = Path(proc.get("ExecutablePath") or "").with_name("muxa.exe")
+        if socket and cli.is_file():
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run([str(cli), "daemon", "stop", "--socket", socket.group(1) or socket.group(2)],
+                               capture_output=True, timeout=30)
+        stopped = powershell(f"Start-Sleep -Seconds 1; $p=Get-Process -Id {pid} -ErrorAction SilentlyContinue; "
+                             f"if ($p -and $p.ProcessName -eq 'muxad') {{ Stop-Process -Id {pid} -Force; "
+                             f"$p.WaitForExit(5000) | Out-Null; if (-not $p.HasExited) {{ exit 1 }} }}")
+        if stopped.returncode != 0:
+            m.daemon_left_running = True
+            m.note(f"muxad (pid {pid}) is still running; stop it before starting tendd.")
+    others = [str(p["ProcessId"]) for p in processes if p["Name"].lower() == "muxa.exe"]
+    if others:
+        m.note(f"muxa.exe is still running (pid {', '.join(others)}): agents' `muxa mcp` servers or open popups. "
+               f"Restart those agents after migrating.")
+
+    tasks = powershell_json(TASK_QUERY)
+    if tasks is None:
+        m.note("Could not list scheduled tasks; look for muxa entries in Task Scheduler.")
+        return
+    for task in tasks:
+        if not task.get("Mine") or not re.search(r"muxad?(\.exe)?\b", task.get("Run") or "", re.I):
+            m.note(f"scheduled task {task['Path']}{task['Name']} mentions muxa ({task.get('Run')}). "
+                   f"It was left as is; point it at tend or delete it.")
+            continue
+        backup = LOCALAPPDATA / f"{task['Name']}.xml.muxa-migrate-{STAMP}"
+        label = f"unregister the logon task {task['Name']} (saved to {backup})"
+        m.step(label)
+        if m.apply:
+            done = powershell("Export-ScheduledTask -TaskName $env:MIG_TASK -TaskPath $env:MIG_PATH | "
+                              "Set-Content -LiteralPath $env:MIG_BACKUP -Encoding Unicode; "
+                              "Unregister-ScheduledTask -TaskName $env:MIG_TASK -TaskPath $env:MIG_PATH -Confirm:$false",
+                              {"MIG_TASK": task["Name"], "MIG_PATH": task["Path"], "MIG_BACKUP": str(backup)})
+            if done.returncode != 0:
+                m.note(f"{label} failed: {(done.stderr.strip().splitlines() or ['?'])[0][:160]}")
+                continue
+        m.note("For Tend's restore at logon run: tend init --component restore-at-login"
+               if task["Name"] == "muxa-restore" else
+               "For Tend's daemon at logon run install-tend.ps1 (docs/WINDOWS.md).")
+
+
+def documents_dir() -> Path:
+    """Where PowerShell keeps profiles; OneDrive often redirects Documents."""
+    if WINDOWS and not redirected_profile():
+        import winreg
+        with contextlib.suppress(OSError):
+            key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+                return Path(os.path.expandvars(winreg.QueryValueEx(handle, "Personal")[0]))
+    return HOME / "Documents"
+
+
+def powershell_profiles() -> list[Path]:
+    return [documents_dir() / shell / name for shell in ("PowerShell", "WindowsPowerShell")
+            for name in ("profile.ps1", "Microsoft.PowerShell_profile.ps1", "Microsoft.VSCode_profile.ps1")]
+
+
+def aas_homes(marker: tuple) -> list[Path]:
+    """aas keeps one agent home per account."""
+    root = APPDATA / "aas/profiles"
+    if not (WINDOWS and root.is_dir()):
+        return []
+    return [p for p in sorted(root.iterdir()) if any((p / name).is_file() for name in marker)]
+
+
+def report_windows_leftovers(m: Migration):
+    bin_dir = HOME / ".cargo/bin"
+    old = sorted(p.name for p in bin_dir.glob("muxa*.exe*")) if bin_dir.is_dir() else []
+    if old:
+        m.note(f"{bin_dir} still holds {', '.join(old)}. Once Tend works: cargo uninstall muxa-cli muxad, "
+               f"then delete what is left.")
+    for name in ("muxa", "muxad"):
+        path = shutil.which(name)
+        if path and Path(path).parent != bin_dir:
+            m.note(f"{path} is still on PATH. Remove it once Tend works.")
+    if not shutil.which("tend"):
+        m.note("`tend` is not on PATH yet. Install it with install-tend.ps1 (docs/WINDOWS.md).")
 
 
 def systemd_user_available() -> bool:
@@ -352,7 +675,8 @@ def systemd_user_available() -> bool:
 
 def capture(cmd: list[str]) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+        return subprocess.run(cmd, capture_output=True, encoding="utf-8" if WINDOWS else None,
+                              errors="replace", text=True, timeout=20).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -383,6 +707,9 @@ def valid_toml(text: str) -> bool:
 
 def stop_services(m: Migration):
     print("\nServices")
+    if WINDOWS:
+        stop_windows_services(m)
+        return
     if MACOS:
         agents = HOME / "Library/LaunchAgents"
         loaded = capture(["launchctl", "list"])
@@ -554,7 +881,12 @@ def start_services(m: Migration):
 
 def move_directories(m: Migration) -> list[Path]:
     print("\nDirectories")
-    if MACOS:
+    if WINDOWS:
+        # Tend reads config and data from %APPDATA% and keeps its socket and
+        # app state under %LOCALAPPDATA%; XDG overrides win, as in tend.
+        roots = [xdg("XDG_CONFIG_HOME", APPDATA), xdg("XDG_DATA_HOME", APPDATA), LOCALAPPDATA]
+        pairs = [(root / "muxa", root / "tend") for root in dict.fromkeys(roots)]
+    elif MACOS:
         support = HOME / "Library/Application Support"
         data, cfg = xdg("XDG_DATA_HOME", support), xdg("XDG_CONFIG_HOME", support)
         pairs = [(data / "muxa", data / "tend"), (HOME / "Library/Caches/muxa", HOME / "Library/Caches/tend")]
@@ -598,6 +930,8 @@ def rewrite_own_files(m: Migration, dirs: list[Path]):
 
 def codex_homes(extra: list[str]) -> list[Path]:
     homes = [Path(os.environ.get("CODEX_HOME") or HOME / ".codex")] + [Path(p).expanduser() for p in extra]
+    if WINDOWS:
+        homes += [HOME / ".codex"] + aas_homes(("config.toml", "hooks.json", "AGENTS.md"))
     seen, out = set(), []
     for h in homes:
         if h.exists() and h.resolve() not in seen:
@@ -643,6 +977,7 @@ def claude_homes(extra: list[str]) -> list[Path]:
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         homes.append(Path(os.environ["CLAUDE_CONFIG_DIR"]))
     homes += [Path(p).expanduser() for p in extra]
+    homes += aas_homes(("settings.json", ".claude.json", "CLAUDE.md"))
     seen, out = set(), []
     for h in homes:
         if h.exists() and h.resolve() not in seen:
@@ -672,6 +1007,12 @@ MCP_HEADER = r"\[\s*mcp_servers\s*\.\s*(?:{name}|\"{name}\"|'{name}')\s*(\]|\.)"
 
 def migrate_codex_toml(m: Migration, path: Path):
     def transform(text: str) -> str:
+        original = text
+        text = drop_duplicate_codex_hooks(m, path, text)
+        if text is None:
+            return original
+        if any(is_old_command(c) for c in re.findall(r"\bcommand\s*=\s*[\"'](muxa[^\"'\n]*)", text)):
+            m.note(f"{path}: Codex asks once to trust the renamed hooks; approve them.")
         has_tend = re.search(r"(?m)^\s*" + MCP_HEADER.format(name="tend"), text) is not None
         if tomllib is not None:
             with contextlib.suppress(tomllib.TOMLDecodeError):
@@ -711,7 +1052,7 @@ def migrate_codex_toml(m: Migration, path: Path):
             return False
         servers = tomllib.loads(text).get("mcp_servers") or {}
         stale = [name for name, entry in servers.items() if name != "muxa" and isinstance(entry, dict)
-                 and os.path.basename(str(entry.get("command", ""))) in ("muxa", "muxad")]
+                 and OLD_PROGRAM.fullmatch(re.split(r"[\\/]", str(entry.get("command", "")))[-1])]
         if stale:
             m.note(f"{path}: MCP server {', '.join(stale)} would still run a Muxa binary; left unchanged. Edit it by hand.")
             return False
@@ -719,16 +1060,95 @@ def migrate_codex_toml(m: Migration, path: Path):
     m.edit(path, transform, validate=valid)
 
 
+STATE_HEADER = re.compile(r"^(\s*\[\s*hooks\s*\.\s*state\s*\.\s*)([\"'])(.*):([a-z_]+):(\d+):(\d+)\2(\s*\].*)",
+                          re.S)
+
+
+def group_commands(group) -> list[str]:
+    entries = group.get("hooks") if isinstance(group, dict) else None
+    return [str(h.get("command", "")) for h in entries or [] if isinstance(h, dict)]
+
+
+def drop_duplicate_codex_hooks(m: Migration, path: Path, text: str) -> str:
+    """Codex's `[[hooks.<Event>]]` groups that run Muxa where a Tend group
+    already runs the same event: cut them out, and move the trust records
+    (`[hooks.state.'<file>:<event>:<group>:<hook>']`) of the groups after
+    them, so Codex still trusts Tend's hooks."""
+    if tomllib is None:
+        return text
+    try:
+        hooks = tomllib.loads(text.lstrip("\ufeff")).get("hooks")
+    except tomllib.TOMLDecodeError:
+        return text
+    if not isinstance(hooks, dict):
+        return text
+    removed: dict[str, list[int]] = {}
+    for event, groups in hooks.items():
+        if event == "state" or not isinstance(groups, list):
+            continue
+        have_already = tend_commands(groups)
+        for index, group in enumerate(groups):
+            commands = group_commands(group)
+            doubled = [c for c in commands
+                       if is_old_command(c) and (matcher_of(group), renamed_command(c)) in have_already]
+            if doubled and len(doubled) == len(commands):
+                removed.setdefault(event, []).append(index)
+            elif doubled:
+                m.note(f"{path}: a {event} hook group runs both a duplicated Muxa hook and another command; "
+                       f"remove the Muxa line by hand so the Tend hook does not run twice.")
+    if not removed:
+        return text
+    snake = {re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower(): gone for event, gone in removed.items()}
+    own = os.path.normcase(os.path.abspath(path))
+    out, seen, dropping = [], {}, None
+    for chunk in re.split(r"(?m)^(?=[ \t]*\[)", text):
+        header = chunk.split("\n", 1)[0]
+        group = re.match(r"\s*\[\[\s*hooks\s*\.\s*[\"']?(\w+)[\"']?\s*\]\]", header)
+        if group:
+            event = group.group(1)
+            index = seen[event] = seen.get(event, -1) + 1
+            dropping = event if index in removed.get(event, []) else None
+        elif not (dropping and re.match(r"\s*\[\[?\s*hooks\s*\.\s*[\"']?" + dropping + r"[\"']?\s*\.", header)):
+            dropping = None
+        if dropping:
+            continue
+        state = STATE_HEADER.match(chunk)
+        if state and state.group(4) in snake:
+            key = state.group(3).replace("\\\\", "\\") if state.group(2) == '"' else state.group(3)
+            if os.path.normcase(os.path.abspath(key)) == own:
+                index = int(state.group(5))
+                if index in snake[state.group(4)]:
+                    continue
+                shifted = index - sum(1 for i in snake[state.group(4)] if i < index)
+                chunk = (f"{state.group(1)}{state.group(2)}{state.group(3)}:{state.group(4)}:{shifted}:"
+                         f"{state.group(6)}{state.group(2)}{state.group(7)}")
+        out.append(chunk)
+    result = "".join(out)
+    expected = {event: [g for i, g in enumerate(groups) if i not in removed.get(event, [])]
+                for event, groups in hooks.items() if event != "state"}
+    try:
+        got = tomllib.loads(result.lstrip("\ufeff")).get("hooks") or {}
+    except tomllib.TOMLDecodeError:
+        got = None
+    if got is None or any(got.get(event, []) != groups for event, groups in expected.items()):
+        m.note(f"{path}: could not remove the duplicated Muxa hooks safely; left unchanged. Edit it by hand.")
+        return None
+    return result
+
+
 def migrate_agents(m: Migration, extra_claude: list[str], extra_codex: list[str]):
     print("\nAgent integrations")
     homes = claude_homes(extra_claude)
     for home in homes:
         def fix_settings(d):
-            for key in ("hooks", "statusLine"):
-                if key in d:
-                    d[key] = fix_commands(d[key])
+            if "hooks" in d:
+                d["hooks"] = fix_hooks(d["hooks"])
+            if "statusLine" in d:
+                d["statusLine"] = fix_commands(d["statusLine"])
             return d
         m.edit_json(home / "settings.json", fix_settings)
+        if WINDOWS:
+            m.edit_json(home / "settings.local.json", fix_settings)
         m.edit(home / "CLAUDE.md", surgical_rename)
         migrate_skill_link(m, home / "skills")
     for claude_json in dict.fromkeys([HOME / ".claude.json", *[h / ".claude.json" for h in homes]]):
@@ -743,12 +1163,14 @@ def migrate_agents(m: Migration, extra_claude: list[str], extra_codex: list[str]
 
     for codex in codex_homes(extra_codex):
         migrate_codex_toml(m, codex / "config.toml")
+        m.edit_json(codex / "hooks.json",
+                    lambda d: {**d, **({"hooks": fix_hooks(d["hooks"])} if "hooks" in d else {})})
         for name in ("AGENTS.md", "AGENTS.override.md"):
             m.edit(codex / name, surgical_rename)
     migrate_skill_link(m, HOME / ".agents/skills")
 
     m.edit_json(HOME / ".gemini/settings.json",
-                lambda d: {**d, **({"hooks": fix_commands(d["hooks"])} if "hooks" in d else {})})
+                lambda d: {**d, **({"hooks": fix_hooks(d["hooks"])} if "hooks" in d else {})})
 
     def fix_agy(d):
         if isinstance(d, dict) and "muxa" in d:
@@ -784,7 +1206,11 @@ def migrate_skill_link(m: Migration, skills_dir: Path):
     target = surgical_rename(os.readlink(old)).replace("muxa-collaboration", "tend-collaboration")
     m.step(f"relink {new} → {target}")
     if m.apply:
-        new.symlink_to(target)
+        try:
+            new.symlink_to(target, target_is_directory=True)
+        except OSError as err:
+            m.note(f"could not create the link {new} ({err}); run tend init to install the skill.")
+            return
         old.unlink()
 
 
@@ -793,6 +1219,11 @@ def migrate_shell_and_tmux(m: Migration):
     for rc in (HOME / ".zshrc", HOME / ".zprofile", HOME / ".zshenv", HOME / ".bashrc", HOME / ".bash_profile",
                HOME / ".profile", HOME / ".config/fish/config.fish"):
         m.edit(rc, surgical_rename)
+    if WINDOWS:
+        for profile in powershell_profiles():
+            m.edit(profile, surgical_rename)
+        if m.edit(APPDATA / "rmux/rmux.conf", surgical_rename):
+            EDITED_MUX_CONFS.append(APPDATA / "rmux/rmux.conf")
     for conf in (HOME / ".tmux.conf", xdg("XDG_CONFIG_HOME", HOME / ".config") / "tmux/tmux.conf", HOME / ".rmux.conf"):
         if m.edit(conf, surgical_rename):
             EDITED_MUX_CONFS.append(conf)
@@ -820,7 +1251,7 @@ def reload_mux_configs(m: Migration):
         if not capture(prefix + ["list-sessions", "-F", "#{session_id}"]).strip():
             continue
         for conf in EDITED_MUX_CONFS:
-            if conf.name == ".rmux.conf" and prefix[0] != "rmux":
+            if conf.name in (".rmux.conf", "rmux.conf") and prefix[0] != "rmux":
                 continue
             m.run(prefix + ["source-file", str(conf)], f"{' '.join(prefix)}: reload {conf}")
 
@@ -972,6 +1403,12 @@ def report_custom_jobs(m: Migration):
 
 
 def report_leftovers(m: Migration):
+    env = sorted(k for k in os.environ if k.startswith("MUXA_"))
+    if env:
+        m.note("This shell still exports " + ", ".join(env) + ". Open a new shell after migrating.")
+    if WINDOWS:
+        report_windows_leftovers(m)
+        return
     for name in ("muxa", "muxad"):
         path = shutil.which(name)
         if path:
@@ -980,9 +1417,6 @@ def report_leftovers(m: Migration):
             m.note(f"{path} is still on PATH. Remove it once Tend works ({how}).")
     if not shutil.which("tend"):
         m.note("`tend` is not on PATH yet. Install it first: brew install open330/tap/tend")
-    env = sorted(k for k in os.environ if k.startswith("MUXA_"))
-    if env:
-        m.note("This shell still exports " + ", ".join(env) + ". Open a new shell after migrating.")
 
 
 def main() -> int:
@@ -1000,6 +1434,9 @@ def main() -> int:
     parser.add_argument("--keychain", metavar="PATH", help=argparse.SUPPRESS)  # tests use a scratch keychain
     parser.add_argument("--only-keychain", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):  # a cp949 console has no "✓"
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     m = Migration(apply=args.apply, verbose=args.verbose)
     print("Migrating Muxa → Tend" + ("" if args.apply else " (plan only; pass --apply to make these changes)"))
@@ -1007,8 +1444,14 @@ def main() -> int:
         migrate_keychain(m, args.keychain)
         print(f"{m.done} keychain changes" + ("" if args.apply else " planned"))
         return 0
+    if redirected_profile() and not args.only_files:
+        args.only_files = True
+        m.note("The profile folders are not this account's own, so processes, scheduled tasks and live "
+               "rmux sessions were left alone.")
     if not args.only_files:
         stop_services(m)
+    elif WINDOWS and args.apply and not redirected_profile():
+        m.daemon_left_running = any(p["Name"].lower() == "muxad.exe" for p in muxa_processes(m))
     dirs = move_directories(m)
     if not args.only_files:
         convert_services(m)
@@ -1030,7 +1473,9 @@ def main() -> int:
     elif args.apply:
         print(f"Done: {m.done} changes. Backups end in .muxa-migrate-{STAMP}.")
         print("Next: open a new shell and restart your agents so their hooks and MCP server call `tend`.")
-        if not NEW_SERVICES and not args.only_files:
+        if WINDOWS:
+            print("Install or upgrade Tend with install-tend.ps1, which registers tendd at logon.")
+        elif not NEW_SERVICES and not args.only_files:
             print("No Muxa service was found to move; run `tend init` to install the tendd service.")
     else:
         print(f"{m.done} changes planned. Run again with --apply to make them.")

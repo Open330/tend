@@ -2123,6 +2123,7 @@ fn observed_environment_is_canonical_and_cross_host_or_socket_ambiguity_is_not_e
     let mut actor = CollaborationConnectionActor {
         client_kind: CollaborationClientKind::Mcp,
         caller_pid: None,
+        caller_born: None,
         caller_uid: None,
         caller_gid: None,
         executable: None,
@@ -2186,6 +2187,7 @@ async fn observed_scan_is_handed_off_once() {
     let mut actor = CollaborationConnectionActor {
         client_kind: CollaborationClientKind::Cli,
         caller_pid: Some(std::process::id()),
+        caller_born: crate::adapters::proc_ancestry::process_born(std::process::id()),
         caller_uid: None,
         caller_gid: None,
         executable: None,
@@ -2331,6 +2333,7 @@ fn caller_pane_mismatch_is_audit_evidence_not_a_refusal() {
     let actor = CollaborationConnectionActor {
         client_kind: CollaborationClientKind::Cli,
         caller_pid: Some(77),
+        caller_born: None,
         caller_uid: Some(1000),
         caller_gid: Some(1000),
         executable: Some("tend".into()),
@@ -2889,11 +2892,8 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
     assert_eq!(request.run_id.as_deref(), Some("tmux:default:@1"));
     let provenance = request.provenance.as_ref().unwrap();
     assert_eq!(provenance.client_kind, CollaborationClientKind::Watch);
-    // Peer credentials come from `SO_PEERCRED`; a host whose transport
-    // cannot report them leaves this `None` by design — see
-    // `transport::PeerIdentity`. `client_kind` above is declared by the
-    // client itself, so it holds either way.
-    #[cfg(unix)]
+    // The pid comes from the transport (`transport::PeerIdentity`);
+    // `client_kind` above is declared by the client itself.
     assert_eq!(provenance.caller_pid, Some(std::process::id()));
     assert_eq!(
         provenance.origin_match,

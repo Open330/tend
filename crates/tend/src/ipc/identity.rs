@@ -105,6 +105,9 @@ pub(super) fn promote_purpose_targets(
 pub(super) struct CollaborationConnectionActor {
     pub(super) client_kind: CollaborationClientKind,
     pub(super) caller_pid: Option<u32>,
+    /// Windows: when `caller_pid` was created, read at accept, so a later
+    /// check cannot land on a process that reused the pid.
+    pub(super) caller_born: Option<u64>,
     pub(super) caller_uid: Option<u32>,
     pub(super) caller_gid: Option<u32>,
     pub(super) executable: Option<String>,
@@ -122,12 +125,51 @@ pub(super) struct CollaborationConnectionActor {
 }
 
 impl CollaborationConnectionActor {
+    /// `caller_pid`, while it still names the process that connected.
+    pub(super) fn live_pid(&self) -> Option<u32> {
+        let pid = self.caller_pid?;
+        if cfg!(windows) {
+            let born = self.caller_born?;
+            (crate::adapters::proc_ancestry::process_born(pid) == Some(born)).then_some(pid)
+        } else {
+            Some(pid)
+        }
+    }
+
+    /// Whether the daemon's own process connected, as its Fleet runtime does
+    /// (and a test with an in-process daemon). Whatever started the daemon,
+    /// that is not an agent asking, so where ancestry only narrows who counts
+    /// as the person it is not consulted. The pid is the kernel's answer.
+    pub(super) fn is_this_daemon(&self) -> bool {
+        self.caller_pid == Some(std::process::id())
+    }
+
+    /// Who the connecting process runs for, from the processes above it.
+    pub(super) async fn ancestry_caller(&self) -> Option<crate::adapters::proc_ancestry::Caller> {
+        let pid = self.caller_pid?;
+        #[cfg(windows)]
+        let born = self.caller_born?;
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            {
+                crate::adapters::proc_ancestry::caller_in_ancestry_since(pid, born)
+            }
+            #[cfg(not(windows))]
+            {
+                crate::adapters::proc_ancestry::caller_in_ancestry(pid)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub(super) async fn observe_pane(&mut self, backends: &[SharedBackend]) {
         if self.pane_observed {
             return;
         }
         self.pane_observed = true;
-        let Some(pid) = self.caller_pid else {
+        let Some(pid) = self.live_pid() else {
             return;
         };
         let pane_backends = backends.to_vec();
@@ -135,7 +177,9 @@ impl CollaborationConnectionActor {
             let borrowed = crate::adapters::proc_ancestry::under_shared_codex_app_server(pid);
             let scan = RequestPaneScan::take(&pane_backends);
             let observed = observed_process_pane(pid, &pane_backends, &scan);
-            (observed, scan, borrowed)
+            // An unreadable environment may hide the pane, so it is not
+            // "no pane".
+            (observed, scan, borrowed || !environment_readable(pid))
         })
         .await
         else {
@@ -184,6 +228,7 @@ pub(super) fn observe_collaboration_actor(stream: &Stream) -> CollaborationConne
     CollaborationConnectionActor {
         client_kind: process_kind,
         caller_pid,
+        caller_born: caller_pid.and_then(crate::adapters::proc_ancestry::process_born),
         caller_uid,
         caller_gid,
         executable,
@@ -359,9 +404,56 @@ pub(super) fn process_environment_pane(pid: u32) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows: the pane variable survives what breaks a process chain there (an
+/// intermediate parent that exited).
+#[cfg(windows)]
+pub(super) fn process_environment_pane(pid: u32) -> Option<String> {
+    let environment = process_environment(pid);
+    ["TMUX_PANE", "RMUX_PANE"].iter().find_map(|name| {
+        environment.iter().find_map(|(key, value)| {
+            (key.eq_ignore_ascii_case(name) && value.starts_with('%')).then(|| value.clone())
+        })
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) fn process_environment_pane(_pid: u32) -> Option<String> {
     None
+}
+
+#[cfg(windows)]
+fn process_environment(pid: u32) -> Vec<(String, String)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    system.process(pid).map_or_else(Vec::new, |process| {
+        process
+            .environ()
+            .iter()
+            .filter_map(|entry| {
+                let entry = entry.to_string_lossy();
+                let (key, value) = entry.split_once('=')?;
+                Some((key.to_owned(), value.to_owned()))
+            })
+            .collect()
+    })
+}
+
+/// Whether the caller's environment could be asked for its pane. Every
+/// Windows process has one, so an empty answer is a failed read.
+#[cfg(windows)]
+fn environment_readable(pid: u32) -> bool {
+    !process_environment(pid).is_empty()
+}
+
+#[cfg(not(windows))]
+fn environment_readable(_pid: u32) -> bool {
+    true
 }
 
 /// The caller's executable and client kind, read once when the connection

@@ -828,7 +828,13 @@ async fn no_socket_request_tool_or_command_turns_it_on() {
         let mut found: Vec<String> = files
             .iter()
             .filter(|path| std::fs::read_to_string(path).unwrap().contains(needle))
-            .map(|path| path.strip_prefix(crates).unwrap().display().to_string())
+            .map(|path| {
+                path.strip_prefix(crates)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            })
             .filter(|path| !path.ends_with("/tests.rs") && !path.ends_with("tests/standing.rs"))
             .collect();
         found.sort();
@@ -837,7 +843,9 @@ async fn no_socket_request_tool_or_command_turns_it_on() {
     let routes = "tend/src/dashboard/external/routes.rs";
     assert_eq!(naming("SignedInOwner::of("), [routes]);
     assert_eq!(naming(".set_standing("), [routes]);
-    assert_eq!(naming("/standing-text"), [routes]);
+    // Tend for Windows names it only to refuse to forward it.
+    let tray = "tend-app/src/proxy.rs";
+    assert_eq!(naming("/standing-text"), [tray, routes]);
     assert_eq!(naming("set_standing_text"), [routes]);
     let unread = "tend/src/dashboard/external_work/unread.rs";
     assert_eq!(naming("struct SignedInOwner"), [unread]);

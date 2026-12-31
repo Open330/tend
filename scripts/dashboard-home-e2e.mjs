@@ -36,7 +36,8 @@ function check(condition, message) {
 }
 
 async function run(name, contextOptions) {
-  const { layout, ...options } = contextOptions;
+  // The board's lanes, not the default "waiting first" list.
+  const { layout = "emphasis", ...options } = contextOptions;
   const context = await browser.newContext(options);
   if (layout) await context.addInitScript((value) => localStorage.setItem("tend.home.cardLayout", value), layout);
   const page = await context.newPage();

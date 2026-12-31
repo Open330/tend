@@ -611,7 +611,10 @@ mod tests {
 
     #[test]
     fn launch_prefix_expands_home_and_sets_every_variable() {
-        let home = std::env::var("HOME").unwrap();
+        // A Windows console sets no HOME.
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
         let account = profile("work", &[("CODEX_HOME", "~/.codex-work")]);
         assert_eq!(
             account.launch_prefix("codex"),

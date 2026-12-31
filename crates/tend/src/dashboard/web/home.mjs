@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, expiringApprovals, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, unannouncedExpiries, withLater } from "./home-board.mjs";
+import { askerReach, blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, currentReach, digest, expiringApprovals, focusElsewhere, focusItems, followingFocus, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, nextFocus, productOf, tellMessage, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, unannouncedExpiries, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -16,7 +16,8 @@ import { openShareManager } from "./sharing-admin.mjs";
 import { normalizeLogin, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
 import { checkBody, clearPending, dropPending, identityOf, loadPending, pendingEntry, putPending, reconcile } from "./pending-decisions.mjs";
 /// The card layout, a per-browser preference like the Mac's
-/// `tend.home.cardLayout`: "emphasis" (the default) or "compact".
+/// `tend.home.cardLayout`: "focus" (waiting first, the default), or the
+/// board's "emphasis" and "compact".
 const LAYOUT_KEY = "tend.home.cardLayout";
 export const REFRESH_MS = 5000;
 const LANG = languageOf(globalThis.navigator?.languages || [globalThis.navigator?.language || "en"]);
@@ -101,6 +102,12 @@ const state = {
   /// before never lands after.
   accessEpoch: 0,
   revealed: null,
+  /// Waiting first: the list's ids at the last draw, its open folds, what
+  /// became of telling askers, and the shown agent's screen.
+  focusOld: [],
+  focusOpen: { running: false, finished: false },
+  outcomes: [],
+  screen: null,
   timer: null,
   board: null,
 };
@@ -651,6 +658,13 @@ function canMarkReviewed() {
   return state.data.access ? canWrite() : Boolean(state.data.server);
 }
 
+/// Tend for Windows' window. Its proxy refuses finishing a task, allowing a
+/// permission request and typing into an agent (tend-app `proxy.rs`), so none
+/// is offered there.
+function inWindowsApp() {
+  return window.location.origin === "http://tend.localhost";
+}
+
 // ---- Cards -------------------------------------------------------------
 
 function cardKey(unit) {
@@ -691,6 +705,11 @@ async function decide(unit, path, body, done) {
     entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery, hostNode: unit.hostNode });
     keep(key, entry);
   }
+  // The asker hears a result's choice after tendd records it, as it was
+  // when the card was opened.
+  const message = path.includes("/reviews/") && !inWindowsApp() ? tellMessage(unit.detail || unit.title, body) : null;
+  const opened = !message ? null
+    : (state.composer?.key === key && state.composer.reach) || askerReach(currentBoard({ filtered: false }), unit);
   // What comes back after access changed is not the next person's to see.
   const epoch = state.accessEpoch;
   try {
@@ -703,6 +722,7 @@ async function decide(unit, path, body, done) {
     if (keyed) keep(key, null, sent.submission);
     if (startRecovery && entry) settleKept(entry, response.receipt);
     else state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
+    if (message) await tellAsker(unit, message, opened);
     setTimeout(refresh, 400);
   } catch (error) {
     if (epoch !== state.accessEpoch) return;
@@ -729,6 +749,71 @@ async function decide(unit, path, body, done) {
     state.busy.delete(key);
     render();
   }
+}
+
+function reachWords(reach, unit) {
+  const words = { unseen: S.reachUnseen, host: S.reachHost(unit.host), terminal: S.reachTerminal, choice: S.reachChoice,
+    working: S.reachWorking, prompt: S.reachPrompt, moved: S.reachMoved };
+  return words[reach.why] || S.reachPrompt;
+}
+
+/// What pressing does, before it is pressed (FleetDecisionDelivery.caption).
+function tellNote(unit, returning, reach) {
+  if (inWindowsApp()) return el("p", "tell-note", S.tellInBrowser);
+  const name = reach?.name || S.theAgent;
+  const words = returning
+    ? (reach?.ready ? S.tellReturnReady : S.tellReturnAway)
+    : (reach?.ready ? S.tellReady : S.tellAway);
+  const closes = !returning && unit.work ? ` ${S.tellClosesTask}` : "";
+  return el("p", "tell-note", `${words(name)}${closes}`);
+}
+
+/// Types the recorded choice into the agent that asked, through the gated
+/// `/api/home/tell`: that session, at its prompt, with no dialog on screen.
+/// A failure is said and never retried: the text may already be there.
+async function tellAsker(unit, text, opened) {
+  const epoch = state.accessEpoch;
+  const reach = currentReach(opened, askerReach(currentBoard({ filtered: false }), unit));
+  let problem = null;
+  if (!reach.ready) {
+    problem = reachWords(reach, unit);
+  } else {
+    try {
+      const body = { pane: reach.pane, session_id: reach.session, text };
+      if (reach.socket) body.socket = reach.socket;
+      const sent = await write("/api/home/tell", body);
+      if (sent?.submitted === false) problem = S.reachUnsubmitted;
+    } catch (error) {
+      const said = String(error.message || "");
+      if (error.status === 0 || said.includes("may have been typed")) problem = S.reachUnknown;
+      else if ([401, 403, 404].includes(error.status)) problem = S.reachRefused;
+      else if (said.startsWith("session mismatch")) problem = S.reachMoved;
+      else if (said.startsWith("target_not_idle")) problem = said.includes("choice or a permission") ? S.reachChoice : S.reachPrompt;
+      else problem = said;
+    }
+  }
+  if (epoch !== state.accessEpoch) return;
+  const name = reach.name || opened.name || S.theAgent;
+  // One the agent got says nothing more once there is a newer one.
+  state.outcomes = [{ id: cardKey(unit), title: unit.title, name, problem },
+    ...state.outcomes.filter((item) => item.problem && item.id !== cardKey(unit)).slice(0, 4)];
+  renderOutcomes();
+}
+
+function renderOutcomes() {
+  const box = $("outcomes");
+  box.hidden = !state.outcomes.length;
+  box.replaceChildren(...state.outcomes.map((item) => {
+    const row = el("div", `outcome-row${item.problem ? " failed" : ""}`);
+    const dismiss = button("", () => {
+      state.outcomes = state.outcomes.filter((other) => other !== item);
+      renderOutcomes();
+    }, "btn ghost icon-only", "xmark");
+    dismiss.setAttribute("aria-label", S.close);
+    row.append(icon(item.problem ? "exclaim" : "check"),
+      el("span", null, `${item.problem ? S.notTold(item.name, item.problem) : S.told(item.name)} · ${item.title}`), dismiss);
+    return row;
+  }));
 }
 
 /// The task's path under `/api/tasks/`.
@@ -921,6 +1006,7 @@ function openComposer(unit, mode, prefill = null, option = null, surface = "boar
   // One composer, on the copy of the card it was opened from: a task's
   // page shows its decisions again beside the board.
   state.composer = { key, mode, option, surface };
+  if (unit.decision === "review") state.composer.reach = askerReach(currentBoard({ filtered: false }), unit);
   if (prefill != null) state.drafts.set(draftKey(key, mode, option), prefill);
   render();
   const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"][data-surface="${surface}"]`);
@@ -996,6 +1082,7 @@ function composer(unit) {
     }
   });
   sync();
+  if (unit.decision === "review") box.append(tellNote(unit, mode === "return", state.composer.reach));
   box.append(area, row);
   return box;
 }
@@ -1156,6 +1243,9 @@ function answering(unit, surface = "board") {
       list.append(row);
     });
     nodes.push(list);
+    if (unit.decision === "review" && state.composer?.key !== key) {
+      nodes.push(tellNote(unit, false, askerReach(currentBoard({ filtered: false }), unit)));
+    }
   }
   if (state.composer?.key === key && (state.composer.surface || "board") === surface) {
     nodes.push(composer(unit));
@@ -1364,9 +1454,9 @@ function decidedCard(unit) {
   if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
   if (unit.task) {
-    card.append(unit.canFinishTask && !state.readOnly
+    card.append(unit.canFinishTask && !state.readOnly && !inWindowsApp()
       ? finishActions(unit)
-      : el("p", "task-note", S.askFinishOperator(unit.host)));
+      : el("p", "task-note", unit.canFinishTask && inWindowsApp() ? S.finishInBrowser : S.askFinishOperator(unit.host)));
   }
   card.append(metaLine("finished", [
     icon(unit.decision === "question" ? "question" : "checklist"),
@@ -1409,12 +1499,13 @@ function permissionCards(unit) {
       }
     };
     if (!state.results.get(key)?.ok && canDecide()) {
-      if (canOperate()) {
+      if (canOperate() && !inWindowsApp()) {
         actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
       }
       actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
       for (const control of actions.children) control.disabled = state.busy.has(key);
       card.append(actions);
+      if (inWindowsApp()) card.append(el("p", "sub", S.allowInBrowser));
     }
     const result = resultLine(key);
     if (result) card.append(result);
@@ -1754,20 +1845,7 @@ function renderLane(lane, data) {
   }
   if (lane === "needsYou") {
     body.append(approvalExpiryBox());
-    if (state.board?.turnTargeting) {
-      const scope = el("div", "turn-filters");
-      const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
-      for (const [label, all] of choices) {
-        const control = button(label, () => {
-          if (state.allTurns !== all) clearOlderPreview();
-          state.allTurns = all;
-          render();
-        }, "btn ghost small");
-        control.setAttribute("aria-pressed", String(state.allTurns === all));
-        scope.append(control);
-      }
-      body.append(scope);
-    }
+    if (state.board?.turnTargeting) body.append(turnScope());
     const kept = keptNotices();
     if (kept) body.append(kept);
   }
@@ -3272,6 +3350,153 @@ function blockerAction(unit, agent, { note, permission } = {}) {
   return box;
 }
 
+/// The shown waiting agent's own screen, read-only, as Waiting first shows
+/// it on the Mac. Typing into it is the pane's own page.
+let screenReading = false;
+let screenNode = null;
+function terminalSection(unit) {
+  const agent = unit.focus || unit.agents?.[0];
+  if (state.layout !== "focus" || unit.lane !== "needsYou" || !canWrite() || !agent?.pane || agent.remote) return null;
+  const key = JSON.stringify([agent.pane, agent.socket]);
+  const section = el("section");
+  screenNode = el("pre", "screen", state.screen?.key === key ? state.screen.text : "");
+  screenNode.dataset.key = key;
+  section.append(el("div", "section-label", S.itsTerminal), screenNode);
+  void readScreen(agent, key);
+  return section;
+}
+
+async function readScreen(agent, key) {
+  if (screenReading) return;
+  screenReading = true;
+  const epoch = state.accessEpoch;
+  try {
+    const params = new URLSearchParams({ lines: "60" });
+    if (agent.socket) params.set("socket", agent.socket);
+    const data = await read(`/api/panes/${encodeURIComponent(agent.pane)}/output?${params}`);
+    if (epoch !== state.accessEpoch) return;
+    state.screen = { key, text: data.text || "" };
+  } catch (error) {
+    if (epoch !== state.accessEpoch) return;
+    if (error.auth || error.status === 404) state.screen = null;
+  } finally {
+    screenReading = false;
+  }
+  if (screenNode?.dataset.key === key) screenNode.textContent = state.screen?.key === key ? state.screen.text : "";
+}
+
+// ---- Waiting first (FleetHomeFocus.swift) --------------------------------
+
+function focusRow(unit) {
+  const key = selectionKey(unit);
+  const row = el("button", `focus-row${state.selected === key ? " selected" : ""}`);
+  row.type = "button";
+  row.dataset.id = unit.id;
+  if (unit.type === "decision") row.dataset.host = unit.host;
+  if (state.selected === key) row.setAttribute("aria-current", "true");
+  row.addEventListener("click", () => select(key));
+  const project = unit.project && unit.project !== TEND_PROJECT ? unit.project : "";
+  const owner = unit.type === "decision" ? askerOf(unit) : unit.focus?.owner || unit.agents?.[0]?.owner || unit.host;
+  const who = el("span", "who");
+  who.append(el("span", null, [project, owner].filter(Boolean).join(" · ")), el("span", "when", when(unit.since)));
+  const ask = unit.type === "decision" ? unit.title : headlineText(unit) || tx(unit.title);
+  const about = unit.type === "decision" ? unit.detail : tx(unit.title);
+  row.append(who, el("span", "ask", ask));
+  if (about && about !== ask) row.append(el("span", "about", about));
+  return row;
+}
+
+function turnScope() {
+  const scope = el("div", "turn-filters");
+  for (const [label, all] of [[S.mine, false], [S.allTurns(state.board.allTurn), true]]) {
+    const control = button(label, () => {
+      if (state.allTurns !== all) clearOlderPreview();
+      state.allTurns = all;
+      render();
+    }, "btn ghost small");
+    control.setAttribute("aria-pressed", String(state.allTurns === all));
+    scope.append(control);
+  }
+  return scope;
+}
+
+function showBoard(lane = "needsYou") {
+  state.lane = lane;
+  setLayout("emphasis");
+}
+
+function focusList(board, items) {
+  const section = el("section", "lane needsYou focus-list");
+  section.setAttribute("aria-label", S.yourTurn);
+  const data = board.lanes.needsYou;
+  section.append(approvalExpiryBox());
+  if (state.errors.decisions) section.append(el("div", "lane-note", state.errors.decisions));
+  if (board.turnTargeting) section.append(turnScope());
+  const kept = keptNotices();
+  if (kept) section.append(kept);
+  for (const note of data.notes) section.append(el("div", "lane-note quiet", noteText(note)));
+  const more = readMoreRow(data.notes);
+  if (more) section.append(more);
+  section.append(...items.map(focusRow));
+  for (const [lane, word] of [["running", S.nWorking], ["finished", S.nFinished]]) {
+    const units = board.lanes[lane].groups.flatMap((group) => group.units);
+    const open = state.focusOpen[lane];
+    const fold = foldButton(word(board.lanes[lane].count), open, () => {
+      state.focusOpen[lane] = !open;
+      render();
+    });
+    fold.disabled = !units.length;
+    section.append(fold);
+    if (open) section.append(...units.map(focusRow));
+  }
+  const elsewhere = focusElsewhere(board);
+  section.append(button(elsewhere ? S.focusElsewhere(elsewhere) : S.focusBoard, () => showBoard(), "btn ghost small fold"));
+  return section;
+}
+
+/// Picks what the right side shows: the same item while it waits, else the
+/// next one. A replaced item takes no press for a moment.
+let settleTimer = null;
+function advanceFocus(ids) {
+  let next = nextFocus(state.selected, state.focusOld, ids);
+  if (next && !findSelected(next)) next = ids[0] ?? null;
+  const replaced = state.selected && next !== state.selected;
+  state.selected = next;
+  state.focusOld = ids;
+  if (!replaced) return;
+  const box = $("inspector");
+  box.inert = true;
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(() => (box.inert = false), 700);
+}
+
+function nextButton(ids) {
+  const next = followingFocus(state.selected, ids);
+  if (!next || next === state.selected) return null;
+  const control = button(S.nextItem, () => select(next), "btn");
+  control.title = S.nextItemHelp;
+  return control;
+}
+
+/// The right side of Waiting first.
+function renderFocusDetail(board, ids) {
+  renderInspector();
+  const box = $("inspector");
+  const unit = findSelected(state.selected);
+  if (!unit) {
+    box.hidden = false;
+    const nobody = el("div", "focus-nobody");
+    nobody.append(el("h2", null, board.partial || state.errors.decisions ? S.mayBeMore : S.nobodyWaiting));
+    box.replaceChildren(nobody);
+    return;
+  }
+  const next = nextButton(ids);
+  if (next) box.children[0]?.append(next);
+  if (unit.type === "decision") {
+    for (const extra of [laterMenu(unit), outsideMenu(unit)]) if (extra) box.children[1]?.append(extra);
+  }
+}
+
 function renderInspector() {
   evidenceBoxes.clear();
   const box = $("inspector");
@@ -3296,11 +3521,20 @@ function renderInspector() {
   if (unit.lane === "finished") {
     titles.append(el("div", "sub", [S.statusFinished, unit.reviewed ? S.reviewed : null].filter(Boolean).join(" · ")));
   }
-  const close = button("", () => select(null), "btn icon-only", "xmark");
+  const close = button("", () => select(null), "btn icon-only close", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(titles, close);
 
   const body = el("div", "ins-body");
+  // A result waiting for the person's decision is shown before the task.
+  const mine = taskDecisions(unit, allDecisions());
+  const pendingResults = mine.filter((decision) => decision.decision === "review");
+  if (pendingResults.length) {
+    const waiting = el("section", "result-first");
+    waiting.append(el("div", "section-label", S.resultWaits));
+    for (const decision of pendingResults) waiting.append(decisionCard(decision, false, "task", true));
+    body.append(waiting);
+  }
   const now = el("section", `nowbox ${unit.lane}`);
   now.append(el("div", "label", unit.lane === "needsYou" ? S.needsDecision : unit.lane === "running" ? S.now : S.lastResult));
   const text = headlineText(unit);
@@ -3362,6 +3596,8 @@ function renderInspector() {
     if (line) now.append(line);
   }
   body.append(now);
+  const screen = terminalSection(unit);
+  if (screen) body.append(screen);
   for (const run of unit.runs || []) {
     const section = el("section");
     const heading = run.generation == null ? S.runLabel : `${S.runLabel} · ${run.generation}`;
@@ -3379,11 +3615,11 @@ function renderInspector() {
 
   // The task's own questions and reported results, each with what it
   // changed: the result next to the conversation.
-  const mine = taskDecisions(unit, allDecisions());
-  if (mine.length) {
+  const others = mine.filter((decision) => !pendingResults.includes(decision));
+  if (others.length) {
     const result = el("section");
     result.append(el("div", "section-label", S.result));
-    for (const decision of mine) {
+    for (const decision of others) {
       result.append(decisionCard(decision, false, "task", true));
     }
     body.append(result);
@@ -3450,7 +3686,7 @@ function renderDecisionDetail(box, unit) {
     open.href = paneLink(unit);
     head.append(open);
   }
-  const close = button("", () => select(null), "btn icon-only", "xmark");
+  const close = button("", () => select(null), "btn icon-only close", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(close);
   const body = el("div", "ins-body divided");
@@ -3462,7 +3698,7 @@ function renderDecidedDetail(box, unit) {
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
   titles.append(el("h2", null, tx(unit.title)), el("div", "sub", unit.host));
-  const close = button("", () => select(null), "btn icon-only", "xmark");
+  const close = button("", () => select(null), "btn icon-only close", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(titles, close);
   const body = el("div", "ins-body");
@@ -3503,8 +3739,12 @@ function markLocally(id, key) {
   }
 }
 
+const LAYOUTS = ["focus", "emphasis", "compact"];
+
 function setLayout(layout) {
-  state.layout = layout === "compact" ? "compact" : "emphasis";
+  const before = state.layout;
+  state.layout = LAYOUTS.includes(layout) ? layout : "focus";
+  if (before === "focus" && state.layout !== "focus") state.selected = null;
   try {
     localStorage.setItem(LAYOUT_KEY, state.layout);
   } catch {
@@ -3512,6 +3752,7 @@ function setLayout(layout) {
   }
   // A decision opens beside the board only from the compact list.
   if (state.layout === "emphasis" && findSelected(state.selected)?.type !== "work") state.selected = null;
+  state.focusOld = [];
   render();
 }
 
@@ -3606,6 +3847,8 @@ function renderStatus(board) {
 export function composing() {
   const active = document.activeElement;
   // An open card menu would close under a re-render too.
+  // Waiting first stays put while the person is in a text field.
+  if (state.layout === "focus" && active?.closest?.(".composer")) return true;
   return Boolean((active?.closest?.(".composer") && active.value) || document.querySelector?.(".lane details[open]"));
 }
 
@@ -3650,11 +3893,22 @@ function render() {
   $("empty-board").hidden = !nothing;
   $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
-  const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
-  if (board.scheduled?.length) columns.unshift(renderScheduled(board.scheduled));
-  if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
-  lanes.replaceChildren(...columns);
-  lanes.classList.toggle("with-backlog", Boolean(board.backlog?.length || board.scheduled?.length));
+  const focused = state.layout === "focus";
+  $("board").classList.toggle("focus", focused && !nothing);
+  $("inspector").classList.toggle("focus", focused);
+  let ids = [];
+  if (focused) {
+    const items = focusItems(board);
+    ids = items.map(selectionKey);
+    advanceFocus(ids);
+    lanes.replaceChildren(focusList(board, items));
+  } else {
+    const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
+    if (board.scheduled?.length) columns.unshift(renderScheduled(board.scheduled));
+    if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
+    lanes.replaceChildren(...columns);
+  }
+  lanes.classList.toggle("with-backlog", !focused && Boolean(board.backlog?.length || board.scheduled?.length));
   // The phone reaches the backlog through its own segment.
   $("seg-backlog-tab").hidden = !board.backlog?.length;
   $("seg-backlog").textContent = board.backlog?.length ? String(board.backlog.length) : "";
@@ -3673,7 +3927,9 @@ function render() {
   // scoped proxy).
   $("rail-explore").hidden = !state.data.access;
   $("rail-settings").hidden = !state.data.access;
-  renderInspector();
+  if (focused && !nothing) renderFocusDetail(board, ids);
+  else renderInspector();
+  renderOutcomes();
   revealLinkedItem();
 }
 
@@ -3690,6 +3946,7 @@ function renderReadOnlyHome() {
   renderStatus(board);
   $("review-button").hidden = true;
   $("empty-board").hidden = true;
+  $("board").classList.toggle("focus", false);
   $("lanes").replaceChildren();
   $("lanes").hidden = true;
   $("inspector").replaceChildren();
@@ -4069,7 +4326,7 @@ function revealLinkedItem() {
     // close it here: its folded group opens.
     state.folds.needsYou.cantAnswer = true;
     render();
-  } else if (state.layout === "compact") {
+  } else if (state.layout === "compact" || (state.layout === "focus" && state.selected !== selectionKey(unit))) {
     state.selected = selectionKey(unit);
     render();
   } else if (unit.older || resetFilter) {
@@ -4202,6 +4459,11 @@ function dropPrivate({ forgetKept = true } = {}) {
   $("review-button").hidden = true;
   state.composer = null;
   state.selected = null;
+  state.focusOld = [];
+  state.outcomes = [];
+  state.screen = null;
+  $("outcomes").replaceChildren();
+  $("outcomes").hidden = true;
   state.revealed = null;
   state.filter = { host: "", project: "" };
   state.data = { decisions: null, history: null, fleet: null, access: null, server: null };
@@ -4852,7 +5114,8 @@ export function start() {
     render();
   });
   try {
-    state.layout = localStorage.getItem(LAYOUT_KEY) === "compact" ? "compact" : "emphasis";
+    const stored = localStorage.getItem(LAYOUT_KEY);
+    state.layout = LAYOUTS.includes(stored) ? stored : "focus";
   } catch {
     // ignore
   }
@@ -4866,7 +5129,11 @@ export function start() {
     });
   }
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.selected && !composing()) select(null);
+    if (event.key === "Escape" && state.selected && state.layout !== "focus" && !composing()) select(null);
+    if (event.key === "ArrowDown" && (event.metaKey || event.ctrlKey) && state.layout === "focus" && state.route === "home" && !composing()) {
+      const next = followingFocus(state.selected, state.focusOld);
+      if (next) select(next);
+    }
   });
   window.addEventListener?.("hashchange", () => {
     state.revealed = null;

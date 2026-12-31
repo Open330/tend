@@ -517,11 +517,19 @@ fn artifact_file(path: &Path, dir: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
                 !name.starts_with('.')
+                    && (!cfg!(windows) || !windows_alias(name))
                     && name.rfind('.').is_some_and(|dot| dot > 0)
                     && !GIT_DIR_NAMES
                         .iter()
                         .any(|git| git.eq_ignore_ascii_case(name))
             })
+}
+
+/// Whether Windows opens `name` as some other file: it drops trailing dots
+/// and spaces (`HEAD.` is `HEAD`), and `:` names a stream of the file before
+/// it.
+fn windows_alias(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || name.contains(':')
 }
 
 /// Tend MCP tools a read-only session may call: reading its own inbox,
@@ -2045,7 +2053,7 @@ mod tests {
 
     #[test]
     fn writes_stay_plain_files_directly_in_the_artifact_directory() {
-        let dir = "/home/u/.gemini/antigravity-cli/brain/c";
+        let dir = artifact_dir();
         let write = |args: Value| decide(&payload("write_file", args));
         assert_eq!(
             write(serde_json::json!({ "Path": format!("{dir}/task.md") })),
@@ -2068,8 +2076,16 @@ mod tests {
             format!("{dir}/ORIG_HEAD"),
             format!("{dir}/index"),
             format!("{dir}/gitdir"),
-            dir.to_string(),
-        ] {
+            dir.clone(),
+        ]
+        .into_iter()
+        // Other spellings Windows opens as `HEAD`, `commondir` or `config`.
+        .chain(
+            ["HEAD.", "commondir.", "config ", "config. .", "HEAD:x.md"]
+                .iter()
+                .filter(|_| cfg!(windows))
+                .map(|name| format!("{dir}/{name}")),
+        ) {
             assert!(
                 matches!(
                     write(serde_json::json!({ "Path": path })),
@@ -2082,12 +2098,12 @@ mod tests {
         assert!(matches!(
             decide(&payload(
                 "replace_file_content",
-                serde_json::json!({ "Path": format!("{dir}/a.md"), "TargetFile": "/repo/src/main.rs" }),
+                serde_json::json!({ "Path": format!("{dir}/a.md"), "TargetFile": crate::test_paths::abs("/repo/src/main.rs") }),
             )),
             Decision::Deny(_)
         ));
         assert!(matches!(
-            write(serde_json::json!({ "Path": ["/repo/x"] })),
+            write(serde_json::json!({ "Path": [crate::test_paths::abs("/repo/x")] })),
             Decision::Deny(_)
         ));
     }
@@ -2513,12 +2529,16 @@ mod tests {
         assert_eq!(run("ls -la", None), Decision::Allow);
     }
 
+    fn artifact_dir() -> String {
+        crate::test_paths::abs("/home/u/.gemini/antigravity-cli/brain/c")
+    }
+
     fn payload(tool: &str, args: Value) -> String {
         serde_json::json!({
             "toolCall": { "id": "call_1", "name": tool, "args": args },
             "stepIdx": 3,
             "conversationId": "c",
-            "artifactDirectoryPath": "/home/u/.gemini/antigravity-cli/brain/c",
+            "artifactDirectoryPath": artifact_dir(),
             "hookEventName": "PreToolUse",
             "cwd": "",
         })
@@ -2560,23 +2580,23 @@ mod tests {
 
         let write = payload(
             "write_file",
-            serde_json::json!({ "Path": "/repo/x.txt", "Content": "hi" }),
+            serde_json::json!({ "Path": crate::test_paths::abs("/repo/x.txt"), "Content": "hi" }),
         );
         assert!(matches!(decide(&write), Decision::Deny(_)));
         let edit = payload(
             "edit_file",
-            serde_json::json!({ "Path": "/repo/a.txt", "Target": "a", "Replacement": "b" }),
+            serde_json::json!({ "Path": crate::test_paths::abs("/repo/a.txt"), "Target": "a", "Replacement": "b" }),
         );
         assert!(matches!(decide(&edit), Decision::Deny(_)));
         // Plan mode keeps its own plan in the artifact directory.
         let plan = payload(
             "write_file",
-            serde_json::json!({ "Path": "/home/u/.gemini/antigravity-cli/brain/c/plan.md" }),
+            serde_json::json!({ "Path": format!("{}/plan.md", artifact_dir()) }),
         );
         assert_eq!(decide(&plan), Decision::Allow);
         let escape = payload(
             "write_file",
-            serde_json::json!({ "Path": "/home/u/.gemini/antigravity-cli/brain/c/../../x" }),
+            serde_json::json!({ "Path": format!("{}/../../x", artifact_dir()) }),
         );
         assert!(matches!(decide(&escape), Decision::Deny(_)));
     }

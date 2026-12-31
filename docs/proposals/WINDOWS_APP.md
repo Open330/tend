@@ -195,16 +195,15 @@ has proved it is tendd:
   answer is lost, Home reads the queue again and the server's own state
   (decisions are final, a different second decision is a 409) is the
   authority.
-- **Scoped forwarding.** The app forwards only what Home uses: `GET /home`,
-  `/needs`, `/static/*`, `/api/health`, `/api/home`, `/api/fleet`,
-  `/api/decisions`, `/api/decisions/history`, and `POST
-  /api/decisions/requests/{id}`, `/api/decisions/reviews/{id}` and
-  `/api/home/reviewed` (added 2026-11-19, so the window shows the daemon's
-  board). Pane prompts, Fleet commands, terminal input, work control,
-  operator administration and `/api/access` are refused (403) even though
-  the token would allow them. So a bug in the page, or a page that is not
-  Home, can at worst read Home's data and answer or decide items,
-  each of which is audited (`web:token`). This is the app limiting what it
+- **Scoped forwarding.** The app forwards only what reads, answers or
+  decides on Home; the current list and the reason for each route are in
+  [WINDOWS.md](../WINDOWS.md#what-the-window-forwards). Pane output and
+  prompts, Fleet commands, terminal input, work control, operator
+  administration, `/api/access` and allowing a provider permission request
+  are refused (403) even though the token would allow them. So a bug in the
+  page, or a page that is not Home, can at worst read Home's data (diffs of
+  reported results included) and answer, decide, put off or close its
+  cards. This is the app limiting what it
   forwards, not a daemon-enforced scoped token: a script bug in Home still
   has Home's decision authority. Paths are matched exactly (no `..`, no
   `//`, one id segment); the page's own `Authorization`, `Cookie`, `Host`

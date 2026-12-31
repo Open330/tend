@@ -328,7 +328,7 @@ async fn provider_permission(
 async fn permission_origin(ctx: &ServerCtx, conn: &Conn, agent: &crate::AgentId) -> bool {
     use crate::adapters::proc_ancestry::{ancestor_in_set, parent_pid};
     use crate::session::SessionBackend as _;
-    let Some(pid) = conn.collaboration_actor.caller_pid else {
+    let Some(pid) = conn.collaboration_actor.live_pid() else {
         return false;
     };
     if !matches!(

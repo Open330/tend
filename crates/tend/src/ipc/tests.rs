@@ -488,7 +488,6 @@ async fn wait_for_socket(sock: &Path) {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn external_owner_check_uses_the_socket_peer_not_a_declared_identity() {
     use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
