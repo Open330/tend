@@ -1267,7 +1267,10 @@ mod tests {
         };
         std::fs::write(&file, "export CODEX_HOME='~/codex'\n").unwrap();
         assert_eq!(account_home(&[profile(&[], Some(&file))], "work", ""), None);
-        let home = std::env::var("HOME").unwrap();
+        // A Windows console sets no HOME.
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
         assert_eq!(
             account_home(&[profile(&[("CODEX_HOME", "~/codex")], None)], "work", ""),
             Some(PathBuf::from(format!("{home}/codex")))
