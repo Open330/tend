@@ -398,6 +398,9 @@ impl ActivityFileIdentity {
     }
 }
 
+/// How much of the ledger's start is compared to notice a replacement.
+const HEAD_BYTES: usize = 256;
+
 /// Append-aware parsed activity ledger snapshot.
 ///
 /// Normal appends seek directly to the previously observed byte offset. Atomic
@@ -409,6 +412,9 @@ pub(crate) struct ActivityCache {
     path: Option<PathBuf>,
     identity: Option<ActivityFileIdentity>,
     read_len: u64,
+    /// The first bytes of what was read. A replacement can keep the identity:
+    /// NTFS gives a new file the creation time of the one it is renamed over.
+    head: Vec<u8>,
     pending: Vec<u8>,
     entries: Arc<Vec<ActivityEntry>>,
 }
@@ -429,9 +435,14 @@ impl ActivityCache {
         };
         let metadata = file.metadata().await?;
         let identity = ActivityFileIdentity::from_metadata(&metadata);
-        let append_only = self.path.as_deref() == Some(path)
+        let mut append_only = self.path.as_deref() == Some(path)
             && self.identity.as_ref() == Some(&identity)
             && metadata.len() >= self.read_len;
+        if append_only {
+            let mut head = vec![0; self.head.len()];
+            file.read_exact(&mut head).await?;
+            append_only = head == self.head;
+        }
         if append_only && metadata.len() == self.read_len {
             return Ok(Arc::clone(&self.entries));
         }
@@ -445,6 +456,8 @@ impl ActivityCache {
         }
         self.read_len = read_from.saturating_add(u64::try_from(appended.len()).unwrap_or(u64::MAX));
         self.identity = Some(identity);
+        let room = HEAD_BYTES.saturating_sub(self.head.len());
+        self.head.extend(appended.iter().take(room));
         self.parse_appended(path, appended);
         Ok(Arc::clone(&self.entries))
     }
@@ -457,6 +470,7 @@ impl ActivityCache {
         self.path = Some(path);
         self.identity = identity;
         self.read_len = 0;
+        self.head.clear();
         self.pending.clear();
         self.entries = Arc::new(Vec::new());
     }
@@ -764,6 +778,32 @@ mod tests {
         assert_eq!(
             cache.refresh(&path).await.unwrap().as_slice(),
             &[replacement]
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_cache_reloads_after_a_longer_file_of_the_same_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("activity.ndjson");
+        append_entry(&path, &foreground_entry("$1", "first", 0, 5))
+            .await
+            .unwrap();
+        let mut cache = ActivityCache::default();
+        assert_eq!(cache.refresh(&path).await.unwrap().len(), 1);
+
+        let replacements = [
+            foreground_entry("$2", "replacement", 5, 10),
+            foreground_entry("$3", "and-another", 10, 15),
+        ];
+        let mut encoded = Vec::new();
+        for entry in &replacements {
+            encoded.extend(serde_json::to_vec(entry).unwrap());
+            encoded.push(b'\n');
+        }
+        tokio::fs::write(&path, encoded).await.unwrap();
+        assert_eq!(
+            cache.refresh(&path).await.unwrap().as_slice(),
+            &replacements
         );
     }
 

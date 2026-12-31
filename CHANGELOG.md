@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.
 
 ### Fixed
+- On Windows, Tend notices that its activity file was replaced. It could keep showing the old entries, since Windows may give the new file the old creation time.
 - Tend for Windows: Home's newer buttons no longer fail. The window now forwards what a result changed (Review changes), Deny on a permission request, Keep, Seen, Close all, Older, Outside, triage, Dismiss seen and the check of a decision already sent. It does not offer what it still refuses: Create PR, Clean up and Allow once are done in a browser.
 - A prompt sent to an idle Claude or Codex (`tend_send_prompt`, or a decision made on Home) is refused when its screen shows a choice or a permission request that its state does not tell of yet. Its Enter would have answered that request.
 - An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
