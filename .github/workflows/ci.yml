@@ -296,4 +296,4 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The integration tests run the tend and tendd binaries.
       - run: cargo build --locked --bins -p tend-cli -p tendd
-      - run: cargo test --locked -p tend -p tend-aas -p tend-cli -p tendd -p tend-work -p tend-app
+      - run: cargo test --locked --no-fail-fast -p tend -p tend-aas -p tend-cli -p tendd -p tend-work -p tend-app
