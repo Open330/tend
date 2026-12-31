@@ -1515,6 +1515,7 @@ use navigation::{
 
 #[cfg(unix)]
 mod codex_task;
+mod activity;
 mod hook_handlers;
 use hook_handlers::handle_hook;
 

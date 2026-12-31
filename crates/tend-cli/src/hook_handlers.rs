@@ -152,7 +152,8 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
                 return Ok(());
             }
             let ev = run_hook::<ClaudeAdapter, _>(&event, &mut raw.as_slice())?;
-            if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
+            let feedback = crate::activity::feedback("claude", &event, &raw);
+            if let Some(output) = ingest_and_deliver(client, &ev, &event).await.or(feedback) {
                 println!("{output}");
             }
         }
@@ -218,7 +219,8 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
                 return Ok(());
             }
             let ev = run_hook::<CodexAdapter, _>(&event, &mut raw.as_slice())?;
-            if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
+            let feedback = crate::activity::feedback("codex", &event, &raw);
+            if let Some(output) = ingest_and_deliver(client, &ev, &event).await.or(feedback) {
                 println!("{output}");
             }
         }
