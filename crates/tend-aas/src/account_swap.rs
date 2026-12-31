@@ -6475,17 +6475,22 @@ pub(crate) mod tests {
     fn a_panic_in_the_pool_starts_nothing_more_and_goes_on_after_the_started_finish() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (slow_done, later_started) = (AtomicBool::new(false), AtomicBool::new(false));
+        let blowing = AtomicBool::new(false);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             map_bounded(vec![0, 1, 2, 3], 2, |item| {
                 match item {
                     // Started first and still running when 1 blows up.
                     0 => {
+                        while !blowing.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         slow_done.store(true, Ordering::SeqCst);
                     }
+                    // No panic hook: printing a backtrace can outlast 0.
                     1 => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        panic!("item 1 blew up");
+                        blowing.store(true, Ordering::SeqCst);
+                        std::panic::resume_unwind(Box::new("item 1 blew up"));
                     }
                     _ => later_started.store(true, Ordering::SeqCst),
                 }
