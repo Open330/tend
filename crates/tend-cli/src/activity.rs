@@ -14,6 +14,7 @@ struct State {
     last: u64,
     warned: Option<u64>,
     probes: u16,
+    targets: Vec<String>,
     calls: u32,
     bytes: u64,
     digest: String,
@@ -44,13 +45,39 @@ impl State {
             .or(input["code"].as_str())
             .or(input.as_str())
             .unwrap_or("");
+        let target = cmd
+            .match_indices("tail -")
+            .find_map(|(at, _)| {
+                if cmd[..at].trim_end().ends_with('|') {
+                    return None;
+                }
+                let mut parts = cmd[at + 6..].split_whitespace();
+                let arg = parts.next()?;
+                let count = if arg == "n" {
+                    parts.next()?
+                } else {
+                    arg.trim_start_matches('n')
+                };
+                count.parse::<usize>().ok()?;
+                let file = parts
+                    .next()?
+                    .split([';', '|', '&', '"', '\'', '`', ')'])
+                    .next()?;
+                (!file.is_empty() && !file.starts_with('-')).then(|| hash(file.as_bytes()))
+            })
+            .unwrap_or_default();
+        self.targets.push(target.clone());
+        if self.targets.len() > 12 {
+            self.targets.remove(0);
+        }
+        let same_target =
+            !target.is_empty() && self.targets.iter().filter(|x| **x == target).count() >= 6;
         let probe = (name == "write_stdin" && input["chars"].as_str() == Some(""))
             || (matches!(
                 name,
                 "Bash" | "exec" | "exec_command" | "shell" | "shell_command" | "functions.exec"
             ) && [
                 "git status",
-                "tail -",
                 "--status",
                 "gh run view",
                 "tend msg list",
@@ -82,7 +109,7 @@ impl State {
         if self.warned.is_some_and(|t| now.saturating_sub(t) < 1800) {
             return None;
         }
-        let reason = if self.probes.count_ones() >= 10 {
+        let reason = if same_target || self.probes.count_ones() >= 10 {
             "Frequent status checks. Prefer a completion notification or one long wait and inspect only changes."
         } else if self.repeats >= 3 {
             "Three identical tool results. Reuse the observation while valid and check the underlying blocker before retrying."
@@ -155,7 +182,7 @@ mod tests {
         let mut s = State::default();
         for n in 0..24 {
             let v = json!({"tool_name":"Bash","tool_input":{"command":format!("tail -{n} file")}});
-            assert_eq!(s.observe(&v, n).is_some(), n == 9);
+            assert_eq!(s.observe(&v, n).is_some(), n == 5);
         }
     }
     #[test]
@@ -167,6 +194,20 @@ mod tests {
             assert!(s.observe(&v, n).is_none());
         }
         assert!(!serde_json::to_string(&s).unwrap().contains("private"));
+    }
+    #[test]
+    fn filters_and_distinct_files() {
+        let mut s = State::default();
+        for n in 0..100 {
+            for cmd in [
+                format!("cargo test test{n} | tail -10"),
+                format!("tail -n 20 log{n}"),
+            ] {
+                assert!(s
+                    .observe(&json!({"tool_name":"exec","tool_input":{"code":cmd}}), n)
+                    .is_none());
+            }
+        }
     }
     #[test]
     fn volume_alone() {
