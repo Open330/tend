@@ -50,7 +50,8 @@ protocol runs over a named pipe. The differences are not cosmetic:
 - Protection is the creating token's default DACL, which is **weaker than
   `0600`**: an administrator can connect. A pipe's DACL is fixed at creation,
   and setting a custom one needs an unsafe call the workspace forbids.
-- No peer credentials, so provenance records `None` for all three fields.
+- Peer credentials are the client pid only (`GetNamedPipeClientProcessId`);
+  `caller_uid` and `caller_gid` are `None`. See `docs/WINDOWS.md`.
 - A pipe instance serves one client, and the daemon creates its successor only
   once a client has claimed the pending one. Clients retry `ERROR_PIPE_BUSY`
   briefly to cover that window, which a socket's backlog would hide.

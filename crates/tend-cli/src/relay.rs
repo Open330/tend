@@ -2078,8 +2078,8 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,
         tend::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY => CLOSE_UNANSWERABLE_CAPABILITY,
         // Seen needs a daemon that records it and can tell the relay is not
-        // an agent: a named pipe (Windows) gives no caller to check, so
-        // tendd would refuse every Seen; the host does not offer it.
+        // an agent. A Windows relay runs under sshd, which tendd reads as no
+        // person, so it would refuse every Seen; the host does not offer it.
         tend::fleet::FLEET_DECISION_SEEN_CAPABILITY => {
             return cfg!(unix)
                 && daemon

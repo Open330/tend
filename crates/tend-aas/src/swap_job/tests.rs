@@ -454,6 +454,9 @@ fn measure_journal_cost() {
 /// An intent committed after the database was renamed away would be one a
 /// restarted manager never sees: refused, and latched even once the path
 /// comes back.
+// Windows will not rename or remove a database file SQLite has open, so it
+// cannot be swapped out from under the store there.
+#[cfg(unix)]
 #[test]
 fn a_moved_or_replaced_database_takes_no_further_writes() {
     let dir = tempfile::tempdir().unwrap();

@@ -85,6 +85,11 @@ openidconnect = { version = "4.1.0", default-features = false, features = ["reqw
 [target.'cfg(windows)'.dependencies]
 # The PATH an installer saved after this process started (backend/rmux.rs).
 winreg = "0.55"
+# Caller identity (`transport`, `adapters/proc_ancestry`): the pid on the other
+# end of a named pipe, and a process's creation time and image path, through
+# safe bindings, so `unsafe_code` stays forbidden.
+interprocess = "2.4"
+winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # Windows has neither `/proc` nor `ps`; sysinfo reads the process table

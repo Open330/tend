@@ -1167,18 +1167,14 @@ pub(super) async fn refuse_agent_caller(
 }
 
 async fn refuse_caller(ctx: &ServerCtx, conn: &mut Conn, action: OwnerAction) -> Option<String> {
-    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
+    use crate::adapters::proc_ancestry::Caller;
     if caller_is_agent(ctx, conn).await {
         return refusal(action, Some(Caller::Agent));
     }
-    let Some(pid) = conn.collaboration_actor.caller_pid else {
+    if conn.collaboration_actor.caller_pid.is_none() {
         return Some("could not tell who is asking; use the dashboard".into());
-    };
-    let caller = tokio::task::spawn_blocking(move || caller_in_ancestry(pid))
-        .await
-        .ok()
-        .flatten();
-    refusal(action, caller)
+    }
+    refusal(action, conn.collaboration_actor.ancestry_caller().await)
 }
 
 fn refusal(
@@ -1186,6 +1182,14 @@ fn refusal(
     caller: Option<crate::adapters::proc_ancestry::Caller>,
 ) -> Option<String> {
     use crate::adapters::proc_ancestry::Caller;
+    // No SSH terminal can be told apart on Windows, so none is suggested.
+    if cfg!(windows) && caller == Some(Caller::SshNoTerminal) {
+        return Some(format!(
+            "{}: not over SSH, where an agent looks the same as you; \
+             run it in an rmux pane or a terminal on this PC, or use the dashboard",
+            action.label()
+        ));
+    }
     let why = match (caller, action.over_ssh()) {
         (Some(Caller::Person), _) | (Some(Caller::PersonOverSsh), OverSsh::Terminal) => {
             return None
@@ -1471,7 +1475,10 @@ mod caller_tests {
         let permission = OwnerAction::ProviderPermission;
         assert!(why(seen, Some(Caller::Agent)).contains("not from an agent"));
         assert!(why(seen, None).contains("could not tell"));
-        assert!(why(seen, Some(Caller::SshNoTerminal)).contains("`ssh -t`"));
+        assert_eq!(
+            why(seen, Some(Caller::SshNoTerminal)).contains("`ssh -t`"),
+            !cfg!(windows)
+        );
         // Where a terminal would not help either, it is not suggested.
         for ssh in [Caller::SshNoTerminal, Caller::PersonOverSsh] {
             let refused = why(permission, Some(ssh));

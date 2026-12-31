@@ -84,6 +84,7 @@ jobs:
       - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/test_collaboration_cost_audit.py
       - run: python3 scripts/test_check_tend_readiness.py
+      - run: python3 scripts/test_migrate_from_muxa.py
       - run: python3 -m unittest discover -s scripts -p 'test_reliability_*.py'
       # `tend health` on synthetic idle, burst and failure ledgers in a
       # private home; no daemon and no waiting.
@@ -256,6 +257,8 @@ jobs:
       - name: install-tend.ps1 scope check
         shell: pwsh
         run: pwsh -NoProfile -File scripts/check-ps-scope.ps1 scripts/install-windows.ps1
+      - name: Muxa migration and installer check
+        run: python scripts/test_migrate_from_muxa.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
@@ -293,6 +296,4 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The integration tests run the tend and tendd binaries.
       - run: cargo build --locked --bins -p tend-cli -p tendd
-      # `tend`'s own unit tests still assume Unix paths in fixtures
-      # (docs/WINDOWS.md); these four packages pass on Windows.
-      - run: cargo test --locked -p tend-cli -p tendd -p tend-work -p tend-app
+      - run: cargo test --locked -p tend -p tend-aas -p tend-cli -p tendd -p tend-work -p tend-app

@@ -37,6 +37,7 @@
       <h1 data-t="home">Home</h1>
       <div class="header-actions">
         <div class="seg layout-toggle" id="layout-toggle" role="radiogroup" data-t-title="layoutHelp" title="Card layout: status emphasis or compact list">
+          <button type="button" role="radio" data-layout="focus" aria-checked="false" data-t-label="layoutFocus" aria-label="Waiting first"><span class="icon i-tray" aria-hidden="true"></span></button>
           <button type="button" role="radio" data-layout="emphasis" aria-checked="true" data-t-label="layoutEmphasis" aria-label="Status emphasis"><span class="icon i-emphasis" aria-hidden="true"></span></button>
           <button type="button" role="radio" data-layout="compact" aria-checked="false" data-t-label="layoutCompact" aria-label="Compact list"><span class="icon i-list" aria-hidden="true"></span></button>
         </div>
@@ -66,6 +67,7 @@
       <button type="button" role="tab" data-lane="running" aria-selected="false"><span data-t="inProgress">In progress</span><span class="seg-count" id="seg-running"></span></button>
       <button type="button" role="tab" data-lane="finished" aria-selected="false"><span data-t="finished">Recent activity</span><span class="seg-count" id="seg-finished"></span></button>
     </div>
+    <div class="outcomes" id="outcomes" role="status" aria-live="polite" hidden></div>
     <div class="body">
       <main class="board" id="board" data-lane="needsYou">
         <p class="status" id="status" role="status" aria-live="polite"></p>

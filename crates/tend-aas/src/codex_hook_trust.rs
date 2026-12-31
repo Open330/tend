@@ -975,6 +975,7 @@ pub fn prepare_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tend::test_paths::{abs, abs_path};
 
     const H: &str = "sha256:270142e975acd1e3788822119c11b61b665c5db864cf75ba457d952e23e347ef";
     const OLD: &str = "sha256:51d95ede00000000000000000000000000000000000000000000000000000000";
@@ -1074,10 +1075,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("acct.env");
         let marker = dir.path().join("ran");
+        let from_file = abs("/tmp/from-env-file");
         std::fs::write(
             &file,
             format!(
-                "touch {}\nexport CODEX_HOME=\"/tmp/from-env-file\"\n",
+                "touch {}\nexport CODEX_HOME='{from_file}'\n",
                 marker.display()
             ),
         )
@@ -1086,11 +1088,11 @@ mod tests {
             name: "work".into(),
             env: std::collections::BTreeMap::from([(
                 "CODEX_HOME".to_owned(),
-                "/tmp/from-env".to_owned(),
+                abs("/tmp/from-env"),
             )]),
             env_file: Some(file.display().to_string()),
         };
-        assert_eq!(profile_home(&profile), Some(PathBuf::from("/tmp/from-env")));
+        assert_eq!(profile_home(&profile), Some(abs_path("/tmp/from-env")));
         let file_only = tend::accounts::AccountProfile {
             env: std::collections::BTreeMap::new(),
             ..profile
@@ -1098,10 +1100,10 @@ mod tests {
         // A file with a command in it is not guessed at, and never run.
         assert_eq!(profile_home(&file_only), None);
         assert!(!marker.exists(), "the env file must not be run");
-        std::fs::write(&file, "export CODEX_HOME=\"/tmp/from-env-file\"\n").unwrap();
+        std::fs::write(&file, format!("export CODEX_HOME='{from_file}'\n")).unwrap();
         assert_eq!(
             profile_home(&file_only),
-            Some(PathBuf::from("/tmp/from-env-file"))
+            Some(abs_path("/tmp/from-env-file"))
         );
         assert_eq!(
             assigned_home("CODEX_HOME=/a\nCODEX_HOME='/b c'\n").as_deref(),
@@ -1114,14 +1116,10 @@ mod tests {
 
     #[test]
     fn only_the_codex_home_line_of_aas_export_is_read() {
-        let output = "export CLAUDE_CODE_OAUTH_TOKEN=\"secret\"\n\
-                      export CODEX_HOME=\"/Users/u/Library/Application Support/asx/profiles/codex-e_codex\"\n";
-        assert_eq!(
-            export_home(output),
-            Some(PathBuf::from(
-                "/Users/u/Library/Application Support/asx/profiles/codex-e_codex"
-            ))
-        );
+        let home = abs("/Users/u/Library/Application Support/asx/profiles/codex-e_codex");
+        let output =
+            format!("export CLAUDE_CODE_OAUTH_TOKEN=\"secret\"\nexport CODEX_HOME=\"{home}\"\n");
+        assert_eq!(export_home(&output), Some(PathBuf::from(home)));
         assert_eq!(export_home("export CODEX_HOME=relative\n"), None);
         assert_eq!(export_home(""), None);
     }

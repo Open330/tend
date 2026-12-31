@@ -833,6 +833,11 @@ pub fn endpoint_gone(endpoint: &str) -> bool {
     let Some(name) = endpoint.strip_prefix(r"\\.\pipe\") else {
         return false;
     };
+    pipe_unlisted(name)
+}
+
+/// Whether a complete listing of the pipe directory lacks `name`.
+fn pipe_unlisted(name: &str) -> bool {
     pipe_names().is_some_and(|names| !names.iter().any(|pipe| pipe.eq_ignore_ascii_case(name)))
 }
 
@@ -1088,9 +1093,11 @@ mod tests {
     #[test]
     fn a_pipe_that_is_not_listed_is_gone() {
         let names = pipe_names().unwrap();
-        let listed = format!(r"\\.\pipe\{}", names.first().unwrap().to_uppercase());
-        assert!(!endpoint_gone(&listed));
-        assert!(endpoint_gone(r"\\.\pipe\rmux-tend-test-never-made-0"));
+        assert!(!pipe_unlisted(&names.first().unwrap().to_uppercase()));
+        assert!(pipe_unlisted("rmux-tend-test-never-made-0"));
+        // A unit test is restricted to its own multiplexer, and so reports
+        // no server gone; a name that is not a pipe never is.
+        assert!(!endpoint_gone(r"\\.\pipe\rmux-tend-test-never-made-0"));
         assert!(!endpoint_gone("default"));
     }
 

@@ -1801,8 +1801,14 @@ async fn facts_survive_a_failed_write() {
         None,
         OffsetDateTime::now_utc(),
     ));
-    // The database is replaced under the store: the write fails.
-    std::fs::rename(&path, dir.path().join("moved.db")).unwrap();
+    // The database refuses the row: the write fails.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_facts BEFORE INSERT ON collaboration_subject_facts \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
     assert!(store.keep_facts_from(observations).is_err());
     assert_eq!(observations.peek_facts().len(), 1, "requeued");
     assert!(store.subject_facts().is_empty());

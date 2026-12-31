@@ -67,7 +67,7 @@ test("Home warns once for a carded approval, across refreshes, and only an opera
   const nodes = new Map();
   const bar = new Node("div");
   const ticks = [];
-  const stored = new Map();
+  const stored = new Map([["tend.home.cardLayout", "emphasis"]]);
   const document = {
     hidden: false, activeElement: null, documentElement: new Node("html"), title: "",
     getElementById: (id) => nodes.get(id) || nodes.set(id, new Node("div")).get(id),

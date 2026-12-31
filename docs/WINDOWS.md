@@ -99,6 +99,10 @@ as from an unknown publisher. What that looked like on a clean Windows 11
 
 There is no winget package yet.
 
+**Coming from Muxa?** The installer warns about a leftover Muxa install and
+leaves it alone; [MIGRATING_FROM_MUXA.md](MIGRATING_FROM_MUXA.md#windows) moves
+it over.
+
 ## Native install (rmux)
 
 From source:
@@ -223,8 +227,9 @@ real client:
 
 - **Codex MCP live reload** needs Codex's Unix control socket, which Codex
   does not create on Windows; `tend mcp reload` reports it unavailable.
-- **Collaboration provenance** records no caller pid: a named pipe has no
-  safe peer-credential call, so requests read "origin unverified".
+- **Fleet actions on a Windows host** that only the person may take (marking
+  an FYI seen, bulk Older, outside work) are not offered: the relay runs under
+  sshd, which tendd does not read as the person.
 - **`tend onboard`'s live tour** builds a POSIX-shell sandbox on a private
   tmux server and is not expected to work.
 - **`tend fleet attach`** through Windows OpenSSH can let a remote tmux's
@@ -291,18 +296,45 @@ token read from tendd's config (or `TEND_DASHBOARD_TOKEN`), and only after
 the server proved it knows the token (`GET /api/proof`, bound to this
 host's node id and the dashboard address). The page never sees the token:
 the window loads Home from the app's own origin and the app forwards only
-Home's reads (the board from `GET /api/home`, so Work units, helpers and the
-backlog show as in the browser) and its audited writes: answering or
-deciding an item and marking a finished unit looked at. Explore, Settings,
-pane links and Start Work stay hidden in the window (it does not forward
-`/api/access`, and those need pane prompts, work control or operator
-administration); open the dashboard in a browser for them. It refuses a dashboard without
-token auth, a token under 32 characters, or a non-loopback `bind`, and the
-tray says which.
+what reads, answers or decides on Home (see *What the window forwards*).
+Explore, Settings, pane links, Start Work, replies typed into a pane,
+finishing a task (Create PR, Clean up) and *Allow once* on a permission
+request are not offered in the window; open the dashboard in a browser for
+them. It refuses a dashboard without token auth, a token under 32
+characters, or a non-loopback `bind`, and the tray says which.
 
 State (`%LOCALAPPDATA%\tend\app`): `app.log`, the items already told about
 (`app-state.json`), the WebView2 profile. `TEND_APP_STATE_DIR`,
 `TEND_APP_ID` and `TEND_APP_RUN_VALUE` move all of it for a test run.
+
+### What the window forwards
+
+The list is `ROUTES` in `crates/tend-app/src/proxy.rs`. A test reads
+`home.mjs` and every script it imports and fails on an API path that is not
+listed, so a new route is decided before it ships. Anything else is refused
+(403) before it reaches the dashboard. `{id}` is one path segment.
+
+| Route | In the app | Why |
+| --- | --- | --- |
+| `GET /home`, `/needs`, `/static/…` | forwarded | the page |
+| `GET /api/health`, `/api/home`, `/api/fleet`, `/api/decisions`, `/api/decisions/history` | forwarded | reading Home |
+| `GET /api/decisions/reviews/{id}/evidence` | forwarded | what a result changed, read before deciding it |
+| `POST /api/decisions/submissions` | forwarded | asks what became of a decision; sends nothing |
+| `POST /api/decisions/requests/{id}`, `reviews/{id}` | forwarded | answer or decline a question, accept, return or withdraw a result |
+| `POST /api/decisions/provider-permissions/{id}` | forwarded **only with `"choice":"deny"`** | denying runs nothing; allowing lets the agent run a command (the daemon also refuses that to a decide-only device) |
+| `POST /api/decisions/keep`, `seen`, `close-unanswerable`, `older` | forwarded | deciding cards Home lists, including Seen and the bulk closes |
+| `POST /api/decisions/later`, `outside`, `triage`, `/api/home/dismiss-seen`, `/api/home/reviewed` | forwarded | putting a card off, or marking it looked at |
+| `/api/access` | refused | without it the page hides Explore, Settings, pane links and Start Work |
+| `/api/panes/{pane}/output`, `output/stream`, `prompt`, `abort` | refused | pane content and input |
+| `POST /api/home/tell` | refused | types a result's choice into the asking agent, which is terminal input; the card says to decide in a browser |
+| `POST /api/home/instruction` | refused | records words typed to a pane, which the app cannot send |
+| `/api/work-control/*`, `/api/tasks/…/pr`, `commit`, `cleanup`, `/api/home/assign-self` | refused | work control: starts and steers agents, pushes, removes worktrees, assigns |
+| `/api/devices*`, `/api/operators*`, `/api/viewers*`, `/api/shares*`, `/api/external/*`, `/api/works`, `/api/collaboration` | refused | administration and Explore, hidden with Settings and Explore |
+| `/auth/login`, `logout`, `enroll` | refused | browser sign-in; the app already holds the token |
+
+`/api/fleet/{host}/command` and terminal-session routes are not in Home's
+scripts and are refused like any unlisted path. Answers and decisions on
+another Fleet host go through the local daemon, as in the browser.
 
 `scripts/windows-app-e2e.ps1 -Bin <dir> -Desktop` is the end-to-end test:
 two scratch daemons on private rmux servers (one a Fleet host over
@@ -358,8 +390,9 @@ What did not port cleanly:
   the creating token's default DACL — an administrator can connect.
   `first_pipe_instance` and `reject_remote_clients` cover name squatting and
   SMB reachability, which are the other two exposures.
-- **No peer credentials.** `SO_PEERCRED` has no safe counterpart, so
-  collaboration provenance records `None` for pid/uid/gid on Windows.
+- **Peer credentials are a pid only.** `GetNamedPipeClientProcessId`, through
+  `interprocess`, gives the process that opened the client end; there is no
+  uid or gid. See *Who is asking* below.
 - **The synchronous client** (`ipc::blocking_call`, used to register a
   launched agent and reserve its alias) cannot bound a read on a pipe opened
   as a file. On Windows it runs the async transport under a timeout on a
@@ -438,6 +471,48 @@ Windows also gives the main thread a 1 MiB stack. An unoptimized build of the
 CLI overflows it before `tend init --help` prints, so `.cargo/config.toml`
 links MSVC targets with the 8 MiB stack Unix hosts default to.
 
+## Who is asking
+
+Some requests are only for the person: declining a question, resolving a
+permission, writing the work queue, keeping or closing another host's
+question. tendd takes the client's pid from the pipe, notes when that process
+was created (Windows reuses pids quickly), and reads the processes above it.
+
+Windows never gives an orphan a new parent: a process keeps its creator's pid
+after that process exits, and the pid goes to someone else. So a parent link
+counts only while the process holding the pid is running and is no younger
+than its child. The caller is the person only when the chain reaches, with no
+agent on the way:
+
+- `%SystemRoot%\explorer.exe`;
+- Windows Terminal installed under `%ProgramFiles%\WindowsApps`; or
+- an rmux server (`rmux-daemon --__internal-daemon`) whose own starter has
+  exited, which is how every rmux pane looks.
+
+Everything else is refused: a parent that exited (`cmd /c start`, `&` in a
+shell that ended), a WMI or Task Scheduler start, a service, a process tendd
+cannot read (elevated, or another user's), and any SSH session outside rmux.
+Run tendd at the same level as your terminals; a tendd that is not elevated
+refuses an elevated one.
+
+This stops an agent that acts for you in passing. It is **not a security
+boundary** against a program of your own user that sets out to pass:
+
+- `rmux new-window` or `rmux send-keys` into your pane reads as you, as tmux
+  does on Unix.
+- Asking the desktop to run it (`explorer.exe script.cmd`, `wt.exe`, the Run
+  dialog driven by automation) reads as you.
+- A process can name any process of yours as its parent
+  (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`), and so appear to start from
+  Explorer.
+- An rmux server that an agent started, or a copy of any program named
+  `rmux-daemon.exe` and then orphaned, ends a chain as yours does.
+- Only programs Tend knows as agents are recognised.
+- The dashboard token in your config file is readable by any program of yours.
+
+The pane a caller sits in comes from its process chain or its `TMUX_PANE` /
+`RMUX_PANE`, as on Linux.
+
 ## What builds and runs today
 
 `tend`, `tendd`, and `tend-cli` build for `x86_64-pc-windows-msvc` with no
@@ -452,18 +527,28 @@ assertions, and socket send-buffer backpressure — are gated `#[cfg(unix)]`.
 the integration tests run them. The live rmux tests start private servers by
 label, outside the caller's job, so they run over SSH too.
 
-In `cargo test -p tend --lib` the last count was 23 of 1,229 failing, on Unix
-assumptions in fixtures: paths like `/tmp/...` that are not absolute without
-a drive prefix, so request validation rejects them, and bounded-command
-tests that run `sh`. CI's `windows` job (windows-latest, rmux 0.10.0 from
-its release zip) runs clippy over the workspace and the tests of `tend-cli`,
+`cargo test -p tend -p tend-aas` (checked 2026-12-31 on Windows 11 with rmux
+0.10.0): `tend-aas` 309 tests pass (3 ignored). `tend` has 2,503 unit tests
+(4 ignored) and 1 + 7 integration tests. The
+`review_evidence::filed` tests can exceed the 4-second diff deadline on a
+loaded machine, since each git process is slow to start on Windows.
+
+Tests of Unix-only behaviour are gated: configured accounts (refused on
+Windows, which a Windows test asserts) and a database renamed while SQLite
+holds it open (Windows refuses the rename).
+
+CI's `windows` job (windows-latest, rmux 0.10.0 from its release zip) runs
+clippy over the workspace and the tests of `tend`, `tend-aas`, `tend-cli`,
 `tendd`, `tend-work` and `tend-app`; the desktop end-to-end test of the app
 (`scripts/windows-app-e2e.ps1 -Desktop`) stays a manual check before a
 release, since it needs a logged-on desktop.
 
+`dirs` on Windows asks the known-folder API, which ignores a redirected
+`APPDATA`, `LOCALAPPDATA` or `USERPROFILE`. To keep a test run away from a
+live tendd, set the `XDG_*_HOME` and `XDG_RUNTIME_DIR` variables too.
+
 ## What is left
 
-Teaching `tend`'s own test fixtures a second path grammar, so its unit tests
-can join the Windows job; the gaps listed above.
+The gaps listed above.
 
 [`PaneBackend`]: ../crates/tend/src/backend/mod.rs

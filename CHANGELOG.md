@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- On Windows, tendd now knows which process is asking, so actions only you may take (declining a question, resolving a permission, writing the work queue, keeping or closing another host's question) work from your desktop and rmux panes. A command under an agent is refused, as is one whose process chain cannot be followed or that came over SSH outside rmux. Collaboration provenance records the caller's pid. `docs/WINDOWS.md` says what this does not stop.
+
 ### Changed
+- The web Home (and so the Windows tray app) opens on what waits for you, as the Mac's does: a list on the left, longest wait first, and on the right the one you are answering, with its question, its choices and, in a browser with operator access, the agent's screen to read. After an answer it shows the next one, and it stays put while you type. Working and finished agents fold under the list. The columns are still there as the other two layouts in the header. A terminal dialog or permission request is still answered in its pane, not from the web.
+- Web Home: a result waiting for your decision is shown first on its task. Choosing an option on a result, or returning it for changes, now tells the agent that asked, through `POST /api/home/tell`, which types only to that session at its prompt with no choice or permission request on its screen. The card says before you press whether the agent can take it, and afterwards whether it did.
 - Home in the Mac app opens on what waits for you: a list on the left, and on the right the question you are answering, its choices as buttons and the agent's own terminal, where you can type. After an answer it shows the next one, and it stays put while you type. Working and finished agents fold under the list. Filter, hosts, review and automatic answers are in the ••• menu. The columns are still there as the Board layout, in that menu and in Settings.
 - Tend for Mac: a finished task whose result waits for your decision shows that decision first, with the agent's own options as the buttons and a line saying that Tend itself merges nothing. The menu bar and Command Center show the same number as Home, and `tend --help` names `tend go`.
 - Tend for Mac: choosing an option on a result, or returning it for changes, now tells the agent that asked. The card says before you press whether the agent can take it, and afterwards whether it did. Explore shows a waiting agent's question and choices at the top, as Home does, with one button to type in its terminal.
@@ -19,16 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.
 
 ### Fixed
+- Tend for Windows: Home's newer buttons no longer fail. The window now forwards what a result changed (Review changes), Deny on a permission request, Keep, Seen, Close all, Older, Outside, triage, Dismiss seen and the check of a decision already sent. It does not offer what it still refuses: Create PR, Clean up and Allow once are done in a browser.
 - A prompt sent to an idle Claude or Codex (`tend_send_prompt`, or a decision made on Home) is refused when its screen shows a choice or a permission request that its state does not tell of yet. Its Enter would have answered that request.
 - An agent whose pane stays open after it exits (`remain-on-exit`, as `tend workers prune` leaves a pane started without a shell) no longer stays listed as idle in `tend workers`, `tend status` and Your turn. Tend now reads tmux's and rmux's `#{pane_dead}`: an hour after the agent's last activity its row stops like any pane whose agent exited, and the pane, with its output and resume hint, is kept. A pane that does not report it is treated as before.
 - Tend sees the subagents of a current Claude Code again. Claude renamed the tool that starts one from `Task` to `Agent`, so `tend watch` and `tend status` showed none. Claude also reports that call done as soon as the subagent is launched; Tend now keeps it listed until the turn ends, and `tend workers prune` leaves a worker whose last turn, within a day, ended with subagents still running.
 - `tend workers prune` reports a worker that quit while its checks ran as exited, and stops its row, instead of "uncertain: the process can no longer be observed".
-
 - An agent that only its screen had named is listed as the agent its process is. A Codex resumed without its shared server (`codex --no-daemon resume <id>`) and not prompted since was listed as an unknown agent. `tend_status` also says when an agent's session is not known yet.
 - `tend_status` gives an agent on another host the same facts as a local one: its usage limit, how its state is known, its last reply, and what it left running. An idle agent that does not report background work says "unknown" instead of nothing, and `tend_wait` says so when it stops at an idle agent.
 - `tend_call_peer` to another host is delivered to the agent that is in that pane when you send it, and refused if another one took the pane before it arrived. It went to whoever was there.
+- Windows: `scripts/migrate-from-muxa.py` now moves a Muxa install over (data directories, PowerShell profiles, rmux config, Claude and Codex homes including `aas` profiles, `muxad` and its logon tasks) without duplicating hooks `tend init` already added, and `install-tend.ps1` warns when it finds one.
 
 ### Security
+- Windows: a read-only agy session could write `HEAD.`, `commondir.` or `name:stream` into its artifact directory, which Windows opens as the git file the check refuses. Those names are refused now.
 - Desktop notifications on Linux use zbus 6.11, which fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message.
 
 ## [0.10.99] - 2026-12-30
