@@ -13,6 +13,8 @@ struct State {
     session: String,
     last: u64,
     warned: Option<u64>,
+    #[serde(default)]
+    history_warned: Option<u64>,
     probes: u16,
     targets: Vec<String>,
     calls: u32,
@@ -113,7 +115,13 @@ impl State {
             "Frequent status checks. Prefer a completion notification or one long wait and inspect only changes."
         } else if self.repeats >= 3 {
             "Three identical tool results. Reuse the observation while valid and check the underlying blocker before retrying."
-        } else if self.calls >= 80 && self.bytes >= 100_000 {
+        } else if self.calls >= 80
+            && self.bytes >= 100_000
+            && self
+                .history_warned
+                .is_none_or(|t| now.saturating_sub(t) >= 21600)
+        {
+            self.history_warned = Some(now);
             "Large tool history. Batch independent reads and filter output to relevant changes."
         } else {
             return None;
@@ -160,6 +168,7 @@ pub(crate) fn feedback(provider: &str, event: &str, raw: &[u8]) -> Option<String
         state = State {
             session: state.session,
             warned: state.warned,
+            history_warned: state.history_warned,
             ..State::default()
         };
         None
@@ -207,6 +216,14 @@ mod tests {
                     .observe(&json!({"tool_name":"exec","tool_input":{"code":cmd}}), n)
                     .is_none());
             }
+        }
+    }
+    #[test]
+    fn history_cooldown() {
+        let mut s = State::default();
+        for n in 0..200 {
+            let v = json!({"tool_name":"Read","tool_input":n,"tool_response":"x".repeat(2000)});
+            assert_eq!(s.observe(&v, 30 * n).is_some(), n == 79);
         }
     }
     #[test]
