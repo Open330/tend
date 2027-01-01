@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Windows: a read-only agy session could write `HEAD.`, `commondir.` or `name:stream` into its artifact directory, which Windows opens as the git file the check refuses. Those names are refused now.
-- Desktop notifications on Linux use zbus 6.11, which fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message.
+- Desktop notifications on Linux use zbus 6.12. It fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message. It also has the fix for RUSTSEC-2026-0752, a deadlock in D-Bus services.
 
 ## [0.10.99] - 2026-12-30
 
