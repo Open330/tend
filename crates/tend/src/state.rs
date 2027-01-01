@@ -552,12 +552,19 @@ impl Agent {
 
     /// Whether the turn a prompt at `at` began is known to have ended: a
     /// provider record can be read before the prompt's own hook arrives.
+    /// A wait or error from before that end does not hold the row.
     fn turn_already_ended(&self, at: OffsetDateTime) -> bool {
-        self.state == AgentState::Idle
-            && self
-                .state_source
-                .is_some_and(|source| reported(source.source) && source.at > at)
-            && self.ended_at().is_some_and(|ended| ended > at)
+        (self.state == AgentState::Idle || self.hold_is_over()) && self.ended_after(at)
+    }
+
+    /// Whether the row shows a wait or error from before the newest end.
+    fn hold_is_over(&self) -> bool {
+        matches!(
+            self.state,
+            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+        ) && self
+            .state_source
+            .is_some_and(|source| self.ended_after(source.at))
     }
 
     /// Whether a stop at `at` is from before the current turn, or before the
@@ -571,29 +578,29 @@ impl Agent {
                 | AgentState::Error
                 | AgentState::Stopped
         );
-        // A wait or error from before the newest end holds nothing.
-        let over = holds
-            && self
-                .state_source
-                .is_some_and(|source| self.ended_after(source.at));
+        let over = self.hold_is_over();
         self.last_prompt_at.is_some_and(|prompt| at < prompt)
             || (holds && !over && self.state_source.is_some_and(|source| at < source.at))
             || (self.state != AgentState::Idle && !over && self.ended_after(at))
     }
 
-    /// What a tool call at `at` shows: work, unless the agent reported an end
-    /// since. Then a wait the call answers leaves the row idle.
+    /// What a tool call at `at` shows: work, unless it is from an earlier
+    /// turn. Then the row stands, but a wait or error that is over as well
+    /// leaves it idle.
     fn state_of_tool(&self, at: OffsetDateTime) -> AgentState {
-        if self.state != AgentState::Working && self.ended_after(at) {
+        if !self.tool_is_late(at) {
+            AgentState::Working
+        } else if self.hold_is_over() {
             AgentState::Idle
         } else {
-            AgentState::Working
+            self.state
         }
     }
 
-    /// Whether the row rests since an end later than `at`.
-    fn is_over_since(&self, at: OffsetDateTime) -> bool {
-        matches!(self.state, AgentState::Idle | AgentState::Stopped) && self.ended_after(at)
+    /// Whether a tool call at `at` is from before the current turn, or from
+    /// one known to have ended.
+    fn tool_is_late(&self, at: OffsetDateTime) -> bool {
+        self.ended_after(at) || self.last_prompt_at.is_some_and(|prompt| at < prompt)
     }
 
     /// Whether a turn that ended after `at` is already known.
@@ -1579,12 +1586,14 @@ fn heartbeat_changes_metrics(agent: &Agent, ev: &AgentEvent) -> bool {
 fn event_touches_activity(agent: &Agent, ev: &AgentEvent) -> bool {
     match ev {
         AgentEvent::Heartbeat { .. } => false,
-        AgentEvent::ToolCompleted { .. } => matches!(
-            agent.state,
-            AgentState::Working | AgentState::WaitingInput | AgentState::WaitingChoice
-        ),
+        AgentEvent::ToolCompleted { at, .. } => {
+            matches!(
+                agent.state,
+                AgentState::Working | AgentState::WaitingInput | AgentState::WaitingChoice
+            ) && !agent.tool_is_late(*at)
+        }
         AgentEvent::ToolStarted { at, .. } => {
-            agent.state != AgentState::Error && !agent.is_over_since(*at)
+            agent.state != AgentState::Error && !agent.tool_is_late(*at)
         }
         AgentEvent::Started { .. }
         | AgentEvent::NotificationFired { .. }
@@ -1712,6 +1721,7 @@ fn mutate_for_event(
             agent.last_prompt = Some(prompt.clone());
             agent.last_prompt_at = Some(at);
             if ended {
+                agent.state = AgentState::Idle;
                 // Its own answer can ask; one from before it is answered.
                 if agent.last_response_at.is_none_or(|last| last < at) {
                     agent.awaiting_reply = None;
@@ -1744,7 +1754,11 @@ fn mutate_for_event(
             });
         }
         // A call of a turn or session already over starts nothing.
-        AgentEvent::ToolStarted { .. } if agent.is_over_since(at) => {}
+        AgentEvent::ToolStarted { .. } if agent.tool_is_late(at) => {
+            if agent.state != AgentState::Error {
+                agent.state = agent.state_of_tool(at);
+            }
+        }
         AgentEvent::ToolStarted {
             subagent, command, ..
         } => {
@@ -1768,7 +1782,10 @@ fn mutate_for_event(
             }
         }
         AgentEvent::ToolCompleted { tool, .. } => {
-            agent.pending_command = None;
+            let late = agent.tool_is_late(at);
+            if !late {
+                agent.pending_command = None;
+            }
             // Tool activity proves the agent isn't waiting on the user
             // any more. Specifically targets these cases:
             //   - Codex grants permission, runs the tool, the
@@ -1796,7 +1813,7 @@ fn mutate_for_event(
                 )
             {
                 agent.state = agent.state_of_tool(at);
-                asserted = true;
+                asserted = !late;
             }
             // A completed subagent call retires the oldest in-flight one. We
             // match FIFO rather than by id — the hook stream carries no
@@ -11899,6 +11916,60 @@ mod tests {
             store.apply(&old).await;
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, state, "{end:?} {wait}");
+        }
+
+        // A wait from before an end already told gives way to the next prompt,
+        // whose own turn that end is.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store
+            .apply_observed(&stop(Some("new"), 30), StateSource::ProviderRecord)
+            .await;
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id: id("s"),
+                message: "blocked".into(),
+                level: NotificationLevel::NeedsInput,
+                at: at(15),
+            })
+            .await;
+        for event in [&new, &old] {
+            store.apply(event).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle, "{event:?}");
+            assert_eq!(row.last_response.as_deref(), Some("new"));
+        }
+
+        // A tool call of an earlier turn answers nothing the new one asks,
+        // whether or not that turn's stop has arrived.
+        let done = AgentEvent::ToolCompleted {
+            id: id("s"),
+            tool: "Bash".into(),
+            success: true,
+            at: at(9),
+        };
+        for late in [&tool(9), &done] {
+            for stopped in [true, false] {
+                let store = Store::shared();
+                store.apply(&prompt("one", 0)).await;
+                if stopped {
+                    store.apply(&old).await;
+                }
+                store.apply(&new).await;
+                store.apply(late).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Working, "{late:?} {stopped}");
+                assert_eq!(row.last_activity_at, at(20));
+                store.apply(&note(NotificationLevel::NeedsInput)).await;
+                store.apply(late).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::WaitingInput, "{late:?} {stopped}");
+                assert_eq!(row.last_activity_at, at(22));
+                // This turn's own call does.
+                store.apply(&tool(23)).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Working);
+            }
         }
 
         // A turn under way when the row was saved can still bring its summary.
