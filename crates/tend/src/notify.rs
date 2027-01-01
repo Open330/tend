@@ -23,7 +23,7 @@
 //! gating is needed at this layer.
 
 use crate::config::{NotifierBackend, NotifierConfig};
-use crate::state::Transition;
+use crate::state::{Agent, Transition};
 use crate::{AgentKind, AgentState};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -140,18 +140,48 @@ impl Notifier {
 }
 
 /// What was last posted for an agent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Fired {
     state: AgentState,
     at: Instant,
-    /// The newest prompt then and the answer it was for, when its question can
-    /// turn out to be another agent's.
-    unsure: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+    unsure: Option<Unsure>,
+}
+
+/// A posted question that can turn out to be another agent's.
+#[derive(Debug)]
+struct Unsure {
+    question: String,
+    /// When it was asked, and the newest prompt known then.
+    answer: Option<time::OffsetDateTime>,
+    prompt: Option<time::OffsetDateTime>,
+}
+
+impl Unsure {
+    fn of(agent: &Agent) -> Option<Self> {
+        let marker = agent
+            .awaiting_reply()
+            .filter(|_| agent.question_is_unsure())?;
+        Some(Self {
+            question: marker.question.clone(),
+            answer: agent.last_response_at,
+            prompt: agent.newest_prompt_at(),
+        })
+    }
+
+    /// Whether `agent` asks this again: not with other words, nor in answer
+    /// to a prompt from after it.
+    fn repeats(&self, agent: &Agent) -> bool {
+        let newest = agent.newest_prompt_at();
+        let next = newest > self.prompt && newest >= self.answer && agent.last_response_at > newest;
+        !next
+            && agent
+                .awaiting_reply()
+                .is_none_or(|marker| marker.question == self.question)
+    }
 }
 
 /// Whether to post `t` at `now`, kept in `last_fired`. A question posted
-/// while it was uncertain whose it is does not hold back one that follows a
-/// newer prompt.
+/// while it was uncertain whose it is holds back only its own repeat.
 fn should_post(
     last_fired: &mut HashMap<NotifyKey, Fired>,
     key: NotifyKey,
@@ -164,20 +194,16 @@ fn should_post(
     let last = last_fired
         .get(&key)
         .filter(|fired| {
-            fired.unsure.is_none_or(|(prompt, answer)| {
-                t.agent.last_response_at == Some(answer)
-                    || t.agent
-                        .newest_prompt_at()
-                        .is_none_or(|newest| newest <= prompt || newest < answer)
-            })
+            fired
+                .unsure
+                .as_ref()
+                .is_none_or(|unsure| unsure.repeats(&t.agent))
         })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
         return false;
     }
-    let unsure = (t.to == AgentState::Idle && t.agent.question_is_unsure())
-        .then(|| t.agent.newest_prompt_at().zip(t.agent.last_response_at))
-        .flatten();
+    let unsure = Unsure::of(&t.agent).filter(|_| t.to == AgentState::Idle);
     last_fired.insert(
         key,
         Fired {
@@ -322,7 +348,6 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Agent;
     use crate::AgentKind;
     use std::sync::Arc;
     use time::macros::datetime;
@@ -518,6 +543,31 @@ mod tests {
                 (stop(None, 55), 0),
                 (prompt("next", 50), 0),
                 (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // So again, with the first one told a second time.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I merge?"), 50), 1),
+                (stop(Some("Shall I merge?"), 51), 0),
+                (prompt("peer again", 40), 0),
+                (tool(52), 0),
+                (stop(None, 55), 0),
+                (prompt("next", 51), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // The next turn asks with the same words.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I continue?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(Some("Shall I continue?"), 70), 1),
             ],
             // A prompt in the same tick as its own answer, told twice.
             vec![

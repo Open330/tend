@@ -660,14 +660,19 @@ impl Agent {
     }
 
     /// Whether the row shows a wait or error that an event at `at` does not end,
-    /// though an end newer than both is known: a prompt reported after its
-    /// turn had ended came between them.
+    /// though an end newer than both is known: a prompt came between them.
     fn hold_is_of_newer_turn(&self, at: OffsetDateTime) -> bool {
+        let times = self.stop_times.unwrap_or_default();
+        let prompts = [self.last_prompt_at, times.person_prompt, times.agent_prompt];
         matches!(
             self.state,
             AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
-        ) && self.state_source.is_some_and(|source| at < source.at)
-            && self.before_ended_prompt(at)
+        ) && self.state_source.is_some_and(|source| {
+            prompts
+                .iter()
+                .flatten()
+                .any(|prompt| at < *prompt && *prompt <= source.at)
+        })
     }
 
     /// Whether a stop at `at` is from before the current turn, or before the
@@ -12165,6 +12170,36 @@ mod tests {
                 let row = store.by_session("s").await.unwrap();
                 assert_eq!(row.state, AgentState::Idle, "{event:?} {end:?}");
             }
+        }
+
+        // Also when a provider's record told the end before that prompt, but
+        // not a wait from before the prompt.
+        for (wait, late, state) in [
+            (22, tool(12), AgentState::WaitingInput),
+            (15, tool(12), AgentState::Idle),
+            (15, stop(Some("old"), 10), AgentState::Idle),
+        ] {
+            let end = stop(None, 30);
+            let wait = AgentEvent::NotificationFired {
+                id: id("s"),
+                message: "blocked".into(),
+                level: NotificationLevel::NeedsInput,
+                at: at(wait),
+            };
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            if matches!(late, AgentEvent::TurnStopped { .. }) {
+                store.apply(&end).await;
+            } else {
+                store
+                    .apply_observed(&end, StateSource::ProviderRecord)
+                    .await;
+            }
+            store.apply(&new).await;
+            store.apply(&wait).await;
+            store.apply(&late).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, state, "{late:?}");
         }
 
         // A turn that ended without an answer under an older error ended all
