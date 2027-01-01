@@ -1171,9 +1171,27 @@ fn configure_session_hooks(
     }
 }
 
+/// The line the pane runs: the provider, with `env`, and with `tend` in reach
+/// when the session was given hooks that need it ([`with_tend_reachable`]).
+fn provider_line(
+    argv: &[String],
+    env: &[(&str, &str)],
+    hooks_need: Option<&Path>,
+) -> Result<String> {
+    let line = tend::shell::Dialect::native()
+        .exec_line_with_env(argv, env)
+        .map_err(anyhow::Error::msg)?;
+    Ok(match hooks_need {
+        Some(tend) => with_tend_reachable(line, tend),
+        None => line,
+    })
+}
+
 /// `line`, run with the folder of `tend` at the end of PATH when the pane's own
 /// PATH finds none, so the session's hooks run. The hook commands keep their
 /// plain text: Claude runs one that is also in the person's settings once.
+/// The look is made in a shell of its own, as a hook runs: a `tend` function
+/// of the pane's shell is not one a hook can use.
 /// Windows keeps its line: the installer puts `tend` on PATH there.
 fn with_tend_reachable(line: String, tend: &Path) -> String {
     let dialect = tend::shell::Dialect::native();
@@ -1189,7 +1207,7 @@ fn with_tend_reachable(line: String, tend: &Path) -> String {
         return line;
     }
     format!(
-        "command -v tend >/dev/null 2>&1 || export PATH=\"$PATH\":{}; {line}",
+        "sh -c 'command -v tend' >/dev/null 2>&1 || export PATH=\"$PATH\":{}; {line}",
         dialect.quote(folder)
     )
 }
@@ -1850,16 +1868,10 @@ fn start_once(
             launch_env.push(("TEND_SOCKET", socket));
         }
     }
-    let command = tend::shell::Dialect::native()
-        .exec_line_with_env(&launch.argv(), &launch_env)
-        .map_err(anyhow::Error::msg)?;
     // The hooks given above are `tend` commands, and an app-only install puts
     // no `tend` on PATH.
-    let command = if has_cards {
-        with_tend_reachable(command, &tend::work_control::resolve_tend_binary())
-    } else {
-        command
-    };
+    let hooks_need = has_cards.then(tend::work_control::resolve_tend_binary);
+    let command = provider_line(&launch.argv(), &launch_env, hooks_need.as_deref())?;
     // The surface is created holding a placeholder, and the provider only
     // replaces it once every mark is written: nothing the agent does, however
     // fast, can see its pane without its Work.
@@ -3352,10 +3364,13 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let line = tend::shell::Dialect::Posix
-            .exec_line_with_env(&["sh", "-c", hook.as_str()], &[("TEND_LAUNCH_ID", "id")])
-            .unwrap();
-        let line = super::with_tend_reachable(line, &bundled);
+        let argv = ["sh".to_owned(), "-c".into(), hook];
+        let env = [("TEND_LAUNCH_ID", "id")];
+        let plain = super::provider_line(&argv, &env, None).unwrap();
+        assert!(plain.starts_with("export TEND_LAUNCH_ID="), "{plain}");
+        let line = super::provider_line(&argv, &env, Some(&bundled)).unwrap();
+        // A function of the pane's shell is not a `tend` the hook can run.
+        let line = format!("tend() {{ echo function; }}; {line}");
         let run = |path: String| {
             let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &line])
