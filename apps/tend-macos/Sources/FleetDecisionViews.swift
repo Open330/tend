@@ -8,6 +8,41 @@ import SwiftUI
 
 // MARK: - Feed
 
+/// Units that began to wait since tendd was last asked how it files what
+/// waits (`home_turn`). The units come with each event and that answer every
+/// few seconds, so without this a unit that just asked was on no list: Home
+/// showed the task's older panel, or that nothing was there, until the next
+/// read.
+struct FleetTurnArrivals: Equatable, Sendable {
+    /// tendd answers several readers from one board for up to two seconds
+    /// (`BOARD_REUSE`): an answer asked for sooner than this after the unit
+    /// began to wait may not know it yet.
+    static let settle: TimeInterval = 3
+
+    /// When each unit not yet filed began to wait.
+    private(set) var since: [String: Date] = [:]
+    private var waiting: Set<String> = []
+    /// Before the first answer everything that waits is shown anyway.
+    private var hasAnswer = false
+
+    mutating func note(waiting now: Set<String>, at date: Date) {
+        if hasAnswer {
+            for id in now.subtracting(waiting) { since[id] = date }
+        }
+        waiting = now
+        since = since.filter { now.contains($0.key) }
+    }
+
+    /// tendd answered with a place for the units in `knows`; nil when it
+    /// did not answer.
+    mutating func answered(asked: Date, knows: Set<String>?) {
+        hasAnswer = knows != nil
+        since = knows.map { known in
+            since.filter { !known.contains($0.key) && asked < $0.value.addingTimeInterval(Self.settle) }
+        } ?? [:]
+    }
+}
+
 /// Reads this Mac's decision queue, or the review list from a daemon
 /// without it, and records what the person decides. Other hosts' human
 /// requests come from the console mailbox the app already reads; their open
@@ -15,15 +50,48 @@ import SwiftUI
 @MainActor
 final class FleetDecisionFeed: ObservableObject {
     @Published private(set) var turn: FleetTurnSummary?
+    @Published private var arrivals = FleetTurnArrivals()
     @Published private(set) var laterProblem: String?
 
     func loadTurn(_ client: TendIPCClient) async {
-        do {
-            let summary = try await client.homeTurn()
-            if turn != summary { turn = summary }
-        } catch {
-            if turn != nil { turn = nil }
-        }
+        let asked = Date()
+        let summary = try? await client.homeTurn()
+        ingestTurn(summary, asked: asked)
+    }
+
+    /// The answer to `homeTurn`, asked at `asked`; nil when it failed.
+    func ingestTurn(_ summary: FleetTurnSummary?, asked: Date) {
+        if turn != summary { turn = summary }
+        var next = arrivals
+        next.answered(asked: asked, knows: summary.map { Set($0.cards.keys) })
+        if next != arrivals { arrivals = next }
+    }
+
+    /// The units on the board changed, maybe before tendd was asked again
+    /// how it files the ones that wait.
+    func noteUnits(_ works: [FleetWork], at now: Date = .now) {
+        var next = arrivals
+        next.note(waiting: Set(works.lazy.filter { $0.lane == .needsYou }.map(\.id)), at: now)
+        if next != arrivals { arrivals = next }
+    }
+
+    /// This unit began to wait after the turn on screen was read, which
+    /// therefore cannot say where it goes. One tendd has filed elsewhere
+    /// (put off, needs an account) is never unread.
+    func isUnread(_ unitID: String) -> Bool {
+        guard let turn else { return false }
+        return turn.cards[unitID] == nil && arrivals.since[unitID] != nil
+    }
+
+    /// Whether a unit that waits belongs in Your turn: tendd says so, or it
+    /// has not been asked since. `decisions` are the ones Your turn shows:
+    /// a wait that one of them asks about is that decision, not a second item.
+    func showsInYourTurn(_ work: FleetWork, decisions: [FleetDecision]) -> Bool {
+        guard let turn else { return true }
+        if let card = turn.cards[work.id] { return card.lane == "needs_you" }
+        guard isUnread(work.id) else { return false }
+        guard let focus = work.focus, focus.agent.awaitingReply != nil else { return true }
+        return !decisions.contains { $0.askerAgentID == focus.id }
     }
 
     func later(_ client: TendIPCClient, id: String, choice: String?) async {

@@ -169,6 +169,7 @@ final class FleetHomeBoard: ObservableObject, TendWindowVisibilityTracking {
 
     func setWorks(_ works: [FleetWork]) {
         latestWorks = works
+        decisionFeed.noteUnits(works)
         guard isVisible else {
             TendPerf.count("board.held")
             worksHeld = true
