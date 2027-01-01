@@ -94,11 +94,7 @@ impl Queue {
             return;
         }
         let before = self.entries.len();
-        // Claude puts a line of its own before another session's message.
-        let is_this = |entry: &QueuedPrompt| {
-            entry.text == text || (is_machine_text(&entry.text) && text.contains(&entry.text))
-        };
-        if let Some(index) = self.entries.iter().position(is_this) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
             self.entries.remove(index);
         } else {
             // Several can arrive as one message, in order, each on lines of
@@ -116,6 +112,16 @@ impl Queue {
                     _ => true,
                 }
             });
+        }
+        if self.entries.len() == before {
+            // Claude puts words of its own around another session's message.
+            if let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| is_machine_text(&entry.text) && text.contains(&entry.text))
+            {
+                self.entries.remove(index);
+            }
         }
         let settled = before - self.entries.len();
         if settled > 0 {
@@ -396,9 +402,7 @@ mod tests {
     #[test]
     fn another_sessions_message_settles_under_claudes_heading() {
         let message = "<cross-session-message from=\"a\">hi</cross-session-message>";
-        let mut delivered = user(&format!(
-            "Another Claude session sent a message:\n{message}"
-        ));
+        let mut delivered = user(&format!("Another Claude session sent a message: {message}"));
         delivered["isMeta"] = json!(true);
         let records = [
             enqueue(message),
@@ -422,6 +426,15 @@ mod tests {
             user("review\nchanges\ntest"),
         ];
         assert_eq!(waiting(&records), ["changes"]);
+        // A tend request and a typed prompt as one message settle both.
+        let request = "[tend:req_1] New Review request";
+        let records = [
+            enqueue(request),
+            enqueue("run tests"),
+            dequeue(),
+            user(&format!("{request}\nrun tests")),
+        ];
+        assert!(waiting(&records).is_empty());
     }
 
     #[test]
