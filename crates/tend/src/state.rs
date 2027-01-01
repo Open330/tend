@@ -525,8 +525,8 @@ impl Agent {
 
     /// Date a row saved before `stop_times` existed. An idle or ended state
     /// the agent reported says when it ended, and its recap and title came by
-    /// then. Else they most likely came before its latest prompt, or at least
-    /// before it was last heard from.
+    /// then. Else they most likely came by its latest answer or prompt, or at
+    /// least before it was last heard from.
     fn date_stops(&mut self) {
         if self.stop_times.is_some() {
             return;
@@ -539,7 +539,7 @@ impl Agent {
             })
             .map(|source| source.at);
         let summary = ended
-            .or(self.last_prompt_at)
+            .or(self.last_prompt_at.max(self.last_response_at))
             .or(self.last_event_at)
             .or(self.state_source.map(|source| source.at));
         self.stop_times = Some(StopTimes {
@@ -1754,9 +1754,13 @@ fn mutate_for_event(
             });
         }
         // A call of a turn or session already over starts nothing.
-        AgentEvent::ToolStarted { .. } if agent.tool_is_late(at) => {
+        // A subagent runs on past a newer prompt, though, until that end.
+        AgentEvent::ToolStarted { subagent, .. } if agent.tool_is_late(at) => {
             if agent.state != AgentState::Error {
                 agent.state = agent.state_of_tool(at);
+            }
+            if let Some(spec) = subagent.as_ref().filter(|_| !agent.ended_after(at)) {
+                agent.record_subagent(spec, at);
             }
         }
         AgentEvent::ToolStarted {
@@ -1819,8 +1823,12 @@ fn mutate_for_event(
             // match FIFO rather than by id — the hook stream carries no
             // per-call id, and parallel same-type subagents finish close
             // enough in practice.
-            if crate::adapters::claude::is_subagent_tool(tool) && !agent.subagents.is_empty() {
-                agent.subagents.remove(0);
+            // One that arrives late says nothing about a subagent started after it.
+            if crate::adapters::claude::is_subagent_tool(tool) {
+                let oldest = agent.subagents.iter().position(|sub| sub.started_at <= at);
+                if let Some(oldest) = oldest {
+                    agent.subagents.remove(oldest);
+                }
             }
         }
         AgentEvent::NotificationFired { level, message, .. } => {
@@ -11986,6 +11994,20 @@ mod tests {
         let row = store.by_session("s").await.unwrap();
         assert_eq!(row.recap.as_deref(), Some("recap 30"));
 
+        // Nor does a turn before the last answer replace that answer's.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("new"), 30)).await;
+        store.apply(&tool(41)).await;
+        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+        saved[0].as_object_mut().unwrap().remove("stop_times");
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&old).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.recap.as_deref(), Some("recap 30"));
+        assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+
         // An error from before the new turn gives way to it.
         let store = Store::shared();
         store.apply(&prompt("one", 0)).await;
@@ -12114,6 +12136,52 @@ mod tests {
         assert_eq!(row.recap.as_deref(), Some("recap 20"));
         assert_eq!(row.ai_title.as_deref(), Some("title 20"));
         assert_eq!(row.state, AgentState::Working);
+    }
+
+    /// A late completion of an earlier turn's subagent leaves the one the new
+    /// turn started.
+    #[tokio::test]
+    async fn a_late_subagent_completion_leaves_a_newer_subagent() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let prompt = |seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: format!("prompt {seconds}"),
+            at: at(seconds),
+        };
+        let start = |name: &str, seconds| AgentEvent::ToolStarted {
+            id: id("s"),
+            tool: "Task".into(),
+            subagent: Some(crate::event::SubagentSpec {
+                kind: name.into(),
+                description: None,
+            }),
+            command: None,
+            at: at(seconds),
+        };
+        let done = |seconds| AgentEvent::ToolCompleted {
+            id: id("s"),
+            tool: "Task".into(),
+            success: true,
+            at: at(seconds),
+        };
+        let store = Store::shared();
+        for event in [
+            prompt(0),
+            prompt(20),
+            start("Explore", 8),
+            start("general-purpose", 21),
+        ] {
+            store.apply(&event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.subagents.len(), 2);
+        store.apply(&done(9)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.subagents.len(), 1);
+        assert_eq!(row.subagents[0].started_at, at(21));
+        store.apply(&done(25)).await;
+        assert!(store.by_session("s").await.unwrap().subagents.is_empty());
     }
 
     /// A late prompt still says who asked: a question in the answer to a peer
