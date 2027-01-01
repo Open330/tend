@@ -508,8 +508,12 @@ impl Agent {
         self.last_prompt = Some(prompt.to_owned());
         self.last_prompt_at = Some(at);
         self.last_activity_at = self.last_activity_at.max(at);
+        // A session start of the same instant leaves it idle, no longer.
+        let idle = self.state == AgentState::Idle;
         let resumed = self.state != AgentState::Working
-            && self.state_source.is_some_and(|source| source.at < at);
+            && self
+                .state_source
+                .is_some_and(|source| source.at < at || (idle && source.at == at));
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
@@ -12023,22 +12027,30 @@ mod tests {
         }
 
         // A prompt as old as the session start before it still begins a turn.
-        for order in [[&old, &new], [&new, &old]] {
-            let store = Store::shared();
-            store.apply(&prompt("one", 0)).await;
-            store
-                .apply(&AgentEvent::Started {
-                    id: id("s"),
-                    at: at(20),
-                })
-                .await;
-            store.apply(&tool(21)).await;
-            for event in order {
-                store.apply(event).await;
+        let ran = AgentEvent::ToolCompleted {
+            id: id("s"),
+            tool: "Bash".into(),
+            success: true,
+            at: at(21),
+        };
+        for first in [&tool(21), &ran] {
+            for order in [[&old, &new], [&new, &old]] {
+                let store = Store::shared();
+                store.apply(&prompt("one", 0)).await;
+                store
+                    .apply(&AgentEvent::Started {
+                        id: id("s"),
+                        at: at(20),
+                    })
+                    .await;
+                store.apply(first).await;
+                for event in order {
+                    store.apply(event).await;
+                }
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Working, "{first:?} {order:?}");
+                assert_eq!(row.last_prompt_at, Some(at(20)));
             }
-            let row = store.by_session("s").await.unwrap();
-            assert_eq!(row.state, AgentState::Working);
-            assert_eq!(row.last_prompt_at, Some(at(20)));
         }
 
         // Nor after a late stop had dated that row's end back.
