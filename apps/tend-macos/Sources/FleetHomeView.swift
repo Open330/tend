@@ -551,11 +551,9 @@ struct FleetHomeView: View {
         let partial = decisionFeed.turn.map { $0.counts.coverage == "partial" }
             ?? decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
         // tendd's count, and the units it has not been asked about yet.
-        let unread = { (works: [FleetWork]) in
-            works.filter { $0.lane == .needsYou && decisionFeed.isUnread($0.id)
-                && decisionFeed.showsInYourTurn($0, decisions: decisions) }.count
+        let turnCount = decisionFeed.turn.map {
+            $0.counts.yourTurn + decisionFeed.unreadCount(filtered ? allWorks : works, decisions: decisions)
         }
-        let turnCount = decisionFeed.turn.map { $0.counts.yourTurn + unread(filtered ? allWorks : works) }
         let numbers = Dictionary(uniqueKeysWithValues: FleetLane.allCases.map { lane in
             (lane, FleetLaneNumber(
                 shown: lane == .needsYou && !filtered ? turnCount ?? shownCounts.count(lane) : shownCounts.count(lane),

@@ -384,11 +384,12 @@ final class TendWindowChrome: TendWindowVisibilityTracking {
 
 extension AppModel {
     /// Your turn's number, the one Home's title, its badge and the menu bar
-    /// show (COUNTS.md `your_turn`): tendd's own count, else the same rule
-    /// over what this app has read.
+    /// show (COUNTS.md `your_turn`): tendd's own count with the units it has
+    /// not been asked about yet, else the same rule over what this app has
+    /// read.
     var homeTurnCount: Int {
         let feed = homeBoard.decisionFeed
-        return feed.turn?.counts.yourTurn
+        return feed.turn.map { $0.counts.yourTurn + feed.unreadCount(homeWorks, decisions: feed.decisions(self)) }
             ?? FleetBoard.counts(works: homeWorks, decisions: feed.decisions(self), marks: FleetReviewMarks()).yourTurn
     }
 }

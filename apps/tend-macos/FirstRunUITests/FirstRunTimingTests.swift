@@ -135,9 +135,8 @@ final class FirstRunTimingTests: XCTestCase {
         // A later dialog (the permission to write greeting.txt) comes to the
         // person on Home: it joins the waiting list and shows its question
         // with the agent's terminal, where Type Here answers it in place.
-        require(waitEvent(events, "show claude-permission", 60), "the agent never asked permission to write")
         let typeHere = app.buttons["tend.home.typeHere"].firstMatch
-        requireQuestionFirst(typeHere)
+        requireQuestionFirst(typeHere, events)
         phase("permission_on_home")
         shot("permission-on-home")
         click(typeHere)
@@ -268,26 +267,30 @@ final class FirstRunTimingTests: XCTestCase {
     /// The question's own screen has to be the first thing Home shows for
     /// it. The task's older panel (Answer in Agent) showing in between took
     /// a click meant for the question: not waited out, it fails the run.
-    private func requireQuestionFirst(_ typeHere: XCUIElement) {
+    /// The watch runs before the question comes, so it is not late for it.
+    private func requireQuestionFirst(_ typeHere: XCUIElement, _ events: String) {
         let older = app.buttons.matching(NSPredicate(
             format: "identifier IN %@", ["tend.task.answerDialog", "tend.home.answerDialog"]
         )).firstMatch
-        let began = Date()
-        var olderAt: Double?
-        while Date().timeIntervalSince(began) < 30 {
-            if typeHere.exists { break }
-            if olderAt == nil, older.exists {
-                olderAt = Date().timeIntervalSince(began)
+        let deadline = Date().addingTimeInterval(90)
+        var drawn: Date?, olderAt: Date?, shown: Date?
+        while Date() < deadline {
+            if drawn == nil, hasEvent(events, "show claude-permission") { drawn = Date() }
+            if drawn != nil, olderAt == nil, older.exists {
+                olderAt = Date()
                 shot("older-panel")
             }
+            if typeHere.exists { shown = Date(); break }
             usleep(50_000)
         }
-        let at = Date().timeIntervalSince(began)
-        require(typeHere.exists, "Home never showed the permission question with Type Here")
-        note(String(format: "the question's screen showed %.1f s after the dialog was drawn", at))
+        // The older panel has to be gone, too, once the question shows.
+        if olderAt == nil, older.exists { olderAt = Date() }
+        require(drawn != nil || hasEvent(events, "show claude-permission"), "the agent never asked permission to write")
+        guard let shown else { return require(false, "Home never showed the permission question with Type Here") }
+        note(String(format: "the question's screen showed %.1f s after the dialog was drawn", max(0, shown.timeIntervalSince(drawn ?? shown))))
         if let olderAt {
             // Fails the run, which still goes on: the rest is worth knowing.
-            let failure = String(format: "the task's older panel (Answer in Agent) showed first, at %.1f s, for %.1f s", olderAt, at - olderAt)
+            let failure = String(format: "the task's older panel (Answer in Agent) showed after the dialog was drawn, until the question or with it, for %.1f s", max(0, shown.timeIntervalSince(olderAt)))
             print("MAC-FIRST-RUN fail \(failure)")
             continueAfterFailure = true
             XCTFail(failure)
@@ -447,13 +450,15 @@ final class FirstRunTimingTests: XCTestCase {
     private func waitEvent(_ path: String, _ event: String, _ seconds: Double) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
-            if let lines = try? String(contentsOfFile: path, encoding: .utf8),
-               lines.split(separator: "\n").contains(where: { $0.hasSuffix(" \(event)") }) {
-                return true
-            }
+            if hasEvent(path, event) { return true }
             usleep(250_000)
         }
         return false
+    }
+
+    private func hasEvent(_ path: String, _ event: String) -> Bool {
+        guard let lines = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+        return lines.split(separator: "\n").contains { $0.hasSuffix(" \(event)") }
     }
 
     // MARK: - Recording
