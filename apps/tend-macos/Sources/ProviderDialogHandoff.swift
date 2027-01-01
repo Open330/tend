@@ -50,7 +50,8 @@ struct TendDialogHandoff: Equatable {
     /// the first agent seen on the pane. Another agent there ends it.
     private(set) var agentSessionID: String?
     /// That agent's provider: a stand-in id names only the pane, so the
-    /// provider tells another agent there.
+    /// provider tells another agent there. Nil until tendd knows it: a row
+    /// read from the screen alone is `unknown` until its process is found.
     private(set) var kind: String?
     /// The agent's startup dialogs are what the person answers: a start, or
     /// an action on a pane whose agent had not reported its session yet.
@@ -85,7 +86,7 @@ struct TendDialogHandoff: Equatable {
         self.pane = pane
         self.origin = origin
         self.agentSessionID = agentSessionID
-        self.kind = kind
+        self.kind = Self.known(kind)
         startedAt = now
         lastTold = now
         startup = origin == .start || agentSessionID.map(Self.isPlaceholder) ?? false
@@ -110,11 +111,13 @@ struct TendDialogHandoff: Equatable {
     /// agent's own session is known (`SYNTHETIC_SESSION_PREFIX`).
     static func isPlaceholder(_ sessionID: String) -> Bool { sessionID.hasPrefix("synthetic-") }
 
+    private static func known(_ kind: String?) -> String? { kind == "unknown" ? nil : kind }
+
     /// What a look at the pane's agent says. `agent` is the agent on the
     /// pane now (nil when there is none, or the pane is gone).
     mutating func look(at agent: Row?) -> Look {
         guard let agent else { return .ended }
-        if let kind, kind != agent.kind { return .replaced }
+        if let kind, let now = Self.known(agent.kind), kind != now { return .replaced }
         if let bound = agentSessionID, bound != agent.sessionID {
             // The same agent under its own id is not another agent.
             guard Self.isPlaceholder(bound), !Self.isPlaceholder(agent.sessionID) else { return .replaced }
@@ -123,7 +126,7 @@ struct TendDialogHandoff: Equatable {
         if Self.liveStates.contains(agent.state) {
             // Bound to the first live agent seen on the pane.
             agentSessionID = agent.sessionID
-            kind = agent.kind
+            kind = Self.known(agent.kind) ?? kind
         }
         // Startup is over with the first prompt: a permission asked after it
         // is a later question, which Home shows.

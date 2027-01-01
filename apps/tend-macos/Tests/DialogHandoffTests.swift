@@ -164,6 +164,23 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: TendDialogHandoff
     #expect(step(&gone, nil, start + 2 + TendDialogHandoff.replacementWindow) == .drop)
 }
 
+// A row read from the screen alone names no provider until its process is
+// found: that is the same agent, and once named another one is not.
+@Test func aStartKeepsAnAgentWhoseProviderIsNamedLater() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    let standIn = "synthetic-7:default:%7"
+    for named in [agentOnPane("waiting_input", setup, id: standIn), agentOnPane("idle")] {
+        var handoff = TendDialogHandoff(pane: pane, origin: .start, at: start)
+        handoff.markShown()
+        #expect(step(&handoff, agentOnPane("waiting_input", setup, id: standIn, kind: "unknown"), start + 1) == .wait)
+        #expect(step(&handoff, named, start + 2) == .wait)
+        var other = handoff
+        #expect(step(&handoff, agentOnPane("working", prompted: true), start + 3) == .wait)
+        #expect(step(&handoff, agentOnPane("working", prompted: true), start + 5) == .returnToTask)
+        #expect(step(&other, agentOnPane("idle", id: standIn, kind: "codex"), start + 3) == .drop)
+    }
+}
+
 // An agent without hooks keeps its stand-in row and never reports a prompt.
 @Test func aStartReturnsForAnAgentThatNeverReportsItsSession() {
     let start = Date(timeIntervalSince1970: 1_000)
