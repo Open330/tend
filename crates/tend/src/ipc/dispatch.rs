@@ -61,6 +61,19 @@ pub(super) struct ServerCtx {
     pub(super) spent_attestations: Arc<crate::owner_attestation::person::SpentIds>,
 }
 
+impl ServerCtx {
+    /// Answer runs as the newest pane scan leaves them
+    /// ([`PipelineRun::report_exited_panes`]).
+    fn report_exited_panes(&self, runs: &mut [PipelineRun]) {
+        if let Some(scan) = self.store.subject_observations().scan() {
+            let now = time::OffsetDateTime::now_utc();
+            for run in runs {
+                run.report_exited_panes(&scan, now);
+            }
+        }
+    }
+}
+
 /// Per-connection state that outlives one request.
 struct Conn {
     reader: BufReader<ReadHalf>,
@@ -421,7 +434,7 @@ fn route<'a>(
                 }
                 _ => None,
             };
-            let (name, response) = Box::pin(super::work_backlog::response(
+            let (name, mut response) = Box::pin(super::work_backlog::response(
                 &ctx.work_store,
                 &ctx.reviews,
                 &ctx.pipeline_runs,
@@ -429,6 +442,7 @@ fn route<'a>(
                 declarer,
             ))
             .await;
+            ctx.report_exited_panes(response.pipeline_run.as_mut_slice());
             turn.kind = name;
             Ok(Flow::Respond(response))
         }),

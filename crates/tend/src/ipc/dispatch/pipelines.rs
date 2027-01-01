@@ -16,7 +16,9 @@ pub(super) async fn handle(
     let response = match body {
         RequestBody::PipelineRuns => {
             *kind = "pipeline_runs";
-            Response::with_pipeline_runs(pipeline_runs.list().await)
+            let mut runs = pipeline_runs.list().await;
+            ctx.report_exited_panes(&mut runs);
+            Response::with_pipeline_runs(runs)
         }
         RequestBody::PipelineRegister {
             registration,

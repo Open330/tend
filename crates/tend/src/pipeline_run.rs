@@ -22,6 +22,8 @@ use crate::work::WorkIdentity;
 
 pub const PIPELINE_RUN_SCHEMA_VERSION: u8 = 1;
 const CLAIM_LEASE_SECONDS: i64 = 15;
+/// Why an alias whose agent stopped is `failed`.
+const AGENT_STOPPED: &str = "agent entered a failed/stopped state";
 
 #[cfg(unix)]
 const STORE_FILE_MODE: u32 = 0o600;
@@ -173,6 +175,34 @@ pub struct QueueLease {
 }
 
 impl PipelineRun {
+    /// Report an alias whose pane the newest scan proves exited as `failed`,
+    /// the status a stopped agent has, instead of the `running`/`blocked` it
+    /// was last recorded with. For answers only: the record is not changed,
+    /// so a pane that runs again, or a scan that proves nothing, leaves what
+    /// was recorded.
+    pub(crate) fn report_exited_panes(
+        &mut self,
+        scan: &crate::subject_evidence::PaneScan,
+        now: OffsetDateTime,
+    ) {
+        if now - scan.at > crate::collaboration::subject_check::SCAN_FRESH {
+            return;
+        }
+        for state in self.aliases.values_mut() {
+            if matches!(
+                state.status,
+                PipelineAliasStatus::Running | PipelineAliasStatus::Blocked
+            ) && state.claim_started_at.is_none()
+                && state.pane.as_deref().is_some_and(|pane| {
+                    scan.pane_exited(pane, &self.identity.work_id, &state.alias, state.updated_at)
+                })
+            {
+                state.status = PipelineAliasStatus::Failed;
+                state.error = Some(AGENT_STOPPED.to_string());
+            }
+        }
+    }
+
     /// Whether anyone but `holder` is kept out (lease not released).
     #[must_use]
     pub fn leased_against(&self, holder: Option<&str>) -> bool {
@@ -1223,8 +1253,7 @@ impl PipelineRunStore {
             }
             let now = OffsetDateTime::now_utc();
             state.status = next;
-            state.error = (next == PipelineAliasStatus::Failed)
-                .then(|| "agent entered a failed/stopped state".to_string());
+            state.error = (next == PipelineAliasStatus::Failed).then(|| AGENT_STOPPED.to_string());
             state.updated_at = now;
             run.updated_at = now;
             persist_run(&mut inner, run.clone(), Some(previous)).await?;
@@ -1243,8 +1272,7 @@ impl PipelineRunStore {
                 PipelineAliasStatus::Blocked | PipelineAliasStatus::Failed
             );
         state.claim_started_at = None;
-        state.error = (status == PipelineAliasStatus::Failed)
-            .then(|| "agent entered a failed/stopped state".to_string());
+        state.error = (status == PipelineAliasStatus::Failed).then(|| AGENT_STOPPED.to_string());
         state.updated_at = now;
         run.updated_at = now;
         persist_run(&mut inner, run.clone(), Some(previous)).await?;
@@ -1905,6 +1933,141 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stopped.aliases["impl"].status, PipelineAliasStatus::Done);
+    }
+
+    /// Only the recorded pane's own proven exit reads as failed: a failed
+    /// scan, another host or socket, a reused number, a passing disconnect
+    /// or an older scan leaves what was recorded.
+    #[tokio::test]
+    async fn only_a_proven_exit_is_reported_as_failed() {
+        use crate::backend::HostKind;
+        use crate::subject_evidence::{
+            HostScan, PaneScan, ScannedPane, ServerAnswer, ServerIncarnation,
+        };
+        let store = PipelineRunStore::in_memory();
+        let mut registration = registration(Vec::new());
+        registration.desired = vec![agent("impl", &[])];
+        registration.observed = vec![PipelineAliasObservation {
+            alias: "impl".to_string(),
+            pane: "%1".to_string(),
+            status: PipelineAliasStatus::Running,
+        }];
+        let run = store.register(registration).await.unwrap();
+        let recorded = run.aliases["impl"].updated_at;
+        let at = recorded + time::Duration::seconds(5);
+        let started = |offset: i64| {
+            Some(ServerIncarnation {
+                pid: 7,
+                start_time: u64::try_from(recorded.unix_timestamp() + offset).unwrap(),
+            })
+        };
+        let server = |endpoint: &str| ServerAnswer {
+            endpoint: endpoint.into(),
+            running: true,
+            incarnation: started(-3600),
+        };
+        let row = |endpoint: &str| ScannedPane {
+            pane_id: "%1".into(),
+            endpoint: Some(endpoint.into()),
+            foreground: "node".into(),
+            dead: Some(true),
+            work_id: Some(run.identity.work_id.clone()),
+            agent_alias: Some("impl".into()),
+            agent_process: None,
+            resumed: Vec::new(),
+            unnamed: Vec::new(),
+        };
+        let exited = PaneScan {
+            at,
+            hosts: vec![HostScan {
+                kind: HostKind::Tmux,
+                complete: true,
+                servers: vec![server("default")],
+                panes: vec![row("default")],
+            }],
+            processes_read: true,
+            outside: Vec::new(),
+            outside_resumed: Vec::new(),
+        };
+        let reported = |run: &PipelineRun, scan: &PaneScan, now: OffsetDateTime| {
+            let mut run = run.clone();
+            run.report_exited_panes(scan, now);
+            run.aliases["impl"].status
+        };
+        assert_eq!(
+            reported(&run, &exited, at),
+            PipelineAliasStatus::Failed,
+            "the proven exit"
+        );
+
+        type Change<'a> = &'a dyn Fn(&mut PaneScan);
+        let unproven: [(&str, Change<'_>); 14] = [
+            ("incomplete scan", &|s| s.hosts[0].complete = false),
+            ("backend not scanned", &|s| s.hosts.clear()),
+            ("another backend", &|s| s.hosts[0].kind = HostKind::Rmux),
+            ("pane absent", &|s| s.hosts[0].panes.clear()),
+            ("pane alive", &|s| s.hosts[0].panes[0].dead = Some(false)),
+            ("death not reported", &|s| s.hosts[0].panes[0].dead = None),
+            ("another Work's pane", &|s| {
+                s.hosts[0].panes[0].work_id = Some("OTHER-9".into());
+            }),
+            ("another alias", &|s| {
+                s.hosts[0].panes[0].agent_alias = Some("review".into());
+            }),
+            ("unmarked pane", &|s| {
+                s.hosts[0].panes[0].work_id = None;
+                s.hosts[0].panes[0].agent_alias = None;
+            }),
+            ("server restarted since", &|s| {
+                s.hosts[0].servers[0].incarnation = started(2);
+            }),
+            ("server unidentified", &|s| {
+                s.hosts[0].servers[0].incarnation = None;
+            }),
+            ("socket down", &|s| s.hosts[0].servers[0].running = false),
+            ("same pane on two sockets", &|s| {
+                s.hosts[0].servers.push(server("other"));
+                s.hosts[0].panes.push(row("other"));
+            }),
+            ("scan older than the record", &|s| {
+                s.at = recorded - time::Duration::seconds(1);
+            }),
+        ];
+        for (case, change) in unproven {
+            let mut scan = exited.clone();
+            change(&mut scan);
+            assert_eq!(
+                reported(&run, &scan, at),
+                PipelineAliasStatus::Running,
+                "{case}"
+            );
+        }
+        assert_eq!(
+            reported(&run, &exited, at + time::Duration::minutes(6)),
+            PipelineAliasStatus::Running,
+            "scans stopped coming"
+        );
+        // A session group lists one pane once per member session.
+        let mut grouped = exited.clone();
+        grouped.hosts[0].panes.push(row("default"));
+        assert_eq!(reported(&run, &grouped, at), PipelineAliasStatus::Failed);
+
+        for (status, expected) in [
+            (PipelineAliasStatus::Blocked, PipelineAliasStatus::Failed),
+            (PipelineAliasStatus::Done, PipelineAliasStatus::Done),
+            (PipelineAliasStatus::Pending, PipelineAliasStatus::Pending),
+        ] {
+            let mut run = run.clone();
+            run.aliases.get_mut("impl").unwrap().status = status;
+            assert_eq!(reported(&run, &exited, at), expected, "{status}");
+        }
+        let mut claimed = run.clone();
+        claimed.aliases.get_mut("impl").unwrap().claim_started_at = Some(recorded);
+        assert_eq!(
+            reported(&claimed, &exited, at),
+            PipelineAliasStatus::Running,
+            "being launched"
+        );
     }
 
     #[tokio::test]

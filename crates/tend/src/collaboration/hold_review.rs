@@ -907,6 +907,8 @@ mod tests {
                         endpoint: Some("default".into()),
                         foreground: "codex".into(),
                         dead: None,
+                        work_id: None,
+                        agent_alias: None,
                         agent_process: None,
                         resumed: Vec::new(),
                         unnamed: Vec::new(),

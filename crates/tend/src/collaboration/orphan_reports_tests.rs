@@ -51,6 +51,8 @@ pub(crate) fn scan() -> PaneScan {
                 endpoint: Some("default".into()),
                 foreground: "claude".into(),
                 dead: None,
+                work_id: None,
+                agent_alias: None,
                 agent_process: Some(true),
                 resumed: vec!["main".into()],
                 unnamed: Vec::new(),

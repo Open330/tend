@@ -101,6 +101,8 @@ fn scan(
                     endpoint: Some(p.endpoint.into()),
                     foreground: p.foreground.into(),
                     dead: p.dead,
+                    work_id: None,
+                    agent_alias: None,
                     agent_process: p.agent,
                     resumed: Vec::new(),
                     unnamed: Vec::new(),

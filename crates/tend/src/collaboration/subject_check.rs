@@ -115,7 +115,7 @@ pub const CONFIRMATION_FRESH: time::Duration = time::Duration::minutes(5);
 /// still reachable under "Can't be answered". Close all never uses it.
 pub const UNNAMED_AGENT_BOUND: time::Duration = time::Duration::hours(1);
 
-const SCAN_FRESH: time::Duration = time::Duration::minutes(5);
+pub(crate) const SCAN_FRESH: time::Duration = time::Duration::minutes(5);
 /// The inactivity floor `stop_rows_without_agent_process` uses.
 const AGENTLESS_PANE_IDLE: time::Duration = time::Duration::hours(1);
 

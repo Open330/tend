@@ -72,6 +72,12 @@ pub struct ScannedPane {
     /// process exited and `remain-on-exit` keeps it. `None` is no evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<bool>,
+    /// The Work id and pipeline alias Tend marked on the pane, so a pipeline
+    /// run is matched with its own pane and not only with a pane number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_alias: Option<String>,
     /// Whether the workload walk found a primary agent process in the pane;
     /// `None` when the walk did not cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +235,55 @@ impl PaneScan {
         self.hosts
             .iter()
             .find(|host| host.kind == kind && host.complete)
+    }
+
+    /// Whether this scan proves that `pane`, marked as `alias` of Work
+    /// `work_id` and recorded at `recorded_at`, still stands there with its
+    /// process exited. Anything less is `false`: an incomplete scan or one
+    /// from before the record, a socket that did not answer, a server
+    /// started after the record (its pane numbers are new), a pane that is
+    /// absent, unmarked, not reported dead, or not the only one it could be.
+    #[must_use]
+    pub fn pane_exited(
+        &self,
+        pane: &str,
+        work_id: &str,
+        alias: &str,
+        recorded_at: OffsetDateTime,
+    ) -> bool {
+        let Some(host) =
+            crate::backend::pane_id_host_kind(pane).and_then(|kind| self.complete_host(kind))
+        else {
+            return false;
+        };
+        if self.at < recorded_at {
+            return false;
+        }
+        // One pane has a row per session of a session group, all alike.
+        let mut rows = host
+            .panes
+            .iter()
+            .filter(|row| {
+                row.pane_id == pane
+                    && row.agent_alias.as_deref() == Some(alias)
+                    && row
+                        .work_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(work_id))
+            })
+            .peekable();
+        let Some(endpoint) = rows.peek().and_then(|row| row.endpoint.as_deref()) else {
+            return false;
+        };
+        let same_server = host
+            .servers
+            .iter()
+            .find(|server| server.endpoint == endpoint && server.running)
+            .and_then(|server| server.incarnation)
+            .and_then(|server| i64::try_from(server.start_time).ok())
+            .is_some_and(|started| started <= recorded_at.unix_timestamp());
+        same_server
+            && rows.all(|row| row.endpoint.as_deref() == Some(endpoint) && row.dead == Some(true))
     }
 
     /// The server incarnation a socket answered with in this scan.

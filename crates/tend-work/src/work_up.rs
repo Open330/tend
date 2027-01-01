@@ -409,6 +409,17 @@ pub async fn refuse_queue_work(
     Ok(())
 }
 
+/// What an existing pane's agent state says about its pipeline alias.
+const fn observed_status(state: Option<AgentState>) -> PipelineAliasStatus {
+    match state {
+        Some(AgentState::WaitingInput | AgentState::WaitingChoice) => PipelineAliasStatus::Blocked,
+        Some(AgentState::Error | AgentState::Stopped) => PipelineAliasStatus::Failed,
+        Some(AgentState::Starting | AgentState::Working | AgentState::Idle) | None => {
+            PipelineAliasStatus::Running
+        }
+    }
+}
+
 /// Register desired state with tendd, atomically claim dependency-ready
 /// aliases, then report the physical launch/re-prompt result. Completion and
 /// dependency gating are never inferred from the live pane set here.
@@ -423,15 +434,7 @@ pub async fn apply_durable(resolved: Resolved, client: &tend::ipc::Client) -> Re
             Some(PipelineAliasObservation {
                 alias,
                 pane: agent.pane.clone(),
-                status: match agent.state {
-                    Some(AgentState::WaitingInput | AgentState::WaitingChoice) => {
-                        PipelineAliasStatus::Blocked
-                    }
-                    Some(AgentState::Error | AgentState::Stopped) => PipelineAliasStatus::Failed,
-                    Some(AgentState::Starting | AgentState::Working | AgentState::Idle) | None => {
-                        PipelineAliasStatus::Running
-                    }
-                },
+                status: observed_status(agent.state),
             })
         })
         .collect::<Vec<_>>();
@@ -1602,6 +1605,17 @@ async fn agent_states(client: Option<&tend::ipc::Client>) -> HashMap<String, Age
     )
 }
 
+/// The state of the agent in an existing pane: what the daemon tracks for
+/// it, unless the pane's process has exited. The daemon drops a stopped row
+/// after a while, and its silence must not read as a running agent.
+const fn existing_state(tracked: Option<AgentState>, exited: bool) -> Option<AgentState> {
+    if exited {
+        Some(AgentState::Stopped)
+    } else {
+        tracked
+    }
+}
+
 fn existing_agents(
     work: &str,
     workspace: &str,
@@ -1609,10 +1623,15 @@ fn existing_agents(
 ) -> Result<Vec<ExistingAgent>> {
     Ok(crate::tmux_work::find_work_in(work, Some(workspace))?
         .map(|info| {
+            // A query that fails proves no pane dead.
+            let exited = crate::tmux_work::exited_panes(&info.window).unwrap_or_default();
             info.agents
                 .into_iter()
                 .map(|agent| ExistingAgent {
-                    state: states.get(&agent.pane).copied(),
+                    state: existing_state(
+                        states.get(&agent.pane).copied(),
+                        exited.contains(&agent.pane),
+                    ),
                     pane: agent.pane,
                     program: agent.agent,
                     alias: agent.alias,
@@ -2378,6 +2397,28 @@ async fn require_pipeline_purpose_support(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its process exited and the daemon has already let its row go: the
+    /// pane is still there, but nothing in it is running.
+    #[test]
+    fn an_exited_pane_is_not_observed_as_running() {
+        for tracked in [None, Some(AgentState::Working), Some(AgentState::Idle)] {
+            assert_eq!(
+                observed_status(existing_state(tracked, true)),
+                PipelineAliasStatus::Failed,
+                "{tracked:?}"
+            );
+        }
+        // Without that evidence the daemon's word, or its silence, stands.
+        assert_eq!(
+            observed_status(existing_state(None, false)),
+            PipelineAliasStatus::Running
+        );
+        assert_eq!(
+            observed_status(existing_state(Some(AgentState::WaitingInput), false)),
+            PipelineAliasStatus::Blocked
+        );
+    }
 
     /// tendd's in-process `work up` reads the argv the daemon used to hand
     /// the CLI. Every request field must survive that round trip.

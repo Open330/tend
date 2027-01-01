@@ -4584,3 +4584,113 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
+
+/// A run alias recorded `running` on a pane whose process has since exited
+/// (`remain-on-exit` keeps the pane) is not reported as running, and nothing
+/// short of that pane's own death changes what is reported.
+#[tokio::test]
+async fn a_run_on_an_exited_pane_is_not_reported_running() {
+    use crate::backend::HostKind;
+    use crate::pipeline_run::{PipelineAliasObservation, PipelineAliasStatus};
+    use crate::subject_evidence::{
+        HostScan, PaneScan, ScannedPane, ServerAnswer, ServerIncarnation,
+    };
+
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-exited-run.sock");
+    let store = Store::shared();
+    let runs = PipelineRunStore::in_memory();
+    let server = Server::new(sock.clone(), store.clone()).with_pipeline_runs(runs.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let identity = WorkIdentity::new("ws", "WORK-1");
+    runs.register(PipelineRunRegistration {
+        identity: identity.clone(),
+        pipeline: "solo".to_string(),
+        desired: vec![crate::pipeline::DesiredAgent {
+            alias: "impl".to_string(),
+            program: "codex".to_string(),
+            role: None,
+            task: None,
+            prompt: None,
+            options: Vec::new(),
+            direction: None,
+            after: Vec::new(),
+            purpose: crate::collaboration::LaunchPurpose::Primary,
+        }],
+        cwd: PathBuf::from("/tmp"),
+        window_id: Some("@1".to_string()),
+        observed: vec![PipelineAliasObservation {
+            alias: "impl".to_string(),
+            pane: "%281".to_string(),
+            status: PipelineAliasStatus::Running,
+        }],
+        invalidate: Vec::new(),
+    })
+    .await
+    .unwrap();
+
+    let client = Client::new(sock.clone());
+    let scan = |complete: bool, dead: bool| {
+        let at = time::OffsetDateTime::now_utc();
+        PaneScan {
+            at,
+            hosts: vec![HostScan {
+                kind: HostKind::Tmux,
+                complete,
+                servers: vec![ServerAnswer {
+                    endpoint: "default".into(),
+                    running: true,
+                    incarnation: Some(ServerIncarnation {
+                        pid: 7,
+                        start_time: u64::try_from(at.unix_timestamp() - 3600).unwrap(),
+                    }),
+                }],
+                panes: vec![ScannedPane {
+                    pane_id: "%281".into(),
+                    endpoint: Some("default".into()),
+                    foreground: "node".into(),
+                    dead: Some(dead),
+                    work_id: Some("WORK-1".into()),
+                    agent_alias: Some("impl".into()),
+                    agent_process: None,
+                    resumed: Vec::new(),
+                    unnamed: Vec::new(),
+                }],
+            }],
+            processes_read: true,
+            outside: Vec::new(),
+            outside_resumed: Vec::new(),
+        }
+    };
+    let mut seen = Vec::new();
+    for (complete, dead) in [(true, false), (false, true), (true, true), (true, false)] {
+        store.record_pane_scan(scan(complete, dead)).await;
+        let run = client.pipeline_runs().await.unwrap().remove(0);
+        seen.push(run.aliases["impl"].status);
+        let shown = client.work_record_show(&identity).await.unwrap();
+        assert_eq!(shown.run.unwrap(), run);
+    }
+    assert_eq!(
+        seen,
+        [
+            PipelineAliasStatus::Running,
+            PipelineAliasStatus::Running,
+            PipelineAliasStatus::Failed,
+            PipelineAliasStatus::Running,
+        ]
+    );
+    // Reading never rewrites the durable record.
+    assert_eq!(
+        runs.get(&identity).await.unwrap().aliases["impl"].status,
+        PipelineAliasStatus::Running
+    );
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
