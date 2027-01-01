@@ -246,7 +246,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
             }
             RegistryCmd::Panes => cmd_panes(),
         },
-        Cmd::Peek(peek_args) => peek::run(&client, peek_args).await,
+        Cmd::Peek(peek_args) => peek::run(&client, peek_args, &cfg.accounts).await,
         Cmd::Sidebar(args) => sidebar::run(&client, &cfg, args, config_path.as_deref()).await,
         Cmd::Watch {
             popup: _,

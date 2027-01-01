@@ -192,8 +192,17 @@ fn linux_start_ticks(stat: &str) -> Option<String> {
 /// the same directory twice) are listed once.
 #[must_use]
 pub fn claude_roots(pid: u32) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    roots.extend(process_env(pid, "CLAUDE_CONFIG_DIR").map(PathBuf::from));
+    known_claude_roots(
+        process_env(pid, "CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// [`claude_roots`] without a process to ask: `roots` first, then the rest.
+#[must_use]
+pub fn known_claude_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots.extend(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
     if let Some(home) = dirs::home_dir() {
         roots.push(home.join(".claude"));
