@@ -22,6 +22,9 @@ use crate::work::WorkIdentity;
 
 pub const PIPELINE_RUN_SCHEMA_VERSION: u8 = 1;
 const CLAIM_LEASE_SECONDS: i64 = 15;
+/// How old a scan may be and still prove a pane exited. Short, because the
+/// pane may have been started again since; room for two 30-second reconcile passes.
+const EXIT_SCAN_FRESH: time::Duration = time::Duration::seconds(90);
 /// Why an alias whose agent stopped is `failed`.
 const AGENT_STOPPED: &str = "agent entered a failed/stopped state";
 
@@ -185,7 +188,10 @@ impl PipelineRun {
         scan: &crate::subject_evidence::PaneScan,
         now: OffsetDateTime,
     ) {
-        if now - scan.at > crate::collaboration::subject_check::SCAN_FRESH {
+        let Some(window) = self.window_id.as_deref() else {
+            return;
+        };
+        if now - scan.at > EXIT_SCAN_FRESH {
             return;
         }
         for state in self.aliases.values_mut() {
@@ -194,7 +200,13 @@ impl PipelineRun {
                 PipelineAliasStatus::Running | PipelineAliasStatus::Blocked
             ) && state.claim_started_at.is_none()
                 && state.pane.as_deref().is_some_and(|pane| {
-                    scan.pane_exited(pane, &self.identity.work_id, &state.alias, state.updated_at)
+                    scan.pane_exited(
+                        pane,
+                        window,
+                        &self.identity.work_id,
+                        &state.alias,
+                        state.updated_at,
+                    )
                 })
             {
                 state.status = PipelineAliasStatus::Failed;
@@ -1939,11 +1951,13 @@ mod tests {
     /// scan, another host or socket, a reused number, a passing disconnect
     /// or an older scan leaves what was recorded.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one table of what is not proof
     async fn only_a_proven_exit_is_reported_as_failed() {
         use crate::backend::HostKind;
         use crate::subject_evidence::{
             HostScan, PaneScan, ScannedPane, ServerAnswer, ServerIncarnation,
         };
+        type Change<'a> = &'a dyn Fn(&mut PaneScan);
         let store = PipelineRunStore::in_memory();
         let mut registration = registration(Vec::new());
         registration.desired = vec![agent("impl", &[])];
@@ -1971,6 +1985,7 @@ mod tests {
             endpoint: Some(endpoint.into()),
             foreground: "node".into(),
             dead: Some(true),
+            window_id: run.window_id.clone(),
             work_id: Some(run.identity.work_id.clone()),
             agent_alias: Some("impl".into()),
             agent_process: None,
@@ -2000,8 +2015,7 @@ mod tests {
             "the proven exit"
         );
 
-        type Change<'a> = &'a dyn Fn(&mut PaneScan);
-        let unproven: [(&str, Change<'_>); 14] = [
+        let unproven: [(&str, Change<'_>); 16] = [
             ("incomplete scan", &|s| s.hosts[0].complete = false),
             ("backend not scanned", &|s| s.hosts.clear()),
             ("another backend", &|s| s.hosts[0].kind = HostKind::Rmux),
@@ -2010,6 +2024,9 @@ mod tests {
             ("death not reported", &|s| s.hosts[0].panes[0].dead = None),
             ("another Work's pane", &|s| {
                 s.hosts[0].panes[0].work_id = Some("OTHER-9".into());
+            }),
+            ("another window", &|s| {
+                s.hosts[0].panes[0].window_id = Some("@99".into());
             }),
             ("another alias", &|s| {
                 s.hosts[0].panes[0].agent_alias = Some("review".into());
@@ -2020,6 +2037,9 @@ mod tests {
             }),
             ("server restarted since", &|s| {
                 s.hosts[0].servers[0].incarnation = started(2);
+            }),
+            ("server started in the same second", &|s| {
+                s.hosts[0].servers[0].incarnation = started(0);
             }),
             ("server unidentified", &|s| {
                 s.hosts[0].servers[0].incarnation = None;
@@ -2043,7 +2063,7 @@ mod tests {
             );
         }
         assert_eq!(
-            reported(&run, &exited, at + time::Duration::minutes(6)),
+            reported(&run, &exited, at + time::Duration::seconds(91)),
             PipelineAliasStatus::Running,
             "scans stopped coming"
         );

@@ -4589,6 +4589,7 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
 /// (`remain-on-exit` keeps the pane) is not reported as running, and nothing
 /// short of that pane's own death changes what is reported.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one server lifetime, scan by scan
 async fn a_run_on_an_exited_pane_is_not_reported_running() {
     use crate::backend::HostKind;
     use crate::pipeline_run::{PipelineAliasObservation, PipelineAliasStatus};
@@ -4657,6 +4658,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
                     endpoint: Some("default".into()),
                     foreground: "node".into(),
                     dead: Some(dead),
+                    window_id: Some("@1".into()),
                     work_id: Some("WORK-1".into()),
                     agent_alias: Some("impl".into()),
                     agent_process: None,

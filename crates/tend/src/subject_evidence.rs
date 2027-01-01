@@ -72,8 +72,11 @@ pub struct ScannedPane {
     /// process exited and `remain-on-exit` keeps it. `None` is no evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<bool>,
-    /// The Work id and pipeline alias Tend marked on the pane, so a pipeline
-    /// run is matched with its own pane and not only with a pane number.
+    /// The pane's window, and the Work id and pipeline alias Tend marked on
+    /// it, so a pipeline run is matched with its own pane and not only with a
+    /// pane number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,8 +240,8 @@ impl PaneScan {
             .find(|host| host.kind == kind && host.complete)
     }
 
-    /// Whether this scan proves that `pane`, marked as `alias` of Work
-    /// `work_id` and recorded at `recorded_at`, still stands there with its
+    /// Whether this scan proves that `pane` in `window`, marked as `alias` of
+    /// Work `work_id` and recorded at `recorded_at`, still stands with its
     /// process exited. Anything less is `false`: an incomplete scan or one
     /// from before the record, a socket that did not answer, a server
     /// started after the record (its pane numbers are new), a pane that is
@@ -247,6 +250,7 @@ impl PaneScan {
     pub fn pane_exited(
         &self,
         pane: &str,
+        window: &str,
         work_id: &str,
         alias: &str,
         recorded_at: OffsetDateTime,
@@ -265,6 +269,7 @@ impl PaneScan {
             .iter()
             .filter(|row| {
                 row.pane_id == pane
+                    && row.window_id.as_deref() == Some(window)
                     && row.agent_alias.as_deref() == Some(alias)
                     && row
                         .work_id
@@ -281,7 +286,8 @@ impl PaneScan {
             .find(|server| server.endpoint == endpoint && server.running)
             .and_then(|server| server.incarnation)
             .and_then(|server| i64::try_from(server.start_time).ok())
-            .is_some_and(|started| started <= recorded_at.unix_timestamp());
+            // tmux tells whole seconds: the same second could be either.
+            .is_some_and(|started| started < recorded_at.unix_timestamp());
         same_server
             && rows.all(|row| row.endpoint.as_deref() == Some(endpoint) && row.dead == Some(true))
     }
