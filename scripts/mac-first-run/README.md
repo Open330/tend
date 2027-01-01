@@ -7,13 +7,20 @@ Start task → type the task, pick the folder → "Answer it in the agent's
 tab" → **What you'll see next** → separate worktree → Start → the agent's
 tab opens attached and focused (the C9-B handoff) on the provider's
 first-run dialogs → type each answer → Tend returns to the task's panel on
-Home by itself → the agent asks permission to write: **Answer in Agent** →
-Enter → back to the task again → the result → Accept → Create PR… → Commit
-Them → Create PR → Clean up.
+Home by itself → the agent asks permission to write, and Home shows the
+question with the agent's terminal: **Type Here** → Enter → **Stop Typing** →
+the result, next in the list → Accept → Create PR… → Commit Them → Create PR
+→ Clean up.
 
-Since C9-B there is no **Click to Type** and no click on Home: a key that
-does not reach the focused terminal, or a handoff that does not come back,
-fails the run.
+All of it is on the Home a new install opens on (what waits for you). A key
+that does not reach the focused terminal, or a handoff that does not come
+back, fails the run. So does the task's older panel showing before the
+question: the run goes on to its end, and fails with how long it showed.
+
+Then, off the clock, the board: a task's panel floats over it in the narrow
+window and takes it out of the accessibility tree, and closing the panel
+brings back its **Questions** filter, which takes a click. The run passes
+only when it gets this far.
 
 - `claude` is a stand-in that draws the dialogs real Claude Code drew
   (`dialogs/`, pinned to Tend's matchers by
@@ -35,9 +42,12 @@ approve it in a browser (`scripts/first-run-real/signin.sh` times it up to
 that step).
 
 Runs nightly on main and by hand (`macos-app.yml`), on a pull request
-labelled `mac-first-run`, and on each release's DMG (`release.yml`). It is
-CI only: it writes into the runner's home and drives the real mouse and
-keyboard.
+labelled `mac-first-run`, and on each release's DMG (`release.yml`). It
+writes into the runner's home and drives the real mouse and keyboard, so
+`run.sh` refuses to run on a person's Mac. In a macOS VM kept for tests it
+runs with `MAC_FIRST_RUN_TEST_VM=1` and `RUNNER_TEMP` set to an existing
+directory; that needs Xcode, xcodegen, and a profile Tend and Claude have
+not written to.
 
 ## What the first runs found (C6-D)
 

@@ -137,7 +137,7 @@ try:
     # It works a moment, then asks to create the file, as Claude does
     # without bypass: the permission dialog comes after Start's dialogs
     # were answered and Tend went back to the task (C9-B), so the person
-    # meets it on Home and answers it through Answer in Agent.
+    # meets it on Home and answers it there, through Type Here.
     draw("Claude Code\n─────────────────\n> " + PROMPT + "\n\n✻ Thinking…\n")
     time.sleep(WORK_SECONDS)
     record("pre_tool_use", tool_name="Write")
