@@ -546,9 +546,14 @@ impl Agent {
     /// its turn is already over.
     fn follows_held_prompt(&self, at: OffsetDateTime) -> bool {
         self.state != AgentState::Stopped
-            && self.last_prompt_origin.is_some()
             && self.last_prompt_at.is_none_or(|last| at > last)
             && self.last_input_after.is_none_or(|last| at >= last)
+    }
+
+    /// Whether a prompt newer than `at` was reported after its turn ended.
+    fn before_ended_prompt(&self, at: OffsetDateTime) -> bool {
+        let times = self.stop_times.unwrap_or_default();
+        times.person_prompt.max(times.agent_prompt) > Some(at)
     }
 
     /// Whether what a response at `at` asks is for an agent or a rule: the
@@ -1982,13 +1987,14 @@ fn mutate_for_event(
             // answer that no longer asks clears an earlier question. A
             // response-less stop says nothing about the text, so it keeps
             // the current marker (cleared below if the row leaves Idle).
-            // A late stop asks nothing any more, and its text gives way to a
-            // newer answer.
+            // A late stop, or one older than a prompt known by now, asks
+            // nothing any more, and its text gives way to a newer answer.
+            let old = late || agent.before_ended_prompt(at);
             if let Some(text) = response
                 .as_ref()
-                .filter(|_| !late || agent.last_response_at.is_none_or(|last| at > last))
+                .filter(|_| !old || agent.last_response_at.is_none_or(|last| at > last))
             {
-                if !late {
+                if !old {
                     agent.awaiting_reply = awaiting_reply_after(agent, text, at);
                 }
                 agent.last_response = Some(text.clone());
@@ -12596,11 +12602,52 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle);
             assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
-            // The same answer told again changes nothing.
-            store.apply(&asks).await;
-            let row = store.by_session("s").await.unwrap();
-            assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
+            // The same answer told again changes nothing, nor does the one of
+            // the turn before, also across a restart.
+            let saved = serde_json::to_value(store.snapshot().await).unwrap();
+            for store in [store, Store::shared()] {
+                store
+                    .hydrate(serde_json::from_value(saved.clone()).unwrap())
+                    .await;
+                // Without the newer prompt, the older answer could be newer.
+                let before = if theirs { &done } else { &asks };
+                for event in [&asks, before, &asks] {
+                    store.apply(event).await;
+                    let row = store.by_session("s").await.unwrap();
+                    assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
+                    assert_eq!(row.last_response_at, Some(at(30)), "{order:?}");
+                }
+            }
         }
+
+        // A peer's prompt takes its question also when it is the first one.
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        let token = store
+            .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
+            .await;
+        assert!(token.is_some());
+        for (event, shown) in [
+            (&tool(11), false),
+            (&asks, true),
+            (&peer, false),
+            (&asks, false),
+        ] {
+            store.apply(event).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.awaiting_reply().is_some(), shown, "{event:?}");
+        }
+        let saved = serde_json::to_value(store.snapshot().await).unwrap();
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&asks).await;
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_none());
 
         // The answer can come after the person's prompt and a bare stop, also
         // across a daemon restart.
