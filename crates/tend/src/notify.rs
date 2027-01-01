@@ -408,6 +408,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn an_unsure_question_does_not_hold_back_the_next_one() {
         use crate::event::{AgentEvent, AgentId};
+        const RECORDED: &str = "Shall I deploy?";
         let base = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
         let at = |seconds| base + time::Duration::seconds(seconds);
         let id = || AgentId {
@@ -490,6 +491,16 @@ mod tests {
                 (tool(41), 0),
                 (stop(Some("Shall I ship?"), 50), 0),
             ],
+            // The answer read from the provider's record before its prompt.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (stop(Some(RECORDED), 50), 0),
+                (prompt("mine", 20), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
+            ],
         ];
         for events in cases {
             let store = crate::state::Store::shared();
@@ -509,7 +520,14 @@ mod tests {
             let mut last_fired = HashMap::new();
             let now = Instant::now();
             for (event, expected) in events {
-                store.apply(&event).await;
+                if matches!(&event, AgentEvent::TurnStopped { response: Some(text), .. } if text == RECORDED)
+                {
+                    store
+                        .apply_observed(&event, crate::provenance::StateSource::ProviderRecord)
+                        .await;
+                } else {
+                    store.apply(&event).await;
+                }
                 let mut posted = 0;
                 while let Ok(t) = transitions.try_recv() {
                     let key = (t.agent.kind, t.agent.session_id.clone());

@@ -3207,6 +3207,12 @@ impl Store {
             if asked_by_agent(origin) {
                 agent.awaiting_reply = None;
             } else if kept_back {
+                // A provider's record can tell its end first, and says nothing
+                // of the prompts still missing.
+                if agent.ended_at().max(agent.last_response_at) >= Some(at) {
+                    let times = agent.stop_times.get_or_insert_default();
+                    times.person_prompt = times.person_prompt.max(Some(at));
+                }
                 agent.give_question_back(at);
             }
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
