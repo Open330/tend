@@ -168,13 +168,16 @@ impl Unsure {
         })
     }
 
-    /// Whether `agent` asks this again: not with other words, nor in answer
-    /// to a prompt from after it.
-    fn repeats(&self, agent: &Agent) -> bool {
-        let newest = agent.newest_prompt_at();
-        let next = newest > self.prompt && newest >= self.answer && agent.last_response_at > newest;
+    /// Whether `t` asks this again: not with other words, nor in answer to a
+    /// prompt from after it. At the same time as that prompt, it is its answer
+    /// when the agent worked until then.
+    fn repeats(&self, t: &Transition) -> bool {
+        let answer = t.agent.last_response_at;
+        let newest = t.agent.newest_prompt_at();
+        let answers_newest = answer > newest || (answer == newest && t.from == AgentState::Working);
+        let next = newest > self.prompt && newest >= self.answer && answers_newest;
         !next
-            && agent
+            && t.agent
                 .awaiting_reply()
                 .is_none_or(|marker| marker.question == self.question)
     }
@@ -193,12 +196,7 @@ fn should_post(
     }
     let last = last_fired
         .get(&key)
-        .filter(|fired| {
-            fired
-                .unsure
-                .as_ref()
-                .is_none_or(|unsure| unsure.repeats(&t.agent))
-        })
+        .filter(|fired| fired.unsure.as_ref().is_none_or(|unsure| unsure.repeats(t)))
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
         return false;
@@ -568,6 +566,17 @@ mod tests {
                 (prompt("peer again", 40), 0),
                 (prompt("next", 60), 0),
                 (stop(Some("Shall I continue?"), 70), 1),
+            ],
+            // The next turn also in the same tick as its prompt.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I continue?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(Some("Shall I continue?"), 60), 1),
             ],
             // A prompt in the same tick as its own answer, told twice.
             vec![
