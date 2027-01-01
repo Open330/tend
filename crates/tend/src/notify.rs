@@ -166,7 +166,7 @@ fn should_post(
         .filter(|fired| {
             fired
                 .unsure
-                .is_none_or(|answer| t.agent.newest_prompt_at() <= Some(answer))
+                .is_none_or(|answer| t.agent.newest_prompt_at() < Some(answer))
         })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
@@ -490,6 +490,17 @@ mod tests {
                 (prompt("mine", 20), 0),
                 (tool(41), 0),
                 (stop(Some("Shall I ship?"), 50), 0),
+            ],
+            // The next prompt in the same clock tick as the answer.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I merge?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 50), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
             ],
             // The answer read from the provider's record before its prompt.
             vec![
