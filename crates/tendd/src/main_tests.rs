@@ -276,11 +276,12 @@ async fn an_ended_session_is_projected_as_needing_a_look() {
     runs.register(PipelineRunRegistration {
         identity: tend::work::WorkIdentity::new("ws", "WORK-1"),
         pipeline: "pair".to_string(),
-        desired: vec![desired("live"), desired("old")],
+        desired: vec![desired("live"), desired("limit"), desired("old")],
         cwd: PathBuf::from("/tmp"),
         window_id: Some("@1".to_string()),
         observed: vec![
             observed("live", "%1", PipelineAliasStatus::Running),
+            observed("limit", "%3", PipelineAliasStatus::Running),
             observed("old", "%2", PipelineAliasStatus::Failed),
         ],
         invalidate: Vec::new(),
@@ -289,7 +290,7 @@ async fn an_ended_session_is_projected_as_needing_a_look() {
     .unwrap();
     let status = || async {
         let run = runs.list().await.remove(0);
-        (run.aliases["live"].status, run.aliases["old"].status)
+        ["live", "limit", "old"].map(|alias| run.aliases[alias].status)
     };
 
     let store = tend::Store::shared();
@@ -302,7 +303,7 @@ async fn an_ended_session_is_projected_as_needing_a_look() {
         cwd: None,
     };
     let at = time::OffsetDateTime::now_utc();
-    for (session, pane) in [("a", "%1"), ("b", "%2")] {
+    for (session, pane) in [("a", "%1"), ("b", "%2"), ("c", "%3")] {
         store
             .apply(&AgentEvent::Started {
                 id: id(session, pane),
@@ -319,7 +320,22 @@ async fn an_ended_session_is_projected_as_needing_a_look() {
     let (shutdown, _) = broadcast::channel(1);
     let task = spawn_pipeline_state_task(runs.clone(), store.clone(), &shutdown);
     store.apply(&ended("a", "%1")).await;
-    let expected = (PipelineAliasStatus::Blocked, PipelineAliasStatus::Failed);
+    store
+        .apply(&AgentEvent::RateLimited {
+            id: id("c", "%3"),
+            scope: tend::event::RateLimitScope::FiveHour,
+            source: tend::event::RateLimitSource::StopFailure,
+            resets_at: None,
+            message: None,
+            at,
+        })
+        .await;
+    store.apply(&ended("c", "%3")).await;
+    let expected = [
+        PipelineAliasStatus::Blocked,
+        PipelineAliasStatus::Failed,
+        PipelineAliasStatus::Failed,
+    ];
     for _ in 0..200 {
         if status().await == expected {
             break;

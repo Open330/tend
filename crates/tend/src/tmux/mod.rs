@@ -1165,7 +1165,7 @@ fn scan_exits(
                 return None;
             }
             let exit =
-                crate::subject_evidence::PaneExit::parse(columns[width + 2], columns[width + 3])?;
+                crate::subject_evidence::PaneExit::parse(columns[width + 2], columns[width + 3]);
             Some(((socket.to_owned(), columns[0].to_owned()), exit))
         })
         .collect()
@@ -1678,7 +1678,7 @@ mod tests {
             row("%1", "1", "\t0\t"),
             row("%2", "1", "\t3\t"),
             row("%3", "1", "\t\tkill"),
-            // Not said, alive, an older format, a tab in some name.
+            // Not said; then alive, an older format, a tab in some name.
             row("%4", "1", "\t\t"),
             row("%5", "0", "\t0\t"),
             row("%6", "1", ""),
@@ -1690,7 +1690,8 @@ mod tests {
         assert_eq!(of("%1"), Some(&PaneExit::Status(0)));
         assert_eq!(of("%2"), Some(&PaneExit::Status(3)));
         assert_eq!(of("%3"), Some(&PaneExit::Signal("kill".into())));
-        assert_eq!(exits.len(), 3);
+        assert_eq!(of("%4"), Some(&PaneExit::Unknown));
+        assert_eq!(exits.len(), 4);
         assert_eq!(scan_format().split('\t').count(), width + 4);
     }
 

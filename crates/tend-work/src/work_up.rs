@@ -1612,15 +1612,12 @@ async fn agent_states(client: Option<&tend::ipc::Client>) -> HashMap<String, Age
 /// The state of the agent in an existing pane: what the daemon tracks for
 /// it, unless the pane's process has exited. The daemon drops a stopped row
 /// after a while, and its silence must not read as a running agent. `exited`
-/// is how it ended, if tmux said: a status other than 0 or a signal is an
+/// is how it ended: a status other than 0 or a signal is an
 /// error, and so is what the daemon already called one.
-fn existing_state(
-    tracked: Option<AgentState>,
-    exited: Option<Option<&PaneExit>>,
-) -> Option<AgentState> {
+fn existing_state(tracked: Option<AgentState>, exited: Option<&PaneExit>) -> Option<AgentState> {
     match exited {
         None => tracked,
-        Some(Some(exit)) if !exit.is_clean() => Some(AgentState::Error),
+        Some(exit) if exit.is_abnormal() => Some(AgentState::Error),
         Some(_) if tracked == Some(AgentState::Error) => tracked,
         Some(_) => Some(AgentState::Stopped),
     }
@@ -1640,7 +1637,7 @@ fn existing_agents(
                 .map(|agent| ExistingAgent {
                     state: existing_state(
                         states.get(&agent.pane).copied(),
-                        exited.get(&agent.pane).map(Option::as_ref),
+                        exited.get(&agent.pane),
                     ),
                     pane: agent.pane,
                     program: agent.agent,
@@ -2418,10 +2415,10 @@ mod tests {
         let killed = PaneExit::Signal("kill".into());
         for tracked in [None, Some(AgentState::Working), Some(AgentState::Stopped)] {
             for (exit, expected) in [
-                (Some(&clean), Blocked),
-                (None, Blocked),
-                (Some(&bad), Failed),
-                (Some(&killed), Failed),
+                (&clean, Blocked),
+                (&PaneExit::Unknown, Blocked),
+                (&bad, Failed),
+                (&killed, Failed),
             ] {
                 assert_eq!(
                     observed_status(existing_state(tracked, Some(exit))),
@@ -2440,7 +2437,10 @@ mod tests {
             assert_eq!(observed_status(existing_state(tracked, None)), expected);
         }
         assert_eq!(
-            observed_status(existing_state(Some(AgentState::Error), Some(None))),
+            observed_status(existing_state(
+                Some(AgentState::Error),
+                Some(&PaneExit::Unknown)
+            )),
             Failed
         );
     }

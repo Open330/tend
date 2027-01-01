@@ -4658,7 +4658,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
                     endpoint: Some("default".into()),
                     foreground: "node".into(),
                     dead: Some(dead),
-                    exit: dead.then_some(PaneExit::Status(status)),
+                    exit: PaneExit::Status(status),
                     window_id: Some("@1".into()),
                     work_id: Some("WORK-1".into()),
                     agent_alias: Some("impl".into()),

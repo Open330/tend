@@ -2087,9 +2087,9 @@ pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
 }
 
 /// Panes of `window` whose process exited and that stay only because
-/// `remain-on-exit` keeps them, and how it ended if tmux says. Only tmux's own
+/// `remain-on-exit` keeps them, and how it ended. Only tmux's own
 /// `1` counts.
-pub fn exited_panes(window: &str) -> Result<HashMap<String, Option<PaneExit>>> {
+pub fn exited_panes(window: &str) -> Result<HashMap<String, PaneExit>> {
     Ok(parse_exited_panes(&tmux_output_allow_no_server(&[
         "list-panes",
         "-t",
@@ -2099,7 +2099,7 @@ pub fn exited_panes(window: &str) -> Result<HashMap<String, Option<PaneExit>>> {
     ])?))
 }
 
-fn parse_exited_panes(output: &str) -> HashMap<String, Option<PaneExit>> {
+fn parse_exited_panes(output: &str) -> HashMap<String, PaneExit> {
     output
         .lines()
         .filter_map(|line| {
@@ -2603,11 +2603,11 @@ mod tests {
         assert_eq!(
             exited,
             HashMap::from([
-                ("%1".to_string(), Some(PaneExit::Status(0))),
-                ("%6".to_string(), Some(PaneExit::Status(3))),
-                ("%7".to_string(), Some(PaneExit::Signal("kill".into()))),
-                ("%8".to_string(), None),
-                ("%9".to_string(), None),
+                ("%1".to_string(), PaneExit::Status(0)),
+                ("%6".to_string(), PaneExit::Status(3)),
+                ("%7".to_string(), PaneExit::Signal("kill".into())),
+                ("%8".to_string(), PaneExit::Unknown),
+                ("%9".to_string(), PaneExit::Unknown),
             ])
         );
     }

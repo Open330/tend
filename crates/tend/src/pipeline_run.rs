@@ -224,18 +224,16 @@ impl PipelineRun {
             });
             let (status, error) = if let Some(exit) = exited {
                 match exit {
-                    Some(exit) if exit.is_clean() => {
-                        (PipelineAliasStatus::Blocked, AGENT_QUIT.to_string())
-                    }
-                    Some(PaneExit::Status(code)) => (
+                    PaneExit::Unknown => (PipelineAliasStatus::Blocked, AGENT_STOPPED.to_string()),
+                    PaneExit::Status(0) => (PipelineAliasStatus::Blocked, AGENT_QUIT.to_string()),
+                    PaneExit::Status(code) => (
                         PipelineAliasStatus::Failed,
                         format!("the agent exited with status {code}"),
                     ),
-                    Some(PaneExit::Signal(signal)) => (
+                    PaneExit::Signal(signal) => (
                         PipelineAliasStatus::Failed,
                         format!("the agent was ended by signal {signal}"),
                     ),
-                    None => (PipelineAliasStatus::Blocked, AGENT_STOPPED.to_string()),
                 }
             } else if booted.is_some_and(|booted| {
                 state.updated_at < booted - BOOT_CLOCK_SLACK
@@ -898,11 +896,17 @@ impl PipelineRunStore {
             let Some(state) = run.aliases.get_mut(&observation.alias) else {
                 continue;
             };
-            // A failed agent seen stopped in its pane is still a failed one; had
-            // it gone on since, `observe_pane` would have said so.
-            let still_failed = state.status == PipelineAliasStatus::Failed
-                && observation.status == PipelineAliasStatus::Blocked
-                && state.pane.as_deref() == Some(observation.pane.as_str());
+            // An agent found in its pane as it was left keeps its reason, and a
+            // failed one found stopped is still failed; had it gone on since,
+            // `observe_pane` would have said so.
+            let as_left = state.pane.as_deref() == Some(observation.pane.as_str())
+                && matches!(
+                    (state.status, observation.status),
+                    (
+                        PipelineAliasStatus::Failed,
+                        PipelineAliasStatus::Failed | PipelineAliasStatus::Blocked
+                    ) | (PipelineAliasStatus::Blocked, PipelineAliasStatus::Blocked)
+                );
             state.pane = Some(observation.pane);
             // Done is explicit and generation-bound. Pane observation must
             // never demote it; invalidation above is the only reset path.
@@ -918,7 +922,7 @@ impl PipelineRunStore {
                         state.status = observation.status;
                     }
                 } else {
-                    if !still_failed {
+                    if !as_left {
                         state.status = observation.status;
                         state.error = None;
                     }
@@ -2050,6 +2054,8 @@ mod tests {
         let failed = (PipelineAliasStatus::Failed, Some(AGENT_FAILED.to_string()));
 
         assert_eq!(of(store.observe_stopped("%1").await.unwrap()), stopped);
+        let again = store.register(observed(PipelineAliasStatus::Blocked));
+        assert_eq!(of(Some(again.await.unwrap())), stopped);
         let running = store.observe_pane("%1", PipelineAliasStatus::Running);
         assert_eq!(
             of(running.await.unwrap()),
@@ -2064,9 +2070,11 @@ mod tests {
         let error = store.observe_pane("%1", PipelineAliasStatus::Failed);
         assert_eq!(of(error.await.unwrap()), failed);
         assert_eq!(of(store.observe_stopped("%1").await.unwrap()), failed);
-        // `tend work up` finds the same pane stopped.
-        let again = store.register(observed(PipelineAliasStatus::Blocked));
-        assert_eq!(of(Some(again.await.unwrap())), failed);
+        // `tend work up` finds the same pane, its agent stopped or failed.
+        for status in [PipelineAliasStatus::Blocked, PipelineAliasStatus::Failed] {
+            let again = store.register(observed(status));
+            assert_eq!(of(Some(again.await.unwrap())), failed);
+        }
 
         store
             .done(&run.identity, "impl", run.generation)
@@ -2116,7 +2124,7 @@ mod tests {
             endpoint: Some(endpoint.into()),
             foreground: "node".into(),
             dead: Some(true),
-            exit: Some(PaneExit::Status(3)),
+            exit: PaneExit::Status(3),
             window_id: run.window_id.clone(),
             work_id: Some(run.identity.work_id.clone()),
             agent_alias: Some("impl".into()),
@@ -2149,18 +2157,22 @@ mod tests {
         // How it ended decides what is said; nothing of it is `done`.
         for (exit, status, error) in [
             (
-                Some(PaneExit::Status(0)),
+                PaneExit::Status(0),
                 PipelineAliasStatus::Blocked,
                 AGENT_QUIT,
             ),
-            (None, PipelineAliasStatus::Blocked, AGENT_STOPPED),
             (
-                Some(PaneExit::Status(3)),
+                PaneExit::Unknown,
+                PipelineAliasStatus::Blocked,
+                AGENT_STOPPED,
+            ),
+            (
+                PaneExit::Status(3),
                 PipelineAliasStatus::Failed,
                 "the agent exited with status 3",
             ),
             (
-                Some(PaneExit::Signal("kill".into())),
+                PaneExit::Signal("kill".into()),
                 PipelineAliasStatus::Failed,
                 "the agent was ended by signal kill",
             ),

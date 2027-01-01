@@ -63,28 +63,31 @@ pub struct ServerAnswer {
 /// How the process of a dead pane ended, as the multiplexer tells it
 /// (`#{pane_dead_status}`, `#{pane_dead_signal}`). tmux leaves the status
 /// empty for a signal, and older servers do not know the signal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneExit {
+    /// The multiplexer did not say.
+    #[default]
+    Unknown,
     Status(i32),
     Signal(String),
 }
 
 impl PaneExit {
-    /// `None` when the multiplexer said neither: how it ended is not known.
     #[must_use]
-    pub fn parse(status: &str, signal: &str) -> Option<Self> {
+    pub fn parse(status: &str, signal: &str) -> Self {
         let signal = signal.trim();
         if signal.is_empty() {
-            status.trim().parse().ok().map(Self::Status)
+            status.trim().parse().map_or(Self::Unknown, Self::Status)
         } else {
-            Some(Self::Signal(signal.to_owned()))
+            Self::Signal(signal.to_owned())
         }
     }
 
-    /// The process exited with 0. It says nothing about the task's result.
+    /// A status other than 0, or a signal. Its opposite is not success: an
+    /// exit with 0 says nothing about the task's result.
     #[must_use]
-    pub const fn is_clean(&self) -> bool {
-        matches!(self, Self::Status(0))
+    pub const fn is_abnormal(&self) -> bool {
+        !matches!(self, Self::Unknown | Self::Status(0))
     }
 }
 
@@ -100,9 +103,9 @@ pub struct ScannedPane {
     /// process exited and `remain-on-exit` keeps it. `None` is no evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<bool>,
-    /// How a dead pane's process ended, when the multiplexer says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit: Option<PaneExit>,
+    /// How a dead pane's process ended.
+    #[serde(default)]
+    pub exit: PaneExit,
     /// The pane's window, and the Work id and pipeline alias Tend marked on
     /// it, so a pipeline run is matched with its own pane and not only with a
     /// pane number.
@@ -273,8 +276,7 @@ impl PaneScan {
 
     /// Whether this scan proves that `pane` in `window`, marked as `alias` of
     /// Work `work_id` and recorded at `recorded_at`, still stands with its
-    /// process exited, and how it ended if the multiplexer says
-    /// (`Some(None)` if not). Anything less is `None`: an incomplete scan or one
+    /// process exited, and how it ended. Anything less is `None`: an incomplete scan or one
     /// from before the record, a socket that did not answer, a server
     /// started after the record (its pane numbers are new), a pane that is
     /// absent, unmarked, not reported dead, or not the only one it could be.
@@ -286,7 +288,7 @@ impl PaneScan {
         work_id: &str,
         alias: &str,
         recorded_at: OffsetDateTime,
-    ) -> Option<Option<&PaneExit>> {
+    ) -> Option<&PaneExit> {
         let host =
             crate::backend::pane_id_host_kind(pane).and_then(|kind| self.complete_host(kind))?;
         if self.at < recorded_at {
@@ -322,7 +324,7 @@ impl PaneScan {
                     && row.dead == Some(true)
                     && row.exit == first.exit
             });
-        exited.then_some(first.exit.as_ref())
+        exited.then_some(&first.exit)
     }
 
     /// Whether this scan shows that `pane` of Work `work_id` went away when

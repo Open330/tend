@@ -907,7 +907,7 @@ mod tests {
                         endpoint: Some("default".into()),
                         foreground: "codex".into(),
                         dead: None,
-                        exit: None,
+                        exit: crate::subject_evidence::PaneExit::Unknown,
                         window_id: None,
                         work_id: None,
                         agent_alias: None,
