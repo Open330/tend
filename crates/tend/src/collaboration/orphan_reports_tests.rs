@@ -51,6 +51,7 @@ pub(crate) fn scan() -> PaneScan {
                 endpoint: Some("default".into()),
                 foreground: "claude".into(),
                 dead: None,
+                exit: None,
                 window_id: None,
                 work_id: None,
                 agent_alias: None,

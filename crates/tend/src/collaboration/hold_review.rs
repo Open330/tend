@@ -907,6 +907,7 @@ mod tests {
                         endpoint: Some("default".into()),
                         foreground: "codex".into(),
                         dead: None,
+                        exit: None,
                         window_id: None,
                         work_id: None,
                         agent_alias: None,

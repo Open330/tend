@@ -28,6 +28,7 @@ use tend::pipeline::{
 };
 use tend::pipeline_run::{PipelineAliasObservation, PipelineAliasStatus, PipelineRunRegistration};
 use tend::request::{ComposedRequest, RequestParts};
+use tend::subject_evidence::PaneExit;
 use tend::work::WorkIdentity;
 
 use crate::agent_launch::{AgentProgram, Placement, SplitDirection, StartRequest};
@@ -412,8 +413,11 @@ pub async fn refuse_queue_work(
 /// What an existing pane's agent state says about its pipeline alias.
 const fn observed_status(state: Option<AgentState>) -> PipelineAliasStatus {
     match state {
-        Some(AgentState::WaitingInput | AgentState::WaitingChoice) => PipelineAliasStatus::Blocked,
-        Some(AgentState::Error | AgentState::Stopped) => PipelineAliasStatus::Failed,
+        // A stopped agent did not fail for that: a person has to look.
+        Some(AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Stopped) => {
+            PipelineAliasStatus::Blocked
+        }
+        Some(AgentState::Error) => PipelineAliasStatus::Failed,
         Some(AgentState::Starting | AgentState::Working | AgentState::Idle) | None => {
             PipelineAliasStatus::Running
         }
@@ -1607,12 +1611,18 @@ async fn agent_states(client: Option<&tend::ipc::Client>) -> HashMap<String, Age
 
 /// The state of the agent in an existing pane: what the daemon tracks for
 /// it, unless the pane's process has exited. The daemon drops a stopped row
-/// after a while, and its silence must not read as a running agent.
-const fn existing_state(tracked: Option<AgentState>, exited: bool) -> Option<AgentState> {
-    if exited {
-        Some(AgentState::Stopped)
-    } else {
-        tracked
+/// after a while, and its silence must not read as a running agent. `exited`
+/// is how it ended, if tmux said: a status other than 0 or a signal is an
+/// error, and so is what the daemon already called one.
+fn existing_state(
+    tracked: Option<AgentState>,
+    exited: Option<Option<&PaneExit>>,
+) -> Option<AgentState> {
+    match exited {
+        None => tracked,
+        Some(Some(exit)) if !exit.is_clean() => Some(AgentState::Error),
+        Some(_) if tracked == Some(AgentState::Error) => tracked,
+        Some(_) => Some(AgentState::Stopped),
     }
 }
 
@@ -1630,7 +1640,7 @@ fn existing_agents(
                 .map(|agent| ExistingAgent {
                     state: existing_state(
                         states.get(&agent.pane).copied(),
-                        exited.contains(&agent.pane),
+                        exited.get(&agent.pane).map(Option::as_ref),
                     ),
                     pane: agent.pane,
                     program: agent.agent,
@@ -2399,24 +2409,39 @@ mod tests {
     use super::*;
 
     /// Its process exited and the daemon has already let its row go: the
-    /// pane is still there, but nothing in it is running.
+    /// pane is still there, but nothing in it is running. Only a bad exit
+    /// makes that a failure.
     #[test]
-    fn an_exited_pane_is_not_observed_as_running() {
-        for tracked in [None, Some(AgentState::Working), Some(AgentState::Idle)] {
-            assert_eq!(
-                observed_status(existing_state(tracked, true)),
-                PipelineAliasStatus::Failed,
-                "{tracked:?}"
-            );
+    fn an_exited_pane_is_observed_by_how_it_ended() {
+        use PipelineAliasStatus::{Blocked, Failed, Running};
+        let (clean, bad) = (PaneExit::Status(0), PaneExit::Status(3));
+        let killed = PaneExit::Signal("kill".into());
+        for tracked in [None, Some(AgentState::Working), Some(AgentState::Stopped)] {
+            for (exit, expected) in [
+                (Some(&clean), Blocked),
+                (None, Blocked),
+                (Some(&bad), Failed),
+                (Some(&killed), Failed),
+            ] {
+                assert_eq!(
+                    observed_status(existing_state(tracked, Some(exit))),
+                    expected,
+                    "{tracked:?} {exit:?}"
+                );
+            }
         }
         // Without that evidence the daemon's word, or its silence, stands.
+        for (tracked, expected) in [
+            (None, Running),
+            (Some(AgentState::WaitingInput), Blocked),
+            (Some(AgentState::Stopped), Blocked),
+            (Some(AgentState::Error), Failed),
+        ] {
+            assert_eq!(observed_status(existing_state(tracked, None)), expected);
+        }
         assert_eq!(
-            observed_status(existing_state(None, false)),
-            PipelineAliasStatus::Running
-        );
-        assert_eq!(
-            observed_status(existing_state(Some(AgentState::WaitingInput), false)),
-            PipelineAliasStatus::Blocked
+            observed_status(existing_state(Some(AgentState::Error), Some(None))),
+            Failed
         );
     }
 

@@ -1176,18 +1176,27 @@ async fn observe_pipeline_agent(
     pane: &str,
     state: tend::AgentState,
 ) {
-    let status = match state {
-        tend::AgentState::WaitingInput | tend::AgentState::WaitingChoice => {
-            tend::pipeline_run::PipelineAliasStatus::Blocked
+    use tend::pipeline_run::PipelineAliasStatus;
+    use tend::AgentState;
+    let projected = match state {
+        AgentState::WaitingInput | AgentState::WaitingChoice => {
+            pipeline_runs
+                .observe_pane(pane, PipelineAliasStatus::Blocked)
+                .await
         }
-        tend::AgentState::Error | tend::AgentState::Stopped => {
-            tend::pipeline_run::PipelineAliasStatus::Failed
+        AgentState::Error => {
+            pipeline_runs
+                .observe_pane(pane, PipelineAliasStatus::Failed)
+                .await
         }
-        tend::AgentState::Starting | tend::AgentState::Working | tend::AgentState::Idle => {
-            tend::pipeline_run::PipelineAliasStatus::Running
+        AgentState::Stopped => pipeline_runs.observe_stopped(pane).await,
+        AgentState::Starting | AgentState::Working | AgentState::Idle => {
+            pipeline_runs
+                .observe_pane(pane, PipelineAliasStatus::Running)
+                .await
         }
     };
-    if let Err(error) = pipeline_runs.observe_pane(pane, status).await {
+    if let Err(error) = projected {
         tracing::warn!(pane, %error, "could not project agent state into pipeline Run");
     }
 }

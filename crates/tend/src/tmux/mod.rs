@@ -1032,6 +1032,7 @@ impl PaneScan {
         self.observation.panes.extend(observation.panes);
         self.observation.servers.extend(observation.servers);
         self.observation.unanswered.extend(observation.unanswered);
+        self.observation.exits.extend(observation.exits);
     }
 
     /// A socket, by path, that gave no usable answer.
@@ -1104,6 +1105,7 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
                                     running: true,
                                     incarnation: scan_incarnation(&stdout),
                                 });
+                            observed.exits = scan_exits(&stdout, &socket);
                         }
                         if !observed.is_complete() {
                             scan.add_unanswered(
@@ -1142,10 +1144,31 @@ fn scan_panes_within(timeout: &dyn Fn() -> Duration) -> PaneScan {
 
 /// [`PANE_FMT`] plus the server's `#{pid}` and `#{start_time}`, so one
 /// `list-panes` call per socket also says which server incarnation
-/// answered. The extra columns come after every column the pane parsers
+/// answered, and how the process of each dead pane ended. The extra columns come after every column the pane parsers
 /// read.
 fn scan_format() -> String {
-    format!("{PANE_FMT}\t#{{pid}}\t#{{start_time}}")
+    format!("{PANE_FMT}\t#{{pid}}\t#{{start_time}}\t#{{pane_dead_status}}\t#{{pane_dead_signal}}")
+}
+
+/// How the dead panes of a [`scan_format`] listing ended. A row of another
+/// width could have any column there, so it says nothing.
+fn scan_exits(
+    stdout: &str,
+    socket: &str,
+) -> std::collections::HashMap<(String, String), crate::subject_evidence::PaneExit> {
+    let width = PANE_FMT.split('\t').count();
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            if columns.len() != width + 4 || parse_pane_dead(columns[width - 1]) != Some(true) {
+                return None;
+            }
+            let exit =
+                crate::subject_evidence::PaneExit::parse(columns[width + 2], columns[width + 3])?;
+            Some(((socket.to_owned(), columns[0].to_owned()), exit))
+        })
+        .collect()
 }
 
 /// The server incarnation in a [`scan_format`] listing: the same on every
@@ -1639,6 +1662,36 @@ mod tests {
         // Without the columns (a backend that does not expand them): none.
         assert_eq!(scan_incarnation(&columns.join("\t")), None);
         assert!(scan_format().starts_with(PANE_FMT));
+    }
+
+    #[test]
+    fn a_scan_says_how_a_dead_pane_ended() {
+        use crate::subject_evidence::PaneExit;
+        let width = PANE_FMT.split('\t').count();
+        let row = |pane: &str, dead: &str, end: &str| {
+            let mut columns = vec![""; width];
+            columns[0] = pane;
+            columns[width - 1] = dead;
+            format!("{}\t4242\t1700000000{end}", columns.join("\t"))
+        };
+        let listing = [
+            row("%1", "1", "\t0\t"),
+            row("%2", "1", "\t3\t"),
+            row("%3", "1", "\t\tkill"),
+            // Not said, alive, an older format, a tab in some name.
+            row("%4", "1", "\t\t"),
+            row("%5", "0", "\t0\t"),
+            row("%6", "1", ""),
+            row("%7", "1", "\t0\t\t"),
+        ]
+        .join("\n");
+        let exits = scan_exits(&listing, "default");
+        let of = |pane: &str| exits.get(&("default".to_string(), pane.to_string()));
+        assert_eq!(of("%1"), Some(&PaneExit::Status(0)));
+        assert_eq!(of("%2"), Some(&PaneExit::Status(3)));
+        assert_eq!(of("%3"), Some(&PaneExit::Signal("kill".into())));
+        assert_eq!(exits.len(), 3);
+        assert_eq!(scan_format().split('\t').count(), width + 4);
     }
 
     #[test]

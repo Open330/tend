@@ -60,6 +60,34 @@ pub struct ServerAnswer {
     pub incarnation: Option<ServerIncarnation>,
 }
 
+/// How the process of a dead pane ended, as the multiplexer tells it
+/// (`#{pane_dead_status}`, `#{pane_dead_signal}`). tmux leaves the status
+/// empty for a signal, and older servers do not know the signal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneExit {
+    Status(i32),
+    Signal(String),
+}
+
+impl PaneExit {
+    /// `None` when the multiplexer said neither: how it ended is not known.
+    #[must_use]
+    pub fn parse(status: &str, signal: &str) -> Option<Self> {
+        let signal = signal.trim();
+        if signal.is_empty() {
+            status.trim().parse().ok().map(Self::Status)
+        } else {
+            Some(Self::Signal(signal.to_owned()))
+        }
+    }
+
+    /// The process exited with 0. It says nothing about the task's result.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        matches!(self, Self::Status(0))
+    }
+}
+
 /// One pane in a scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScannedPane {
@@ -72,6 +100,9 @@ pub struct ScannedPane {
     /// process exited and `remain-on-exit` keeps it. `None` is no evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<bool>,
+    /// How a dead pane's process ended, when the multiplexer says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<PaneExit>,
     /// The pane's window, and the Work id and pipeline alias Tend marked on
     /// it, so a pipeline run is matched with its own pane and not only with a
     /// pane number.
@@ -242,7 +273,8 @@ impl PaneScan {
 
     /// Whether this scan proves that `pane` in `window`, marked as `alias` of
     /// Work `work_id` and recorded at `recorded_at`, still stands with its
-    /// process exited. Anything less is `false`: an incomplete scan or one
+    /// process exited, and how it ended if the multiplexer says
+    /// (`Some(None)` if not). Anything less is `None`: an incomplete scan or one
     /// from before the record, a socket that did not answer, a server
     /// started after the record (its pane numbers are new), a pane that is
     /// absent, unmarked, not reported dead, or not the only one it could be.
@@ -254,14 +286,11 @@ impl PaneScan {
         work_id: &str,
         alias: &str,
         recorded_at: OffsetDateTime,
-    ) -> bool {
-        let Some(host) =
-            crate::backend::pane_id_host_kind(pane).and_then(|kind| self.complete_host(kind))
-        else {
-            return false;
-        };
+    ) -> Option<Option<&PaneExit>> {
+        let host =
+            crate::backend::pane_id_host_kind(pane).and_then(|kind| self.complete_host(kind))?;
         if self.at < recorded_at {
-            return false;
+            return None;
         }
         // One pane has a row per session of a session group, all alike.
         let mut rows = host
@@ -277,9 +306,8 @@ impl PaneScan {
                         .is_some_and(|id| id.eq_ignore_ascii_case(work_id))
             })
             .peekable();
-        let Some(endpoint) = rows.peek().and_then(|row| row.endpoint.as_deref()) else {
-            return false;
-        };
+        let first = *rows.peek()?;
+        let endpoint = first.endpoint.as_deref()?;
         let same_server = host
             .servers
             .iter()
@@ -288,8 +316,13 @@ impl PaneScan {
             .and_then(|server| i64::try_from(server.start_time).ok())
             // tmux tells whole seconds: the same second could be either.
             .is_some_and(|started| started < recorded_at.unix_timestamp());
-        same_server
-            && rows.all(|row| row.endpoint.as_deref() == Some(endpoint) && row.dead == Some(true))
+        let exited = same_server
+            && rows.all(|row| {
+                row.endpoint.as_deref() == Some(endpoint)
+                    && row.dead == Some(true)
+                    && row.exit == first.exit
+            });
+        exited.then_some(first.exit.as_ref())
     }
 
     /// Whether this scan shows that `pane` of Work `work_id` went away when

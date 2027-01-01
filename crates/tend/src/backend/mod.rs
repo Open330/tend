@@ -107,6 +107,9 @@ pub struct PaneObservation {
     /// The sockets, by path, that were asked and gave no usable answer. Empty for a
     /// backend that does not say which one it was.
     pub unanswered: Vec<String>,
+    /// How each dead pane's process ended, by socket and pane id, for the
+    /// panes whose backend says.
+    pub exits: HashMap<(String, String), crate::subject_evidence::PaneExit>,
 }
 
 impl PaneObservation {
@@ -134,6 +137,7 @@ impl PaneObservation {
             completeness: ObservationCompleteness::Complete,
             servers: Vec::new(),
             unanswered: Vec::new(),
+            exits: HashMap::new(),
         }
     }
 
@@ -143,6 +147,7 @@ impl PaneObservation {
             completeness: ObservationCompleteness::Incomplete,
             servers: Vec::new(),
             unanswered: Vec::new(),
+            exits: HashMap::new(),
         }
     }
 
@@ -155,6 +160,7 @@ impl PaneObservation {
             completeness: ObservationCompleteness::Partial,
             servers: Vec::new(),
             unanswered: Vec::new(),
+            exits: HashMap::new(),
         }
     }
 
