@@ -523,21 +523,29 @@ impl Agent {
         self.stop_times.and_then(|times| times.ended)
     }
 
-    /// Date a row saved before `stop_times` existed: by its idle state when
-    /// the agent reported it, and its recap and title by the last it was
-    /// heard from, which they cannot be newer than.
+    /// Date a row saved before `stop_times` existed. An idle or ended state
+    /// the agent reported says when it ended, and its recap and title came by
+    /// then. Else they most likely came before its latest prompt, or at least
+    /// before it was last heard from.
     fn date_stops(&mut self) {
         if self.stop_times.is_some() {
             return;
         }
-        let source = self.state_source;
-        let heard = self.last_event_at.max(source.map(|source| source.at));
+        let ended = self
+            .state_source
+            .filter(|source| {
+                matches!(self.state, AgentState::Idle | AgentState::Stopped)
+                    && reported(source.source)
+            })
+            .map(|source| source.at);
+        let summary = ended
+            .or(self.last_prompt_at)
+            .or(self.last_event_at)
+            .or(self.state_source.map(|source| source.at));
         self.stop_times = Some(StopTimes {
-            ended: source
-                .filter(|source| self.state == AgentState::Idle && reported(source.source))
-                .map(|source| source.at),
-            recap: heard.filter(|_| self.recap.is_some()),
-            ai_title: heard.filter(|_| self.ai_title.is_some()),
+            ended,
+            recap: summary.filter(|_| self.recap.is_some()),
+            ai_title: summary.filter(|_| self.ai_title.is_some()),
         })
         .filter(|times| *times != StopTimes::default());
     }
@@ -563,9 +571,24 @@ impl Agent {
                 | AgentState::Error
                 | AgentState::Stopped
         );
+        // A wait or error from before the newest end holds nothing.
+        let over = holds
+            && self
+                .state_source
+                .is_some_and(|source| self.ended_after(source.at));
         self.last_prompt_at.is_some_and(|prompt| at < prompt)
-            || (holds && self.state_source.is_some_and(|source| at < source.at))
-            || (self.state != AgentState::Idle && self.ended_after(at))
+            || (holds && !over && self.state_source.is_some_and(|source| at < source.at))
+            || (self.state != AgentState::Idle && !over && self.ended_after(at))
+    }
+
+    /// What a tool call at `at` shows: work, unless the agent reported an end
+    /// since. Then a wait the call answers leaves the row idle.
+    fn state_of_tool(&self, at: OffsetDateTime) -> AgentState {
+        if self.state != AgentState::Working && self.ended_after(at) {
+            AgentState::Idle
+        } else {
+            AgentState::Working
+        }
     }
 
     /// Whether the row rests since an end later than `at`.
@@ -1735,7 +1758,7 @@ fn mutate_for_event(
             // legitimate failure isn't silently masked by tool activity
             // — the next Stop or NotificationFired clears it.
             if agent.state != AgentState::Error {
-                agent.state = AgentState::Working;
+                agent.state = agent.state_of_tool(at);
                 asserted = true;
             }
             // A Claude `Task` call carries a subagent spec — record it as an
@@ -1772,7 +1795,7 @@ fn mutate_for_event(
                     AgentState::WaitingInput | AgentState::WaitingChoice
                 )
             {
-                agent.state = AgentState::Working;
+                agent.state = agent.state_of_tool(at);
                 asserted = true;
             }
             // A completed subagent call retires the oldest in-flight one. We
@@ -11841,23 +11864,55 @@ mod tests {
             }
         }
 
-        // Nor does a tool call of that turn bring it back.
+        // Nor does a tool call of that turn bring it back, also after a wait
+        // it answers, or on a row saved before the times were kept.
+        let tool = |seconds| AgentEvent::ToolStarted {
+            id: id("s"),
+            tool: "Bash".into(),
+            subagent: None,
+            command: None,
+            at: at(seconds),
+        };
+        let session_end = AgentEvent::SessionEnded {
+            id: id("s"),
+            at: at(30),
+        };
+        for (end, wait, legacy, state) in [
+            (stop(Some("new"), 30), false, false, AgentState::Idle),
+            (stop(Some("new"), 30), true, false, AgentState::Idle),
+            (session_end, false, true, AgentState::Stopped),
+        ] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store.apply(&end).await;
+            let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+            if legacy {
+                saved[0].as_object_mut().unwrap().remove("stop_times");
+            }
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            if wait {
+                store.apply(&note(NotificationLevel::NeedsInput)).await;
+            }
+            store.apply(&tool(23)).await;
+            store.apply(&new).await;
+            store.apply(&old).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, state, "{end:?} {wait}");
+        }
+
+        // A turn under way when the row was saved can still bring its summary.
         let store = Store::shared();
-        store.apply(&prompt("one", 0)).await;
-        store.apply(&stop(Some("new"), 30)).await;
-        store
-            .apply(&AgentEvent::ToolStarted {
-                id: id("s"),
-                tool: "Bash".into(),
-                subagent: None,
-                command: None,
-                at: at(21),
-            })
-            .await;
-        store.apply(&new).await;
-        store.apply(&old).await;
+        store.apply(&stop(None, 10)).await;
+        store.apply(&prompt("two", 20)).await;
+        store.apply(&tool(41)).await;
+        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+        saved[0].as_object_mut().unwrap().remove("stop_times");
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&stop(None, 30)).await;
         let row = store.by_session("s").await.unwrap();
-        assert_eq!(row.state, AgentState::Idle);
+        assert_eq!(row.recap.as_deref(), Some("recap 30"));
 
         // An error from before the new turn gives way to it.
         let store = Store::shared();
