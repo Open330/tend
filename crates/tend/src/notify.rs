@@ -144,9 +144,9 @@ impl Notifier {
 struct Fired {
     state: AgentState,
     at: Instant,
-    /// The answer it was for, when its question can turn out to be another
-    /// agent's.
-    unsure: Option<time::OffsetDateTime>,
+    /// The newest prompt then and the answer it was for, when its question can
+    /// turn out to be another agent's.
+    unsure: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
 }
 
 /// Whether to post `t` at `now`, kept in `last_fired`. A question posted
@@ -164,16 +164,18 @@ fn should_post(
     let last = last_fired
         .get(&key)
         .filter(|fired| {
-            fired
-                .unsure
-                .is_none_or(|answer| t.agent.newest_prompt_at() < Some(answer))
+            fired.unsure.is_none_or(|(prompt, answer)| {
+                t.agent
+                    .newest_prompt_at()
+                    .is_none_or(|newest| newest <= prompt || newest < answer)
+            })
         })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
         return false;
     }
     let unsure = (t.to == AgentState::Idle && t.agent.question_is_unsure())
-        .then_some(t.agent.last_response_at)
+        .then(|| t.agent.newest_prompt_at().zip(t.agent.last_response_at))
         .flatten();
     last_fired.insert(
         key,
@@ -501,6 +503,15 @@ mod tests {
                 (prompt("peer again", 40), 0),
                 (prompt("next", 50), 0),
                 (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // A prompt in the same tick as its own answer, told twice.
+            vec![
+                (prompt("mine", 0), 0),
+                (tool(21), 0),
+                (prompt("mine too", 20), 0),
+                (stop(Some("Shall I continue?"), 20), 1),
+                (tool(22), 0),
+                (stop(Some("Shall I continue?"), 20), 0),
             ],
             // The answer read from the provider's record before its prompt.
             vec![

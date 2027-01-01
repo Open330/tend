@@ -659,13 +659,13 @@ impl Agent {
         })
     }
 
-    /// Whether the row shows a wait that an event at `at` says nothing about,
+    /// Whether the row shows a wait or error that an event at `at` does not end,
     /// though an end newer than both is known: a prompt reported after its
     /// turn had ended came between them.
     fn hold_is_of_newer_turn(&self, at: OffsetDateTime) -> bool {
         matches!(
             self.state,
-            AgentState::WaitingInput | AgentState::WaitingChoice
+            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
         ) && self.state_source.is_some_and(|source| at < source.at)
             && self.before_ended_prompt(at)
     }
@@ -12123,19 +12123,27 @@ mod tests {
         }
 
         // One of a turn whose prompt came after its end stands all the same,
-        // whatever an earlier turn still reports. Its own answer ends it.
-        for event in [&old, &tool(12)] {
-            let store = Store::shared();
-            store.apply(&prompt("one", 0)).await;
-            store.apply(&stop(None, 30)).await;
-            store.apply(&new).await;
-            store.apply(&note(NotificationLevel::NeedsInput)).await;
-            store.apply(event).await;
-            let row = store.by_session("s").await.unwrap();
-            assert_eq!(row.state, AgentState::WaitingInput, "{event:?}");
-            store.apply(&stop(Some("new"), 31)).await;
-            let row = store.by_session("s").await.unwrap();
-            assert_eq!(row.state, AgentState::Idle, "{event:?}");
+        // whatever an earlier turn still reports, and so does its error. Its
+        // own answer ends it.
+        let (wait, error) = (NotificationLevel::NeedsInput, NotificationLevel::Error);
+        for (end, level, state) in [
+            (None, wait, AgentState::WaitingInput),
+            (Some("new"), wait, AgentState::WaitingInput),
+            (Some("new"), error, AgentState::Error),
+        ] {
+            for event in [&old, &tool(12)] {
+                let store = Store::shared();
+                store.apply(&prompt("one", 0)).await;
+                store.apply(&stop(end, 30)).await;
+                store.apply(&new).await;
+                store.apply(&note(level)).await;
+                store.apply(event).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, state, "{event:?} {end:?}");
+                store.apply(&stop(Some("new"), 31)).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Idle, "{event:?} {end:?}");
+            }
         }
 
         // A turn that ended without an answer under an older error ended all
