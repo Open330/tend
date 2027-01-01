@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That late report also no longer ends a permission wait or an error of the new turn.
+
+## [0.10.100] - 2027-01-02
+
 ### Added
 - `tend peek` (`prefix + q`) shows the prompts you typed while Claude Code was working and that it has not started on: a count in the pane's title (`⧗3`), the next two under the latest prompt, and all of them in the `|` reader and `--plain`. Claude's own background-task notices are left out, and so are Tend requests, which the links already show. Codex is not covered yet.
 - On Windows, tendd now knows which process is asking, so actions only you may take (declining a question, resolving a permission, writing the work queue, keeping or closing another host's question) work from your desktop and rmux panes. A command under an agent is refused, as is one whose process chain cannot be followed or that came over SSH outside rmux. Collaboration provenance records the caller's pid. `docs/WINDOWS.md` says what this does not stop.
@@ -25,7 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.
 
 ### Fixed
-- An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That late report also no longer ends a permission wait or an error of the new turn.
 - Tend for Mac: an agent that just asked is in Home's waiting list at once. For up to about five seconds Home left it out, and showed the task's older panel with Answer in Agent, or "Nothing here yet" when it was the only task, so a click could land on the wrong thing.
 - Tend for Mac: after Claude Code's first-run dialogs (text style, security notes, folder trust) Tend takes you back to the task on Home. It stayed on the agent's tab, because the agent's own session replaced the stand-in row it was listed under while the dialogs were up.
 - A Claude that Tend starts on a Mac with only the app installed reports to Tend. Its hooks are `tend` commands and no `tend` was on its PATH, so every one of them failed: Home did not learn that a permission had been answered, and showed the question as an unnamed wait.
