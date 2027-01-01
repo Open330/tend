@@ -41,6 +41,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(kw["stdin"], subprocess.DEVNULL)
         if self.bad in command:
             raise subprocess.TimeoutExpired(command, 2, stderr=SECRET)
+        if "--critical" in command:
+            section = {"items": [], "more": False}
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                {"critical": True, "claims": section, "queued": section}))
         if command[0] == "tend":
             return subprocess.CompletedProcess(command, 0, json.dumps({"private": SECRET}))
         return subprocess.CompletedProcess(
@@ -62,8 +66,18 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("--save", self.calls[0])
         self.assertEqual([c[1:-1] for c in self.calls[1:]], [
             ["review", "aging"], ["review", "backlog", "--older-than", "7d", "--limit", "100", "--plan"],
+            ["review", "backlog", "--critical"],
             ["health", "--since", "1h", "--compare", "1h"], ["daemon", "status"]])
-        self.assertEqual(len(json.loads(output)["checks"]), 10)
+        self.assertEqual(len(json.loads(output)["checks"]), 11)
+
+    def test_held_queue_is_checked_even_without_claims(self):
+        report = {"critical": True, "claims": {"items": [], "more": False},
+                  "queued": {"items": [{"id": SECRET}], "more": False}}
+        result = cli.critical_recoveries(report)
+        self.assertEqual(result["status"], "problem")
+        self.assertNotIn(SECRET, json.dumps(result))
+        report["queued"] = {"items": [], "more": True}
+        self.assertEqual(cli.critical_recoveries(report)["status"], "unknown")
 
     def test_unknown_aging_keeps_recovery_and_live_problems_come_first(self):
         self.bad = "aging"

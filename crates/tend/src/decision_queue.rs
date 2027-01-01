@@ -570,6 +570,40 @@ pub struct PendingQueue {
 }
 
 impl PendingQueue {
+    /// A smaller page of this complete queue, when both source reads would
+    /// still take exactly the same rows. Only the final item bound then
+    /// changes. Never slice assignments or assume the source's tie-breaking
+    /// order matches the display order when a source itself would be cut.
+    #[must_use]
+    pub fn smaller_page(&self, limit: usize) -> Option<Self> {
+        let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
+        if self.truncated
+            || !self.unavailable.is_empty()
+            || !self.turn_people.is_empty()
+            || self.items.len() <= limit
+        {
+            return None;
+        }
+        let mut questions = 0;
+        let mut reviews = 0;
+        for item in &self.items {
+            match item {
+                PendingItem::HumanRequest(_) => questions += 1,
+                PendingItem::Review(_) => reviews += 1,
+                PendingItem::AgentWaiting(_) => (),
+            }
+        }
+        if questions > limit || reviews > limit {
+            return None;
+        }
+        Some(Self {
+            items: self.items[..limit].to_vec(),
+            truncated: true,
+            unanswerable_count: self.unanswerable_count,
+            ..Self::default()
+        })
+    }
+
     /// Whether this page, read at any limit, is exactly what a read of the
     /// same state at `limit` returns: it holds the whole queue (nothing cut
     /// by a limit or the byte budget, every source read) and no more items
@@ -2951,6 +2985,31 @@ mod tests {
         let mut plain = agent("single-plain", "waiting_input", "2026-12-14T00:00:00Z");
         plain.state_entered_at = datetime!(2026-12-14 01:00 UTC);
         (reviews, collaboration, vec![woken, plain])
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn smaller_pages_match_independent_reads_for_each_view() {
+        let (reviews, collaboration, mut agents) = mixed_sources().await;
+        // Another test registers provider approvals for the fixture sessions
+        // in a process-wide registry while these independent reads run.
+        for agent in &mut agents {
+            agent.session_id.insert_str(0, "smaller-page-");
+            agent.pane = Some(format!("%{}", agent.session_id));
+        }
+        for view in [
+            ExternalCards::Include,
+            ExternalCards::Hide,
+            ExternalCards::Ordinary,
+        ] {
+            let read =
+                |limit| read_pending_for(&reviews, &collaboration, &agents, limit, true, view);
+            let full = read(500).await;
+            for limit in 3..full.items.len() {
+                let projected = full.smaller_page(limit).unwrap();
+                assert_eq!(projected, read(limit).await, "{view:?} {limit}");
+            }
+        }
     }
 
     /// A device's page read alone is, byte for byte and by its token, the

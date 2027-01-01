@@ -1,8 +1,11 @@
 """Offline checks using the JSON shapes of review aging and backlog --plan."""
 import json
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
-from reliability_queue import queue_checks
+from reliability_queue import _lifecycle, queue_checks
 
 
 class QueueTests(unittest.TestCase):
@@ -63,11 +66,49 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(recovery["flagged_claims"], 2)
         self.assertEqual(recovery["may_have_run"], 2)
 
+    def test_completed_batches_are_disjoint_local_and_evidence_based(self):
+        ids = ["patch", "missing", "later", "copy", "review"]
+        results = [dict(review_id=i, request_id="private") for i in ids]
+        self.aging["originals"] = dict(requests=2, results=6, groups=[
+            dict(status="completed", count=5, results=results),
+            dict(status="claimed", count=1, results=[dict(review_id="busy", request_id="active")]),
+        ])
+        self.life.update(old_results=6, no_evidence_ids=["patch", "missing"],
+                         patch_incomplete_ids=["patch"], findings=[
+                             dict(relation="duplicate_candidate", ids=["later", "copy", "young"]),
+                             dict(relation="later_run_filed", ids=["missing", "later"])])
+        summary = queue_checks(self.aging, {})["lifecycle"]
+        self.assertNotIn("private", json.dumps(summary))
+        self.assertEqual(summary["completed_original_steps"], {
+            "inspect_incomplete_patch": 1, "locate_evidence": 1, "compare_later_run": 1,
+            "compare_duplicates": 1, "inspect_evidence": 1})
+        preview = _lifecycle(self.aging, preview=True)
+        self.assertEqual(preview["pending_reviews"], 5)
+        self.assertEqual([row for rows in preview["batches"].values() for row in rows], results)
+        self.aging["truncated"] = True
+        self.assertTrue(_lifecycle(self.aging, preview=True)["partial"])
+        results[-1] = results[0]
+        with self.assertRaises(ValueError):
+            _lifecycle(self.aging, preview=True)
+
     def test_age_alone_does_not_make_an_incident(self):
         self.claim("waiting", "old")
         both = queue_checks(self.aging, self.backlog)
         self.assertEqual([check["status"] for check in both.values()], ["ok", "ok"])
         self.assertEqual(both["recovery"]["flagged_claims"], 0)
+
+    def test_local_preview_does_not_pass_missing_or_partial_input(self):
+        script = Path(__file__).with_name("reliability_queue.py")
+        for data, code in [("private", 3), (json.dumps(self.aging), 0),
+                           (json.dumps(dict(self.aging, complete=False)), 3)]:
+            result = subprocess.run([sys.executable, script, "--preview-completed"],
+                                    input=data, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, code)
+            self.assertNotIn("private", result.stdout + result.stderr)
+            if data == "private":
+                self.assertEqual(result.stdout, "")
+            else:
+                self.assertEqual(json.loads(result.stdout)["partial"], code == 3)
 
     def test_partial_reports_do_not_hide_known_problems_or_claim_success(self):
         self.aging["complete"] = False

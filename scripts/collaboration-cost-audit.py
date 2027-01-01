@@ -228,6 +228,8 @@ def finish_queue_views(views):
 def new_decision_reads(operation):
     views = {"by_decision_filter": {}, "decision_filter_missing_calls": 0,
              "decision_filter_unexpected_calls": 0} if operation == "decision_queue" else {}
+    if operation == "decision_history":
+        views.update(burst_records=0, burst_calls=0, burst_response_bytes=0)
     return {"operation": operation, "logical_calls": 0, "physical_records": 0,
             "coalesced_records": 0, "max_coalesced_reads": 0,
             "failed_calls": 0, "error_records": 0,
@@ -259,6 +261,13 @@ def add_decision_read(table, row, reads, since, at, client):
     if reads > 1:
         entry["coalesced_records"] += 1
         first = timestamp(row.get("first_at"))
+        # A rapid group is a lead for tracing readers. Coalescing does
+        # not establish a shared caller or identical response content.
+        if (operation == "decision_history" and first is not None and since <= first <= at
+                and at - first <= dt.timedelta(seconds=1) and row.get("ok") is True):
+            entry["burst_records"] += 1
+            entry["burst_calls"] += reads
+            entry["burst_response_bytes"] += count(row.get("response_bytes")) or 0
         if first is not None and first < since <= at:
             # Part of this line's reads happened before the window; the
             # ledger keeps only sums, so they cannot be split off.
@@ -549,6 +558,9 @@ def main():
               f"{row['records_straddling_since']} lines / {row['calls_straddling_since']} calls")
         print(f"    route: {row['by_route']} fleet surfaces: {row['via_fleet_surfaces']}")
         print(f"    client: {row['by_client']} query_limit: {row['by_query_limit']}")
+        if row.get("burst_records"):
+            print(f"    history bursts within 1s: {row['burst_records']} groups, "
+                  f"{row['burst_calls']} calls, {row['burst_response_bytes']} measured bytes")
         if row["conditional_records"]:
             print(f"    conditional: {row['conditional_unchanged_records']} unchanged / "
                   f"{row['conditional_records']} lines")

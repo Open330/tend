@@ -30,6 +30,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
 
+type HomeHistory = tend::history_burst::HistoryBurst<tend::decision_queue::DecisionHistory>;
+
 const RELAY_OUTPUT_CAPACITY: usize = 256;
 const RELAY_REQUEST_CONCURRENCY: usize = 32;
 const RELAY_KEEPALIVE: Duration = Duration::from_secs(10);
@@ -197,8 +199,18 @@ pub(crate) async fn run(client: Client) -> Result<()> {
         }
     });
 
+    // Only a live decision stream can invalidate both reviews and answers.
+    let history = mailbox_updates
+        .as_ref()
+        .and_then(MailboxUpdates::decision_events)
+        .map(|_| Arc::new(HomeHistory::default()));
     let mailbox_task = mailbox_updates.map(|updates| {
-        let forward = updates.forward(client.clone(), output_tx.clone(), Arc::clone(&revision));
+        let forward = updates.forward(
+            client.clone(),
+            output_tx.clone(),
+            Arc::clone(&revision),
+            history.clone(),
+        );
         tokio::spawn(forward)
     });
 
@@ -264,6 +276,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
             .await
             .context("relay request semaphore closed")?;
         let request_snapshots = Arc::clone(&snapshots);
+        let request_history = history.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let request = match request {
@@ -302,8 +315,14 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                     .await
                 }
                 request => {
-                    handle_request(request, request_client, request_backends, request_revision)
-                        .await
+                    serve_history_burst(
+                        request,
+                        request_client,
+                        request_backends,
+                        request_revision,
+                        request_history.as_deref(),
+                    )
+                    .await
                 }
             };
             let frame = match answer {
@@ -381,11 +400,15 @@ impl MailboxUpdates {
         client: Client,
         output: mpsc::Sender<RelayFrame>,
         topology_revision: Arc<AtomicU64>,
+        history: Option<Arc<HomeHistory>>,
     ) {
         loop {
             let received = match &mut self {
                 Self::Mailbox(stream) | Self::Decisions(stream) => stream.recv().await,
             };
+            if let Some(slot) = &history {
+                slot.invalidate();
+            }
             let mailbox_revision = match (received, &mut self) {
                 (Ok(Some(revision)), _) => revision,
                 // Changes may already be lost and the hello still claims
@@ -655,6 +678,54 @@ async fn answer_snapshot(
             token: Some(token),
         },
     })
+}
+
+/// Home reads 100 items plus one for pagination. A slot is dedicated
+/// to this exact filtered view. A miss still takes the normal capability
+/// checks. Do not reuse partial answers, errors or a previous request id.
+async fn serve_history_burst(
+    request: RelayRequest,
+    client: Client,
+    backends: Vec<SharedBackend>,
+    revision: Arc<AtomicU64>,
+    history: Option<&HomeHistory>,
+) -> Result<RelayFrame> {
+    let Some(slot) = history.filter(|_| {
+        matches!(
+            &request,
+            RelayRequest::DecisionHistory {
+                limit: 101,
+                include_closures: false,
+                hide_external: true,
+                ..
+            }
+        )
+    }) else {
+        return handle_request(request, client, backends, revision).await;
+    };
+    let request_id = request.request_id().to_owned();
+    let loaded = slot
+        .read(Duration::from_secs(1), async {
+            let frame = handle_request(request, client, backends, revision).await;
+            if let Ok(RelayFrame::Result { result, .. }) = &frame {
+                if let Some(page) = result
+                    .decision_history
+                    .as_deref()
+                    .filter(|h| result.accepted && h.unavailable.is_empty())
+                {
+                    return Ok(page.clone());
+                }
+            }
+            Err(frame)
+        })
+        .await;
+    match loaded {
+        Ok(page) => Ok(RelayFrame::Result {
+            request_id,
+            result: Box::new(FleetCommandResult::decision_history(page)),
+        }),
+        Err(frame) => frame,
+    }
 }
 
 /// A paired device's read: answered only over a daemon that redacts it.
@@ -2242,7 +2313,7 @@ mod tests {
         let updates = MailboxUpdates::Decisions(daemon.client.decision_subscribe().await.unwrap());
         let (output, mut frames) = mpsc::channel(4);
         let topology = Arc::new(AtomicU64::new(3));
-        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology));
+        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology, None));
 
         assert_mailbox_revision(next_frame(&mut frames).await, 7);
         daemon.hang_up.notify_one();
@@ -2268,7 +2339,7 @@ mod tests {
         let (output, mut frames) = mpsc::channel(4);
         let topology = Arc::new(AtomicU64::new(3));
         let updates = MailboxUpdates::Mailbox(stream);
-        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology));
+        let forward = tokio::spawn(updates.forward(daemon.client.clone(), output, topology, None));
 
         assert_mailbox_revision(next_frame(&mut frames).await, 7);
         daemon.hang_up.notify_one();
@@ -2279,6 +2350,72 @@ mod tests {
             ["collaboration_subscribe", "collaboration_subscribe"]
         );
         forward.abort();
+    }
+
+    #[tokio::test]
+    async fn three_identical_home_reads_take_one_ipc_read_and_keep_their_ids() {
+        use tend::collaboration::{CollaborationOptions, CollaborationStore};
+        use tend::collaboration_audit::{CollaborationAuditLog, CollaborationAuditOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("audit-relay.sock");
+        let ledger = dir.path().join("collaboration-audit.ndjson");
+        let audit = CollaborationAuditLog::at_path(ledger.clone());
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(CollaborationStore::in_memory(
+                CollaborationOptions::default(),
+            ))
+            .with_reviews(tend::review::ReviewStore::in_memory())
+            .with_collaboration_audit(audit.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let slot = HomeHistory::default();
+        for (id, limit, hide_external, include_closures) in [
+            ("one", 101, true, false),
+            ("two", 101, true, false),
+            ("three", 101, true, false),
+            ("operator", 101, false, false),
+            ("closures", 101, true, true),
+            ("other", 102, true, false),
+            ("changed", 101, true, false),
+        ] {
+            if id == "changed" {
+                slot.invalidate();
+            }
+            let frame = serve_history_burst(
+                RelayRequest::DecisionHistory {
+                    request_id: id.into(),
+                    limit,
+                    hide_external,
+                    include_closures,
+                },
+                client.clone(),
+                vec![],
+                Arc::new(AtomicU64::new(0)),
+                Some(&slot),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(frame, RelayFrame::Result { request_id, result }
+                if request_id == id && result.decision_history.is_some()));
+        }
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+        audit.flush().await;
+        let calls: u64 = tend::collaboration_audit::load(&ledger)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.operation == CollaborationAuditOperation::DecisionHistory)
+            .map(|e| e.coalesced_reads.unwrap_or(1))
+            .sum();
+        assert_eq!(calls, 5);
     }
 
     /// A queue read the relay serves is tagged `decision_relay` in the
