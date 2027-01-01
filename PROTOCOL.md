@@ -1112,7 +1112,8 @@ arrives.
 
 `stop_times` is additive and optional: `ended` is the latest `turn_stopped`,
 `recap` and `ai_title` are when the values held now were reported. The daemon
-uses them to keep a stop that arrives late from replacing newer values.
+uses them to keep a stop that arrives late from replacing newer values. It can
+be empty; a row saved by an older version has none.
 
 `background` (capability `background_work_v1`) is additive and optional:
 `{ "shells": 1, "agents": 0, "others": 0, "scheduled": 0 }`, what the agent

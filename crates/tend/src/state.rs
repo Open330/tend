@@ -508,17 +508,34 @@ impl Agent {
         self.last_prompt = Some(prompt.to_owned());
         self.last_prompt_at = Some(at);
         self.last_activity_at = self.last_activity_at.max(at);
-        // A session start of the same instant leaves it idle, no longer.
+        // The agent's own events leave it idle only until a prompt, unless one
+        // told an end since; a later look at the pane still stands.
         let idle = self.state == AgentState::Idle;
         let resumed = self.state != AgentState::Working
             && self
                 .state_source
-                .is_some_and(|source| source.at < at || (idle && source.at == at));
+                .is_some_and(|source| source.at < at || (idle && reported(source.source)));
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
         }
         resumed
+    }
+
+    /// The question of an idle row that was kept from the person because the
+    /// newest prompt known was a peer's, when a prompt at `at` is newer and
+    /// the answer came after it.
+    fn question_kept_back(&self, at: OffsetDateTime) -> Option<AwaitingReply> {
+        let answered = self.last_response_at.filter(|last| *last > at)?;
+        if self.state != AgentState::Idle
+            || self.awaiting_reply.is_some()
+            || !self.last_prompt_origin.is_some_and(asked_by_agent)
+            || self.last_prompt_at.is_some_and(|last| at <= last)
+            || self.last_input_after.is_some_and(|last| at < last)
+        {
+            return None;
+        }
+        question_in(self, self.last_response.as_deref()?, answered)
     }
 
     /// When the newest turn the agent itself reported over ended.
@@ -556,8 +573,7 @@ impl Agent {
             ended,
             recap: summary.filter(|_| self.recap.is_some()),
             ai_title: summary.filter(|_| self.ai_title.is_some()),
-        })
-        .filter(|times| *times != StopTimes::default());
+        });
     }
 
     /// Whether the turn a prompt at `at` began is known to have ended: a
@@ -933,6 +949,11 @@ fn awaiting_reply_after(
     if agent.last_prompt_origin.is_some_and(asked_by_agent) {
         return None;
     }
+    question_in(agent, response, at)
+}
+
+/// The marker for what `response` asks, whoever it is for.
+fn question_in(agent: &Agent, response: &str, at: OffsetDateTime) -> Option<AwaitingReply> {
     let question = crate::awaiting_reply::classify(response)?;
     let since = match &agent.awaiting_reply {
         Some(existing) if existing.question == question => existing.since,
@@ -1922,7 +1943,7 @@ fn mutate_for_event(
                 agent.ai_title = Some(text.clone());
                 times.ai_title = Some(at);
             }
-            agent.stop_times = Some(times).filter(|times| *times != StopTimes::default());
+            agent.stop_times = Some(times);
             // A successful turn (response captured) is empirical proof
             // that the cap isn't blocking right now — clear any active
             // cap, hard or soft, and lift the row out of Error. Without
@@ -3063,8 +3084,9 @@ impl Store {
             AgentEvent::SessionEnded { .. } => true,
             _ => false,
         };
+        // Kept even when empty: a row without them is from an older version.
+        let times = agent.stop_times.get_or_insert_default();
         if ends && reported(source) {
-            let times = agent.stop_times.get_or_insert_default();
             times.ended = times.ended.max(Some(at));
         }
         // Only an event that set or confirmed the state owns it: an Info
@@ -3088,13 +3110,14 @@ impl Store {
                 agent.awaiting_reply = None;
             }
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
-            // A late prompt that still began its turn. A later prompt can be
-            // late as well, so a peer's must not keep that turn's question
-            // from the person.
             if agent.last_prompt_at != prev_prompt_at {
-                let origin = self.take_expected_prompt(agent, prompt, at);
-                if !asked_by_agent(origin) {
-                    agent.last_prompt_origin = Some(origin);
+                // A late prompt that still began its turn.
+                agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
+            } else if let Some(question) = agent.question_kept_back(at) {
+                // Its turn is over, and its question is the person's after
+                // all when the prompt is not a peer's.
+                if !asked_by_agent(self.take_expected_prompt(agent, prompt, at)) {
+                    agent.awaiting_reply = Some(question);
                 }
             }
         }
@@ -12033,17 +12056,25 @@ mod tests {
             success: true,
             at: at(21),
         };
-        for first in [&tool(21), &ran] {
+        // So does one of a session first heard of by its tool call. Both also
+        // across a daemon restart.
+        let start = AgentEvent::Started {
+            id: id("s"),
+            at: at(20),
+        };
+        for first in [
+            vec![&prompt("one", 0), &start, &tool(21)],
+            vec![&prompt("one", 0), &start, &ran],
+            vec![&ran],
+        ] {
             for order in [[&old, &new], [&new, &old]] {
                 let store = Store::shared();
-                store.apply(&prompt("one", 0)).await;
-                store
-                    .apply(&AgentEvent::Started {
-                        id: id("s"),
-                        at: at(20),
-                    })
-                    .await;
-                store.apply(first).await;
+                for event in &first {
+                    store.apply(event).await;
+                }
+                let saved = serde_json::to_value(store.snapshot().await).unwrap();
+                let store = Store::shared();
+                store.hydrate(serde_json::from_value(saved).unwrap()).await;
                 for event in order {
                     store.apply(event).await;
                 }
@@ -12247,9 +12278,9 @@ mod tests {
         assert!(store.by_session("s").await.unwrap().subagents.is_empty());
     }
 
-    /// A late prompt of a peer never keeps a question from the person: the
-    /// turn that asks can be theirs, with its prompt late as well. A late
-    /// prompt of the person gives them the question of a turn after a peer's.
+    /// A question after a peer's prompt is the person's once their own prompt,
+    /// however late, shows that it was theirs. The peer's own stays the
+    /// peer's.
     #[tokio::test]
     async fn a_late_prompt_keeps_no_question_from_the_person() {
         let base = OffsetDateTime::now_utc() + time::Duration::minutes(1);
@@ -12285,7 +12316,10 @@ mod tests {
             [&peer, &done, &tool(21), &mine, &asks, &mine],
             // Both after the end.
             [&tool(11), &done, &tool(21), &asks, &peer, &mine],
+            // Only the peer's.
+            [&tool(11), &peer, &done, &tool(21), &asks, &peer],
         ] {
+            let theirs = order.iter().any(|event| std::ptr::eq(*event, &mine));
             let store = Store::shared();
             store
                 .apply(&AgentEvent::Started {
@@ -12302,7 +12336,7 @@ mod tests {
             }
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle);
-            assert!(row.awaiting_reply().is_some(), "{order:?}");
+            assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
         }
     }
 
