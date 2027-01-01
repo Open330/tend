@@ -109,22 +109,14 @@ impl Notifier {
         // flapping agent can't spam the desktop. Bounded by the number of
         // live agents; entries are simply overwritten, never leaked to
         // unbounded growth in practice (one per (kind, session_id)).
-        let mut last_fired: HashMap<NotifyKey, (AgentState, Instant)> = HashMap::new();
+        let mut last_fired: HashMap<NotifyKey, Fired> = HashMap::new();
         loop {
             match rx.recv().await {
                 Ok(t) => {
-                    if !should_notify(&t) {
-                        continue;
-                    }
                     let key = (t.agent.kind, t.agent.session_id.clone());
-                    let now = Instant::now();
-                    let last = last_fired
-                        .get(&key)
-                        .map(|(state, at)| (*state, now.saturating_duration_since(*at)));
-                    if !should_fire(last, t.to, RENOTIFY_WINDOW) {
+                    if !should_post(&mut last_fired, key, &t, Instant::now()) {
                         continue;
                     }
-                    last_fired.insert(key, (t.to, now));
 
                     let (title, body) = render(&self.app_name, &t);
                     // Errors are the one state a user must not miss — mark
@@ -145,6 +137,58 @@ impl Notifier {
             }
         }
     }
+}
+
+/// What was last posted for an agent.
+#[derive(Debug, Clone, Copy)]
+struct Fired {
+    state: AgentState,
+    at: Instant,
+    /// When the answer came that the row held then.
+    answer: Option<time::OffsetDateTime>,
+    /// Whether the question posted turned out to be for another agent.
+    withdrawn: bool,
+}
+
+/// Whether to post `t` at `now`, kept in `last_fired`. A question that was
+/// another agent's after all does not hold back the next one; the same one,
+/// back again, still is a repeat.
+fn should_post(
+    last_fired: &mut HashMap<NotifyKey, Fired>,
+    key: NotifyKey,
+    t: &Transition,
+    now: Instant,
+) -> bool {
+    let answer = t.agent.last_response_at;
+    if !should_notify(t) {
+        if t.agent.question_is_agents() {
+            if let Some(fired) = last_fired.get_mut(&key) {
+                fired.withdrawn |= fired.state == AgentState::Idle && fired.answer == answer;
+            }
+        }
+        return false;
+    }
+    let last = last_fired
+        .get(&key)
+        .filter(|fired| !fired.withdrawn || fired.answer == answer)
+        .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
+    if !should_fire(last, t.to, RENOTIFY_WINDOW) {
+        // Back again, it is the person's.
+        if let Some(fired) = last_fired.get_mut(&key) {
+            fired.withdrawn = false;
+        }
+        return false;
+    }
+    last_fired.insert(
+        key,
+        Fired {
+            state: t.to,
+            at: now,
+            answer,
+            withdrawn: false,
+        },
+    );
+    true
 }
 
 /// Predicate: does this transition warrant a desktop pop?
@@ -360,6 +404,95 @@ mod tests {
             agent: Arc::new(stopped),
         };
         assert!(!should_notify(&t));
+    }
+
+    /// A question posted to the person and then found to be a peer's does not
+    /// hold back their next one. The same one, back again, is posted once.
+    #[tokio::test]
+    async fn a_withdrawn_question_does_not_hold_back_the_next_one() {
+        use crate::event::{AgentEvent, AgentId};
+        let base = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let id = || AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "s".into(),
+            surface: None,
+            pane: Some("%1".into()),
+            tmux_socket: None,
+            cwd: None,
+        };
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id(),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let tool = |seconds| AgentEvent::ToolStarted {
+            id: id(),
+            tool: "Bash".into(),
+            subagent: None,
+            command: None,
+            at: at(seconds),
+        };
+        let stop = |text: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: id(),
+            response: text.map(Into::into),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let cases = [
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (stop(None, 30), 0),
+                (prompt("mine", 20), 0),
+                (tool(41), 0),
+                // Whose it is, is not known yet.
+                (stop(Some("Shall I merge?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            vec![
+                (tool(21), 0),
+                (stop(Some("Shall I continue?"), 30), 1),
+                (prompt("peer", 10), 0),
+                (prompt("mine", 20), 0),
+                (tool(41), 0),
+                (stop(Some("Shall I ship?"), 50), 0),
+            ],
+        ];
+        for events in cases {
+            let store = crate::state::Store::shared();
+            store
+                .apply(&AgentEvent::Started {
+                    id: id(),
+                    at: at(0),
+                })
+                .await;
+            for text in ["peer", "peer again"] {
+                let token = store
+                    .expect_prompt("%1", None, text, crate::state::PromptOrigin::Peer)
+                    .await;
+                assert!(token.is_some());
+            }
+            let mut transitions = store.subscribe();
+            let mut last_fired = HashMap::new();
+            let now = Instant::now();
+            for (event, expected) in events {
+                store.apply(&event).await;
+                let mut posted = 0;
+                while let Ok(t) = transitions.try_recv() {
+                    let key = (t.agent.kind, t.agent.session_id.clone());
+                    posted += usize::from(should_post(&mut last_fired, key, &t, now));
+                }
+                assert_eq!(posted, expected, "{event:?}");
+            }
+        }
     }
 
     #[test]

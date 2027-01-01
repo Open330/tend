@@ -570,6 +570,15 @@ impl Agent {
                 .is_some_and(|person| at >= person && newest.is_none_or(|last| person > last))
     }
 
+    /// Whether an idle row's latest answer is known to be for an agent or a
+    /// rule, whatever it asks.
+    pub(crate) fn question_is_agents(&self) -> bool {
+        self.state == AgentState::Idle
+            && self
+                .last_response_at
+                .is_some_and(|last| self.answers_agent(last))
+    }
+
     /// The person's prompt at `at` turned out to be the one an idle row
     /// answered: give them the question kept back until then.
     fn give_question_back(&mut self, at: OffsetDateTime) {
