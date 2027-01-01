@@ -69,8 +69,17 @@ class TrafficTests(unittest.TestCase):
         self.report["baseline"]["counts"]["boundary_calls"] = 16
         self.check("ok")
         self.report["baseline"]["counts"]["boundary_calls"] = 0
-        self.report["baseline"]["counts"]["queue"]["conditional"]["hits"] = 613
+        self.report["baseline"]["counts"]["queue"]["conditional"]["hits"] = 608
         self.check("ok")
+
+    def test_unmeasured_reads_are_not_changes(self):
+        for key, end, n, hits in (("current", NOW, 919, 903),
+                                  ("baseline", NOW - timedelta(hours=1), 753, 753)):
+            self.report[key] = window(end, reads=n, samples=hits)
+            self.report[key]["counts"]["queue"]["conditional"]["hits"] = hits
+        self.check("problem")
+        self.report["current"] = window(NOW, reads=919, samples=700)
+        self.check("unknown")
 
     def test_health_verdicts(self):
         for row in self.report["comparisons"]:

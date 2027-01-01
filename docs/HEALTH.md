@@ -124,7 +124,9 @@ The readiness scan also flags at least 4,800 confirmed unchanged queue reads
 in a day (200 per hour on average). The shorter check in
 `scripts/reliability-evidence.py` flags at least 600 in **each** of two adjacent
 hours. Both require full ledger coverage and confirmed unchanged responses for
-at least 99% of all queue calls in each window. Boundary calls are subtracted
+at least 99% of measured queue outcomes in each window. At these volumes,
+measurement coverage below 95% of calls makes the comparison inconclusive.
+Unmeasured calls never count as changes. Boundary calls are subtracted
 from the volume threshold. These are investigation thresholds for steady
 polling that can escape the growth comparisons. Several legitimate controllers
 can reach them. Check the readers before changing their polling intervals.

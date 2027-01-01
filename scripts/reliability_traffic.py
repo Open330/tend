@@ -83,8 +83,12 @@ def traffic(health: dict, *, now=None) -> dict:
             return result("unknown", "Partial IPC ledger coverage")
         # Growth comparisons alone miss a busy polling loop at steady state.
         # Discount all boundary calls, even those for other operations.
+        if any(w["queue_reads"] - w["boundary_calls"] >= 600
+               and w["queue_samples"] * 100 < 95 * w["queue_reads"]
+               for w in (current, baseline)):
+            return result("unknown", "High polling volume with less than 95% outcome coverage")
         if all(w["queue_unchanged"] - w["boundary_calls"] >= 600
-               and w["queue_unchanged"] * 100 >= 99 * w["queue_reads"]
+               and w["queue_unchanged"] * 100 >= 99 * w["queue_samples"]
                for w in (current, baseline)):
             return result("problem", "Sustained unchanged polling in both hours. Check relay readers.")
         if not current["queue_reads"] or not baseline["queue_reads"]:
