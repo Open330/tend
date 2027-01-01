@@ -164,6 +164,8 @@ python3 scripts/check-tend-readiness.py --expect-host june-mba \
 
 ### On a schedule
 
+For hosts without a working user bus, see the [foreground readiness watcher](READINESS_WATCH.md).
+
 On Linux, `scripts/systemd/` has an example user service and timer that scan
 every 5 minutes. Nothing installs or enables them for you, and they need no root
 or network. Each run is one scan that exits; nothing stays running in between.
