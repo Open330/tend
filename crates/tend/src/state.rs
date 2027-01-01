@@ -2022,9 +2022,11 @@ fn mutate_for_event(
                 .as_ref()
                 .filter(|_| !old || agent.last_response_at.is_none_or(|last| at > last))
             {
-                if !old {
-                    agent.awaiting_reply = awaiting_reply_after(agent, text, at);
-                }
+                agent.awaiting_reply = if old {
+                    None
+                } else {
+                    awaiting_reply_after(agent, text, at)
+                };
                 agent.last_response = Some(text.clone());
                 agent.last_response_at = Some(at);
             }
@@ -3236,8 +3238,11 @@ impl Store {
                     times.person_prompt = times.person_prompt.max(Some(at));
                 }
             } else if !duplicate_prompt && agent.follows_held_prompt(at) {
-                // Its turn is over: only whose question that is, now or in an
-                // answer still to come, can change.
+                // Its turn is over: it answered an older question, and says
+                // whose a newer one is, held now or still to come.
+                if agent.last_response_at.is_some_and(|last| last < at) {
+                    agent.awaiting_reply = None;
+                }
                 let by_agent = asked_by_agent(self.take_expected_prompt(agent, prompt, at));
                 let answered = agent.last_response_at.unwrap_or(at);
                 let kept_back = agent.answers_agent(answered);
@@ -11998,6 +12003,22 @@ mod tests {
                 assert_eq!(row.ai_title.as_deref(), Some("title 30"));
             }
         }
+
+        // A question asked before it is answered, whatever else that turn
+        // still reports.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("Shall I continue?"), 10)).await;
+        store.apply(&stop(None, 30)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_some());
+        for event in [&prompt("two", 20), &stop(Some("Done."), 15)] {
+            store.apply(event).await;
+            let row = store.by_session("s").await.unwrap();
+            assert!(row.awaiting_reply().is_none(), "{event:?}");
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.last_response.as_deref(), Some("Done."));
 
         // A row saved before the times were kept.
         let store = Store::shared();

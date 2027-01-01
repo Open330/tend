@@ -165,9 +165,10 @@ fn should_post(
         .get(&key)
         .filter(|fired| {
             fired.unsure.is_none_or(|(prompt, answer)| {
-                t.agent
-                    .newest_prompt_at()
-                    .is_none_or(|newest| newest <= prompt || newest < answer)
+                t.agent.last_response_at == Some(answer)
+                    || t.agent
+                        .newest_prompt_at()
+                        .is_none_or(|newest| newest <= prompt || newest < answer)
             })
         })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
@@ -501,6 +502,20 @@ mod tests {
                 (prompt("mine", 20), 0),
                 (stop(Some("Shall I merge?"), 50), 1),
                 (prompt("peer again", 40), 0),
+                (prompt("next", 50), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // So again, with that prompt told only after its turn's end: it
+            // is not asked the first one a second time.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I merge?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (tool(51), 0),
+                (stop(None, 55), 0),
                 (prompt("next", 50), 0),
                 (stop(Some("Shall I ship?"), 70), 1),
             ],
