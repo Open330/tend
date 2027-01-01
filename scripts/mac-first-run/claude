@@ -116,10 +116,12 @@ try:
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda n, _f: (event(f"signal {n}"), sys.exit(128 + n)))
     dialog("claude-theme")
+    # Claude Code reports its session before the dialogs are all answered
+    # (2.1.358), not after: the agent is listed, idle, with them on screen.
+    record("session_start")
     dialog("claude-security")
     dialog("claude-trust", menu=True)
     trust_folder()
-    record("session_start")
     composer()
     event("composer")
     if not any(PROMPT in arg for arg in args):

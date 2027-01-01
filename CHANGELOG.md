@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Tend for Mac: an agent that just asked is in Home's waiting list at once. For up to about five seconds Home left it out, and showed the task's older panel with Answer in Agent, or "Nothing here yet" when it was the only task, so a click could land on the wrong thing.
+- Tend for Mac: after Claude Code's first-run dialogs (text style, security notes, folder trust) Tend takes you back to the task on Home. It stayed on the agent's tab, because the agent's own session replaced the stand-in row it was listed under while the dialogs were up.
 - On Windows, Tend notices that its activity file was replaced. It could keep showing the old entries, since Windows may give the new file the old creation time.
 - Tend for Windows: Home's newer buttons no longer fail. The window now forwards what a result changed (Review changes), Deny on a permission request, Keep, Seen, Close all, Older, Outside, triage, Dismiss seen and the check of a decision already sent. It does not offer what it still refuses: Create PR, Clean up and Allow once are done in a browser.
 - A prompt sent to an idle Claude or Codex (`tend_send_prompt`, or a decision made on Home) is refused when its screen shows a choice or a permission request that its state does not tell of yet. Its Enter would have answered that request.
