@@ -169,6 +169,9 @@ final class FirstRunTimingTests: XCTestCase {
         require(accept.waitForExistence(timeout: 60), "the result never showed on Home")
         phase("result_on_home")
         shot("result")
+        // Off while the card reads the changes, and it moves once they show.
+        require(waitEnabled(accept, 30), "Accept result stayed off on Home")
+        phase("accept_enabled")
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
         // Accept on Home opens the task's panel, where Create PR… is.

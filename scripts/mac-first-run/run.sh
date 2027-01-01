@@ -233,7 +233,7 @@ labels = {
     "handoff_start": "the agent's tab takes typing", "returned_after_startup": "back on the task by itself",
     "permission_on_home": "permission question on Home", "typing_on_home": "Type Here: typing on Home",
     "answered_claude-permission": "answered: permission to write",
-    "agent_done": "agent filed its result", "stopped_typing": "Stop Typing", "result_on_home": "result on Home",
+    "agent_done": "agent filed its result", "stopped_typing": "Stop Typing", "result_on_home": "result on Home", "accept_enabled": "Accept result can be pressed",
     "accepted": "Accept → task Done", "commit_offered": "Create PR… offers Commit Them",
     "committed": "Commit Them", "pr_created": "Create PR (stand-in gh)", "cleaned_up": "Clean up",
     "board": "(check) the board", "questions_filter": "(check) its Questions filter, after the panel over it closed",
