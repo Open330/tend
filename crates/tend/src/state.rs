@@ -537,7 +537,11 @@ impl Agent {
                 matches!(self.state, AgentState::Idle | AgentState::Stopped)
                     && reported(source.source)
             })
-            .map(|source| source.at);
+            // An older stop that came late could date the state back.
+            .map(|source| {
+                self.last_response_at
+                    .map_or(source.at, |last| last.max(source.at))
+            });
         let summary = ended
             .or(self.last_prompt_at.max(self.last_response_at))
             .or(self.last_event_at)
@@ -12005,6 +12009,23 @@ mod tests {
         store.hydrate(serde_json::from_value(saved).unwrap()).await;
         store.apply(&old).await;
         let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.recap.as_deref(), Some("recap 30"));
+        assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+
+        // Nor after a late stop had dated that row's end back.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("new"), 30)).await;
+        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+        let row = saved[0].as_object_mut().unwrap();
+        row.remove("stop_times");
+        row["state_source"]["at"] = serde_json::json!("2026-12-25T01:00:10Z");
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&new).await;
+        store.apply(&stop(None, 15)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
         assert_eq!(row.recap.as_deref(), Some("recap 30"));
         assert_eq!(row.ai_title.as_deref(), Some("title 30"));
 
