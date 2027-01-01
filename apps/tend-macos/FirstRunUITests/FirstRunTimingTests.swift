@@ -170,7 +170,7 @@ final class FirstRunTimingTests: XCTestCase {
         phase("result_on_home")
         shot("result")
         // Off while the card reads the changes, and it moves once they show.
-        require(waitEnabled(accept, 30), "Accept result stayed off on Home")
+        require(waitSettled(accept, 30), "Accept result stayed off, or kept moving, on Home")
         phase("accept_enabled")
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
@@ -244,13 +244,7 @@ final class FirstRunTimingTests: XCTestCase {
     private func checkBoard(closing panel: XCUIElement) {
         let counted = clicks
         defer { clicks = counted }
-        // Clean up removes the task's window, and its panel closes with it
-        // once the agent's row goes: at once with the real Claude.
-        if waitGone(panel, 3) {
-            note("the task's panel closed by itself after Clean up")
-        } else {
-            click(panel)
-        }
+        click(panel)
         // Its words name what only the board shows, when there is any.
         let showBoard = app.buttons.matching(NSPredicate(
             format: "label == %@ OR label ENDSWITH %@", "Show everything on the board", "set aside, notes and planned"
@@ -418,6 +412,20 @@ final class FirstRunTimingTests: XCTestCase {
     private func seesText(_ fragment: String, _ seconds: Double) -> Bool {
         let value = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", fragment)).firstMatch
         return waitAny([value, text(fragment)], seconds)
+    }
+
+    /// Enabled, and in the same place for half a second.
+    private func waitSettled(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        var place = CGRect.null
+        var since = Date()
+        while Date() < deadline {
+            let now = element.exists && element.isEnabled ? element.frame : .null
+            if now != place { (place, since) = (now, Date()) }
+            if !now.isNull, Date().timeIntervalSince(since) >= 0.5 { return true }
+            usleep(150_000)
+        }
+        return false
     }
 
     private func waitEnabled(_ element: XCUIElement, _ seconds: Double) -> Bool {
