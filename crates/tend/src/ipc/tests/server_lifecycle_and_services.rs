@@ -4696,3 +4696,87 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
+
+/// A run recorded `running` before this host last started cannot be running:
+/// the restart ended every multiplexer server its pane could be on. The
+/// answer says so, and the stored record stays as it was.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one server lifetime over one stored file
+async fn a_run_from_before_the_last_boot_is_not_reported_running() {
+    use crate::backend::HostKind;
+    use crate::pipeline_run::{PipelineAliasObservation, PipelineAliasStatus};
+    use crate::subject_evidence::{HostScan, PaneScan};
+
+    let dir = tempdir().unwrap();
+    let identity = WorkIdentity::new("ws", "WORK-1");
+    let mut run = PipelineRunStore::in_memory()
+        .register(PipelineRunRegistration {
+            identity: identity.clone(),
+            pipeline: "solo".to_string(),
+            desired: vec![crate::pipeline::DesiredAgent {
+                alias: "impl".to_string(),
+                program: "codex".to_string(),
+                role: None,
+                task: None,
+                prompt: None,
+                options: Vec::new(),
+                direction: None,
+                after: Vec::new(),
+                purpose: crate::collaboration::LaunchPurpose::Primary,
+            }],
+            cwd: PathBuf::from("/tmp"),
+            window_id: Some("@1".to_string()),
+            observed: vec![PipelineAliasObservation {
+                alias: "impl".to_string(),
+                pane: "%9".to_string(),
+                status: PipelineAliasStatus::Running,
+            }],
+            invalidate: Vec::new(),
+        })
+        .await
+        .unwrap();
+    run.aliases.get_mut("impl").unwrap().updated_at =
+        time::OffsetDateTime::from_unix_timestamp(946_684_800).unwrap();
+    let path = dir.path().join("pipeline-runs.json");
+    let file = serde_json::json!({"version": 1, "runs": [run]});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let runs = PipelineRunStore::load(Some(path.clone())).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let booted = crate::fleet::local_boot_time().expect("a boot time");
+    assert!(booted <= time::OffsetDateTime::now_utc());
+    let sock = dir.path().join("tend-before-boot.sock");
+    let store = Store::shared();
+    store
+        .record_pane_scan(PaneScan {
+            at: time::OffsetDateTime::now_utc(),
+            hosts: vec![HostScan {
+                kind: HostKind::Tmux,
+                complete: true,
+                servers: Vec::new(),
+                panes: Vec::new(),
+            }],
+            processes_read: true,
+            outside: Vec::new(),
+            outside_resumed: Vec::new(),
+        })
+        .await;
+    let server = Server::new(sock.clone(), store).with_pipeline_runs(runs.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let reported = Client::new(sock).pipeline_runs().await.unwrap().remove(0);
+    assert_eq!(reported.aliases["impl"].status, PipelineAliasStatus::Failed);
+    assert_eq!(
+        runs.get(&identity).await.unwrap().aliases["impl"].status,
+        PipelineAliasStatus::Running
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}

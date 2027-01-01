@@ -67,8 +67,9 @@ impl ServerCtx {
     fn report_exited_panes(&self, runs: &mut [PipelineRun]) {
         if let Some(scan) = self.store.subject_observations().scan() {
             let now = time::OffsetDateTime::now_utc();
+            let booted = crate::fleet::local_boot_time();
             for run in runs {
-                run.report_exited_panes(&scan, now);
+                run.report_exited_panes(&scan, booted, now);
             }
         }
     }

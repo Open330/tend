@@ -292,6 +292,24 @@ impl PaneScan {
             && rows.all(|row| row.endpoint.as_deref() == Some(endpoint) && row.dead == Some(true))
     }
 
+    /// Whether this scan asked all of `pane`'s backend and found no pane of
+    /// that number marked as `alias` of Work `work_id`.
+    #[must_use]
+    pub fn pane_gone(&self, pane: &str, work_id: &str, alias: &str) -> bool {
+        crate::backend::pane_id_host_kind(pane)
+            .and_then(|kind| self.complete_host(kind))
+            .is_some_and(|host| {
+                !host.panes.iter().any(|row| {
+                    row.pane_id == pane
+                        && row.agent_alias.as_deref() == Some(alias)
+                        && row
+                            .work_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(work_id))
+                })
+            })
+    }
+
     /// The server incarnation a socket answered with in this scan.
     #[must_use]
     pub fn incarnation(&self, kind: HostKind, endpoint: &str) -> Option<ServerIncarnation> {
