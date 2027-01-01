@@ -561,6 +561,7 @@ mod tests {
             last_input: None,
             background: None,
             last_input_after: None,
+            stop_times: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }

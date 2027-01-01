@@ -1110,6 +1110,10 @@ can drop a cache earlier. It is set by `turn_stopped` and cleared by
 (optional): a request from before it is not taken, however late its stop
 arrives.
 
+`stop_times` is additive and optional: `ended` is the latest `turn_stopped`,
+`recap` and `ai_title` are when the values held now were reported. The daemon
+uses them to keep a stop that arrives late from replacing newer values.
+
 `background` (capability `background_work_v1`) is additive and optional:
 `{ "shells": 1, "agents": 0, "others": 0, "scheduled": 0 }`, what the agent
 left running or scheduled when its latest turn ended (Claude Code only).

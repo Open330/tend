@@ -2131,6 +2131,7 @@ fn test_agent(pane: &str, sid: &str, kind: AgentKind, state: tend::event::AgentS
         last_input: None,
         background: None,
         last_input_after: None,
+        stop_times: None,
         awaiting_reply: None,
         working_unverified_since: None,
     }

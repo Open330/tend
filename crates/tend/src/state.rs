@@ -404,6 +404,10 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub last_input_after: Option<OffsetDateTime>,
+    /// When the newest reported turn end was, and how old `recap` and
+    /// `ai_title` are: stops can arrive out of order. Additive on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_times: Option<StopTimes>,
     /// What was still running or scheduled in the agent when its latest turn
     /// ended (Claude only today): it goes on by itself when that finishes.
     /// All zero means the agent said nothing was; None means it did not say.
@@ -497,9 +501,10 @@ impl Agent {
         self.end_last_input(at);
         self.last_prompt = Some(prompt.to_owned());
         self.last_prompt_at = Some(at);
-        self.last_prompt_origin = Some(PromptOrigin::Unknown);
+        let ended = self.stop_times.and_then(|times| times.ended);
         let resumed = self.state == AgentState::Idle
-            && self.state_source.is_some_and(|source| source.at < at);
+            && self.state_source.is_some_and(|source| source.at < at)
+            && ended.is_none_or(|ended| ended < at);
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
@@ -507,10 +512,25 @@ impl Agent {
         resumed
     }
 
-    /// Whether a stop at `at` ended a turn before the current one: hooks can
-    /// arrive out of order, and it says nothing about the newer turn's state.
+    /// Decide the question again once a late prompt said whose turn the last
+    /// answer ended. An answer from before the turn asks nothing any more.
+    fn reconsider_question(&mut self) {
+        let answer = self.last_response.as_deref().zip(self.last_response_at);
+        self.awaiting_reply = answer
+            .filter(|(_, at)| self.last_input_after.is_none_or(|after| *at >= after))
+            .and_then(|(text, at)| awaiting_reply_after(self, text, at));
+    }
+
+    /// Whether a stop at `at` is from before the current turn, or before the
+    /// wait or error the row shows: hooks can arrive out of order, and it
+    /// says nothing about the newer state.
     fn stop_is_late(&self, at: OffsetDateTime) -> bool {
+        let blocked = matches!(
+            self.state,
+            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+        );
         self.last_prompt_at.is_some_and(|prompt| at < prompt)
+            || (blocked && self.state_source.is_some_and(|source| at < source.at))
     }
 
     /// Keep `input` unless it is from before the current turn or session, or
@@ -523,6 +543,29 @@ impl Agent {
             self.last_input = Some(input);
         }
     }
+}
+
+/// The times behind what turn ends reported. A missing one is not known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopTimes {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub ended: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub recap: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub ai_title: Option<OffsetDateTime>,
 }
 
 /// How much an agent left running or scheduled when its turn ended. Counts
@@ -920,6 +963,7 @@ impl Agent {
             last_input: None,
             background: None,
             last_input_after: None,
+            stop_times: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -1707,7 +1751,7 @@ fn mutate_for_event(
             ..
         } => {
             let late = agent.stop_is_late(at);
-            // What it says of the session may be older than what is held.
+            // For a recap or title of unknown age: it may be the newer one.
             let outdated = late
                 || agent.last_response_at.is_some_and(|last| at < last)
                 || agent.background_at().is_some_and(|last| at < last);
@@ -1743,18 +1787,27 @@ fn mutate_for_event(
             // only when the user returns after being away, and an old one
             // falls out of the transcript tail window), so a turn that
             // surfaced none must not erase the last good recap.
+            // One reported late must not replace a newer one either.
+            let mut times = agent.stop_times.unwrap_or_default();
+            let newer = |held: bool, since: Option<OffsetDateTime>| {
+                !held || since.map_or(!outdated, |since| at >= since)
+            };
             if let Some(text) = recap
                 .as_ref()
-                .filter(|_| !outdated || agent.recap.is_none())
+                .filter(|_| newer(agent.recap.is_some(), times.recap))
             {
                 agent.recap = Some(text.clone());
+                times.recap = Some(at);
             }
             if let Some(text) = ai_title
                 .as_ref()
-                .filter(|_| !outdated || agent.ai_title.is_none())
+                .filter(|_| newer(agent.ai_title.is_some(), times.ai_title))
             {
                 agent.ai_title = Some(text.clone());
+                times.ai_title = Some(at);
             }
+            times.ended = times.ended.max(Some(at));
+            agent.stop_times = Some(times);
             // A successful turn (response captured) is empirical proof
             // that the cap isn't blocking right now — clear any active
             // cap, hard or soft, and lift the row out of Error. Without
@@ -2904,6 +2957,12 @@ impl Store {
             let origin = self.take_expected_prompt(agent, &record.prompt, at);
             record.origin = origin;
             agent.last_prompt_origin = Some(origin);
+        } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
+            // A late prompt that still began its turn.
+            if agent.last_prompt_at != prev_prompt_at {
+                agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
+                agent.reconsider_question();
+            }
         }
         // Unobserved one-shot CLI executions still carry the hook marker.
         if agent.ask_origin.is_some()
@@ -3333,6 +3392,7 @@ impl Store {
             return false;
         }
         agent.recap = Some(recap);
+        agent.stop_times.get_or_insert_default().recap = Some(OffsetDateTime::now_utc());
         drop(agents);
         self.dirty.notify_one();
         self.changes.send_replace(());
@@ -4911,6 +4971,7 @@ mod tests {
             last_input: None,
             background: None,
             last_input_after: None,
+            stop_times: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -10085,6 +10146,7 @@ mod tests {
                     last_input: None,
                     background: None,
                     last_input_after: None,
+                    stop_times: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -10132,6 +10194,7 @@ mod tests {
                     last_input: None,
                     background: None,
                     last_input_after: None,
+                    stop_times: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -10208,6 +10271,7 @@ mod tests {
                         last_input: None,
                         background: None,
                         last_input_after: None,
+                        stop_times: None,
                         awaiting_reply: None,
                         working_unverified_since: None,
                     },
@@ -10289,6 +10353,7 @@ mod tests {
             last_input: None,
             background: None,
             last_input_after: None,
+            stop_times: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };
@@ -11580,6 +11645,127 @@ mod tests {
         assert_eq!(held().await, of("new"));
         store.apply(&stop("newest", 50)).await;
         assert_eq!(held().await, of("newest"));
+    }
+
+    /// What the new turn already did stands when both the old turn's stop
+    /// and its own prompt arrive after it.
+    #[tokio::test]
+    async fn a_late_prompt_and_stop_keep_what_the_new_turn_reached() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let stop = |response: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: response.map(Into::into),
+            recap: Some(format!("recap {seconds}")),
+            ai_title: Some(format!("title {seconds}")),
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let note = |level| AgentEvent::NotificationFired {
+            id: id("s"),
+            message: "blocked".into(),
+            level,
+            at: at(22),
+        };
+        for (reached, state) in [
+            (stop(Some("new"), 30), AgentState::Idle),
+            (stop(None, 30), AgentState::Idle),
+            (
+                note(NotificationLevel::NeedsInput),
+                AgentState::WaitingInput,
+            ),
+            (note(NotificationLevel::Error), AgentState::Error),
+        ] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store.apply(&reached).await;
+            // Also across a daemon restart.
+            let saved = serde_json::to_value(store.snapshot().await).unwrap();
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            store.apply(&stop(Some("old"), 10)).await;
+            store.apply(&prompt("two", 20)).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, state, "{reached:?}");
+            assert_eq!(row.last_prompt_at, Some(at(20)));
+            if state == AgentState::Idle {
+                assert_eq!(row.recap.as_deref(), Some("recap 30"));
+                assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+            }
+        }
+
+        // Late for the current turn, but newer than the summary held.
+        let store = Store::shared();
+        store.apply(&stop(Some("first"), 5)).await;
+        store.apply(&prompt("one", 10)).await;
+        store.apply(&prompt("two", 30)).await;
+        store.apply(&stop(Some("second"), 20)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.recap.as_deref(), Some("recap 20"));
+        assert_eq!(row.ai_title.as_deref(), Some("title 20"));
+        assert_eq!(row.state, AgentState::Working);
+    }
+
+    /// A late prompt still says who asked: a question in the answer to a peer
+    /// is not the person's, whichever of the two arrives first.
+    #[tokio::test]
+    async fn a_late_peer_prompt_keeps_its_question_from_the_person() {
+        let base = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let stop = AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some("Shall I continue?".into()),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(30),
+        };
+        for peer in [true, false] {
+            for stopped_first in [true, false] {
+                let store = Store::shared();
+                store.apply(&prompt("one", 0)).await;
+                if peer {
+                    store
+                        .expect_prompt("%1", None, "two", PromptOrigin::Peer)
+                        .await;
+                }
+                store
+                    .apply(&AgentEvent::ToolStarted {
+                        id: id("s"),
+                        tool: "Bash".into(),
+                        subagent: None,
+                        command: None,
+                        at: at(21),
+                    })
+                    .await;
+                let late = prompt("two", 20);
+                let order = if stopped_first {
+                    [&stop, &late]
+                } else {
+                    [&late, &stop]
+                };
+                for event in order {
+                    store.apply(event).await;
+                }
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Idle);
+                assert_eq!(row.awaiting_reply().is_none(), peer, "{stopped_first}");
+            }
+        }
     }
 
     /// Hooks out of order around a turn that ended without a response, and
