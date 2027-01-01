@@ -899,14 +899,22 @@ impl PipelineRunStore {
             // An agent found in its pane as it was left keeps its reason, and a
             // failed one found stopped is still failed; had it gone on since,
             // `observe_pane` would have said so.
-            let as_left = state.pane.as_deref() == Some(observation.pane.as_str())
-                && matches!(
-                    (state.status, observation.status),
-                    (
-                        PipelineAliasStatus::Failed,
-                        PipelineAliasStatus::Failed | PipelineAliasStatus::Blocked
-                    ) | (PipelineAliasStatus::Blocked, PipelineAliasStatus::Blocked)
-                );
+            let left = previous
+                .as_ref()
+                .and_then(|run| run.aliases.get(&observation.alias));
+            let as_left = left.filter(|left| {
+                left.pane.as_deref() == Some(observation.pane.as_str())
+                    && matches!(
+                        (left.status, observation.status),
+                        (
+                            PipelineAliasStatus::Failed,
+                            PipelineAliasStatus::Failed | PipelineAliasStatus::Blocked
+                        ) | (PipelineAliasStatus::Blocked, PipelineAliasStatus::Blocked)
+                    )
+            });
+            let (status, error) = as_left.map_or((observation.status, None), |left| {
+                (left.status, left.error.clone())
+            });
             state.pane = Some(observation.pane);
             // Done is explicit and generation-bound. Pane observation must
             // never demote it; invalidation above is the only reset path.
@@ -919,13 +927,12 @@ impl PipelineRunStore {
                         observation.status,
                         PipelineAliasStatus::Blocked | PipelineAliasStatus::Failed
                     ) {
-                        state.status = observation.status;
+                        state.status = status;
+                        state.error = error;
                     }
                 } else {
-                    if !as_left {
-                        state.status = observation.status;
-                        state.error = None;
-                    }
+                    state.status = status;
+                    state.error = error;
                     state.generation = run.generation;
                     state.reconcile_pending = false;
                     state.claim_started_at = None;
@@ -2038,7 +2045,7 @@ mod tests {
             }];
             registration
         };
-        let run = store
+        store
             .register(observed(PipelineAliasStatus::Running))
             .await
             .unwrap();
@@ -2074,8 +2081,16 @@ mod tests {
         for status in [PipelineAliasStatus::Blocked, PipelineAliasStatus::Failed] {
             let again = store.register(observed(status));
             assert_eq!(of(Some(again.await.unwrap())), failed);
+            // With a new prompt, which a stopped agent does not get.
+            let mut steered = observed(status);
+            steered.invalidate = vec!["impl".to_string()];
+            assert_eq!(of(Some(store.register(steered).await.unwrap())), failed);
         }
 
+        let run = store
+            .register(observed(PipelineAliasStatus::Running))
+            .await
+            .unwrap();
         store
             .done(&run.identity, "impl", run.generation)
             .await
