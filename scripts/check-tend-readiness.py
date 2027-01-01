@@ -189,6 +189,17 @@ def check_traffic(timeout):
             if not (row and str(row["reason"]).startswith("under 100 ")):
                 unavailable.append(metric)
     detail = f"{calls} calls, {failed} failed in 24h"
+    # Absolute daily volume also catches steady polling without growth.
+    queue = counts.get("queue")
+    if queue and data["current"].get("coverage") == "spanned":
+        hits = queue["conditional"]["hits"]
+        reads = queue["calls"]
+        boundary = counts["boundary_calls"]
+        if (any(type(n) is not int for n in (hits, reads, boundary))
+                or not 0 <= hits <= reads <= calls or not 0 <= boundary <= calls):
+            raise ValueError
+        if hits - boundary >= 4800 and hits * 100 >= reads * 99:
+            elevated.append(f"unchanged queue reads {hits}/{reads} in 24h (check relay readers)")
     if elevated:
         detail += "; elevated: " + ", ".join(elevated)
     if unavailable:

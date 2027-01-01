@@ -61,6 +61,17 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual(current["queue_failed"], 1)
         self.assertEqual(current["queue_outcome_coverage"], 200 / 249)
 
+    def test_flat_high_polling_requires_two_hours_of_confirmed_hits(self):
+        for key, end in (("current", NOW), ("baseline", NOW - timedelta(hours=1))):
+            self.report[key] = window(end, reads=620, samples=615)
+            self.report[key]["counts"]["queue"]["conditional"]["hits"] = 615
+        self.assertIn("Sustained", self.check("problem")["detail"])
+        self.report["baseline"]["counts"]["boundary_calls"] = 16
+        self.check("ok")
+        self.report["baseline"]["counts"]["boundary_calls"] = 0
+        self.report["baseline"]["counts"]["queue"]["conditional"]["hits"] = 613
+        self.check("ok")
+
     def test_health_verdicts(self):
         for row in self.report["comparisons"]:
             row.update(verdict="elevated", reason="SECRET")

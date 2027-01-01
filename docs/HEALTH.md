@@ -120,6 +120,21 @@ CLI, running tendd, Fleet coverage, dashboard, notifier and the `tend health`
 verdicts. It uses the `tend` on `PATH`. It is read-only: it uses no SSH, starts
 nothing and sends no notification.
 
+The readiness scan also flags at least 4,800 confirmed unchanged queue reads
+in a day (200 per hour on average). The shorter check in
+`scripts/reliability-evidence.py` flags at least 600 in **each** of two adjacent
+hours. Both require full ledger coverage and confirmed unchanged responses for
+at least 99% of all queue calls in each window. Boundary calls are subtracted
+from the volume threshold. These are investigation thresholds for steady
+polling that can escape the growth comparisons. Several legitimate controllers
+can reach them. Check the readers before changing their polling intervals.
+
+For history reads, `python3 scripts/collaboration-cost-audit.py --hours 24`
+reports successful groups of two or more reads recorded together within one
+second. It excludes groups crossing the start of the window. The byte count
+sums measured IPC responses. A group alone cannot establish whether callers
+or response contents match.
+
 ```sh
 # Once
 python3 scripts/check-tend-readiness.py --expect-host june-mba

@@ -16,6 +16,17 @@ SPEC.loader.exec_module(audit)
 
 
 class CostAuditTests(unittest.TestCase):
+    def test_history_bursts_exclude_failures_long_and_straddling_groups(self):
+        at = audit.timestamp("2027-01-01T10:00:00Z")
+        table = {}
+        for seconds, ok in [(1, True), (2, True), (0, False), (61, True), (-1, True)]:
+            row = {"operation": "decision_history", "ok": ok, "response_bytes": 300,
+                   "first_at": (at - dt.timedelta(seconds=seconds)).isoformat()}
+            audit.add_decision_read(table, row, 3, at - dt.timedelta(minutes=1), at, "unknown")
+        entry = table["decision_history"]
+        self.assertEqual((entry["burst_records"], entry["burst_calls"],
+                          entry["burst_response_bytes"]), (1, 3, 300))
+
     def test_default_path_matches_platform_and_absolute_xdg_override(self):
         for platform, suffix in [("darwin", "Library/Application Support"),
                                  ("linux", ".local/share"), ("win32", "AppData/Roaming")]:
