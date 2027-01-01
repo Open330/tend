@@ -13,9 +13,11 @@ use crate::mux_control::Control;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use tend::ipc::Client;
+use tend::subject_evidence::PaneExit;
 use tend::work::{WorkRecord, WorkStage};
 
 const WORKSPACE_ID_OPTION: &str = "@tend_workspace_id";
@@ -2085,23 +2087,31 @@ pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
 }
 
 /// Panes of `window` whose process exited and that stay only because
-/// `remain-on-exit` keeps them. Only tmux's own `1` counts.
-pub fn exited_panes(window: &str) -> Result<std::collections::HashSet<String>> {
+/// `remain-on-exit` keeps them, and how it ended. Only tmux's own
+/// `1` counts.
+pub fn exited_panes(window: &str) -> Result<HashMap<String, PaneExit>> {
     Ok(parse_exited_panes(&tmux_output_allow_no_server(&[
         "list-panes",
         "-t",
         window,
         "-F",
-        "#{pane_id}\t#{pane_dead}",
+        "#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}",
     ])?))
 }
 
-fn parse_exited_panes(output: &str) -> std::collections::HashSet<String> {
+fn parse_exited_panes(output: &str) -> HashMap<String, PaneExit> {
     output
         .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter(|(_, dead)| tend::tmux::parse_pane_dead(dead) == Some(true))
-        .map(|(pane, _)| pane.to_string())
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let pane = columns.next()?;
+            if tend::tmux::parse_pane_dead(columns.next()?) != Some(true) {
+                return None;
+            }
+            let status = columns.next().unwrap_or_default();
+            let signal = columns.next().unwrap_or_default();
+            Some((pane.to_string(), PaneExit::parse(status, signal)))
+        })
         .collect()
 }
 
@@ -2587,8 +2597,19 @@ mod tests {
 
     #[test]
     fn only_a_pane_tmux_calls_dead_has_exited() {
-        let exited = parse_exited_panes("%1\t1\n%2\t0\n%3\t\n%4\tyes\n%5\n");
-        assert_eq!(exited.into_iter().collect::<Vec<_>>(), ["%1"]);
+        let exited = parse_exited_panes(
+            "%1\t1\t0\t\n%2\t0\t\t\n%3\t\n%4\tyes\n%5\n%6\t1\t3\t\n%7\t1\t\tkill\n%8\t1\t\t\n%9\t1\n",
+        );
+        assert_eq!(
+            exited,
+            HashMap::from([
+                ("%1".to_string(), PaneExit::Status(0)),
+                ("%6".to_string(), PaneExit::Status(3)),
+                ("%7".to_string(), PaneExit::Signal("kill".into())),
+                ("%8".to_string(), PaneExit::Unknown),
+                ("%9".to_string(), PaneExit::Unknown),
+            ])
+        );
     }
 
     #[test]

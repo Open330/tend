@@ -157,6 +157,16 @@ fn pane_scan(
                             endpoint: key.endpoint.clone(),
                             foreground: pane.current_command.clone(),
                             dead: pane.dead,
+                            exit: pane
+                                .socket
+                                .as_ref()
+                                .and_then(|socket| {
+                                    observation
+                                        .exits
+                                        .get(&(socket.clone(), pane.pane_id.clone()))
+                                })
+                                .cloned()
+                                .unwrap_or_default(),
                             window_id: (!pane.window_id.is_empty()).then(|| pane.window_id.clone()),
                             work_id: pane.work_id.clone(),
                             agent_alias: pane.agent_alias.clone(),

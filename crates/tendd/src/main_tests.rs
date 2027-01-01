@@ -245,3 +245,104 @@ async fn only_the_default_daemon_finishes_interrupted_completions() {
     assert!(recover_completions(&runs, &reviews, true).await);
     assert_eq!(alias(runs.list().await), (PipelineAliasStatus::Done, false));
 }
+
+/// An agent that ends its session has not failed for that. A usage error is a
+/// failure, and the end of that session does not hide it. A daemon that starts
+/// over rows that already stopped leaves a stored failure as it is.
+#[tokio::test]
+async fn an_ended_session_is_projected_as_needing_a_look() {
+    use tend::event::{AgentEvent, AgentId, AgentKind};
+    use tend::pipeline_run::{
+        PipelineAliasObservation, PipelineAliasStatus, PipelineRunRegistration,
+    };
+
+    let runs = PipelineRunStore::in_memory();
+    let desired = |alias: &str| tend::pipeline::DesiredAgent {
+        alias: alias.to_string(),
+        program: "claude".to_string(),
+        role: None,
+        task: None,
+        prompt: None,
+        options: Vec::new(),
+        direction: None,
+        after: Vec::new(),
+        purpose: tend::collaboration::LaunchPurpose::Primary,
+    };
+    let observed = |alias: &str, pane: &str, status| PipelineAliasObservation {
+        alias: alias.to_string(),
+        pane: pane.to_string(),
+        status,
+    };
+    runs.register(PipelineRunRegistration {
+        identity: tend::work::WorkIdentity::new("ws", "WORK-1"),
+        pipeline: "pair".to_string(),
+        desired: vec![desired("live"), desired("limit"), desired("old")],
+        cwd: PathBuf::from("/tmp"),
+        window_id: Some("@1".to_string()),
+        observed: vec![
+            observed("live", "%1", PipelineAliasStatus::Running),
+            observed("limit", "%3", PipelineAliasStatus::Running),
+            observed("old", "%2", PipelineAliasStatus::Failed),
+        ],
+        invalidate: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let status = || async {
+        let run = runs.list().await.remove(0);
+        ["live", "limit", "old"].map(|alias| run.aliases[alias].status)
+    };
+
+    let store = tend::Store::shared();
+    let id = |session: &str, pane: &str| AgentId {
+        kind: AgentKind::ClaudeCode,
+        session_id: session.to_string(),
+        pane: Some(pane.to_string()),
+        surface: None,
+        tmux_socket: None,
+        cwd: None,
+    };
+    let at = time::OffsetDateTime::now_utc();
+    for (session, pane) in [("a", "%1"), ("b", "%2"), ("c", "%3")] {
+        store
+            .apply(&AgentEvent::Started {
+                id: id(session, pane),
+                at,
+            })
+            .await;
+    }
+    let ended = |session: &str, pane: &str| AgentEvent::SessionEnded {
+        id: id(session, pane),
+        at,
+    };
+    store.apply(&ended("b", "%2")).await;
+
+    let (shutdown, _) = broadcast::channel(1);
+    let task = spawn_pipeline_state_task(runs.clone(), store.clone(), &shutdown);
+    store.apply(&ended("a", "%1")).await;
+    store
+        .apply(&AgentEvent::RateLimited {
+            id: id("c", "%3"),
+            scope: tend::event::RateLimitScope::FiveHour,
+            source: tend::event::RateLimitSource::StopFailure,
+            resets_at: None,
+            message: None,
+            at,
+        })
+        .await;
+    store.apply(&ended("c", "%3")).await;
+    let expected = [
+        PipelineAliasStatus::Blocked,
+        PipelineAliasStatus::Failed,
+        PipelineAliasStatus::Failed,
+    ];
+    for _ in 0..200 {
+        if status().await == expected {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(status().await, expected);
+    shutdown.send(()).unwrap();
+    task.await.unwrap();
+}

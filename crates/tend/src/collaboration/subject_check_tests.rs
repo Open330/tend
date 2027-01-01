@@ -101,6 +101,7 @@ fn scan(
                     endpoint: Some(p.endpoint.into()),
                     foreground: p.foreground.into(),
                     dead: p.dead,
+                    exit: crate::subject_evidence::PaneExit::Unknown,
                     window_id: None,
                     work_id: None,
                     agent_alias: None,

@@ -4594,7 +4594,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
     use crate::backend::HostKind;
     use crate::pipeline_run::{PipelineAliasObservation, PipelineAliasStatus};
     use crate::subject_evidence::{
-        HostScan, PaneScan, ScannedPane, ServerAnswer, ServerIncarnation,
+        HostScan, PaneExit, PaneScan, ScannedPane, ServerAnswer, ServerIncarnation,
     };
 
     let dir = tempdir().unwrap();
@@ -4638,7 +4638,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
     .unwrap();
 
     let client = Client::new(sock.clone());
-    let scan = |complete: bool, dead: bool| {
+    let scan = |complete: bool, dead: bool, status: i32| {
         let at = time::OffsetDateTime::now_utc();
         PaneScan {
             at,
@@ -4658,6 +4658,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
                     endpoint: Some("default".into()),
                     foreground: "node".into(),
                     dead: Some(dead),
+                    exit: PaneExit::Status(status),
                     window_id: Some("@1".into()),
                     work_id: Some("WORK-1".into()),
                     agent_alias: Some("impl".into()),
@@ -4672,8 +4673,14 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
         }
     };
     let mut seen = Vec::new();
-    for (complete, dead) in [(true, false), (false, true), (true, true), (true, false)] {
-        store.record_pane_scan(scan(complete, dead)).await;
+    for (complete, dead, status) in [
+        (true, false, 0),
+        (false, true, 3),
+        (true, true, 3),
+        (true, true, 0),
+        (true, false, 0),
+    ] {
+        store.record_pane_scan(scan(complete, dead, status)).await;
         let run = client.pipeline_runs().await.unwrap().remove(0);
         seen.push(run.aliases["impl"].status);
         let shown = client.work_record_show(&identity).await.unwrap();
@@ -4685,6 +4692,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
             PipelineAliasStatus::Running,
             PipelineAliasStatus::Running,
             PipelineAliasStatus::Failed,
+            PipelineAliasStatus::Blocked,
             PipelineAliasStatus::Running,
         ]
     );

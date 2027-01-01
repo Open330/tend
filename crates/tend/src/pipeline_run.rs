@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Mutex};
 
 use crate::pipeline::DesiredAgent;
+use crate::subject_evidence::PaneExit;
 use crate::work::WorkIdentity;
 
 pub const PIPELINE_RUN_SCHEMA_VERSION: u8 = 1;
@@ -25,8 +26,12 @@ const CLAIM_LEASE_SECONDS: i64 = 15;
 /// How old a scan may be and still prove a pane exited. Short, because the
 /// pane may have been started again since; room for two 30-second reconcile passes.
 const EXIT_SCAN_FRESH: time::Duration = time::Duration::seconds(90);
-/// Why an alias whose agent stopped is `failed`.
-const AGENT_STOPPED: &str = "agent entered a failed/stopped state";
+/// Why an alias whose agent hit a provider error is `failed`.
+const AGENT_FAILED: &str = "agent entered a failed state";
+/// Nothing said that it failed, and a stop does not prove the task done.
+const AGENT_STOPPED: &str = "the agent stopped before it reported done; check its result";
+/// As [`AGENT_STOPPED`], for a process that exited with 0.
+const AGENT_QUIT: &str = "the agent quit normally without reporting done; check its result";
 /// Why an alias recorded before this host last started is `failed`.
 const HOST_RESTARTED: &str = "the host restarted after this agent was last seen";
 /// How much earlier than the boot a record must be: setting the clock moves
@@ -183,11 +188,13 @@ pub struct QueueLease {
 }
 
 impl PipelineRun {
-    /// Report an alias whose pane cannot be running any more as `failed`, the
-    /// status a stopped agent has, instead of the `running`/`blocked` it was
-    /// last recorded with: the newest scan proves the pane exited, or the
-    /// record is from before this host started (`booted`), which ended every
-    /// multiplexer server, and the scan does not show the pane. For answers
+    /// Report an alias whose pane cannot be running any more by how it ended,
+    /// instead of the `running`/`blocked` it was last recorded with. When the
+    /// newest scan proves the pane exited, that is `failed` for a non-zero
+    /// status or a signal, and `blocked` (a person has to look) for a normal
+    /// exit or one the multiplexer does not explain. It is `failed` too when
+    /// the record is from before this host started (`booted`), which ended
+    /// every multiplexer server, and the scan does not show the pane. For answers
     /// only: the record is not changed, so a pane that runs again, or a scan
     /// that proves nothing, leaves what was recorded.
     pub(crate) fn report_exited_panes(
@@ -212,20 +219,32 @@ impl PipelineRun {
             let Some(pane) = state.pane.as_deref() else {
                 continue;
             };
-            let error = if self.window_id.as_deref().is_some_and(|window| {
+            let exited = self.window_id.as_deref().and_then(|window| {
                 scan.pane_exited(pane, window, work, &state.alias, state.updated_at)
-            }) {
-                AGENT_STOPPED
+            });
+            let (status, error) = if let Some(exit) = exited {
+                match exit {
+                    PaneExit::Unknown => (PipelineAliasStatus::Blocked, AGENT_STOPPED.to_string()),
+                    PaneExit::Status(0) => (PipelineAliasStatus::Blocked, AGENT_QUIT.to_string()),
+                    PaneExit::Status(code) => (
+                        PipelineAliasStatus::Failed,
+                        format!("the agent exited with status {code}"),
+                    ),
+                    PaneExit::Signal(signal) => (
+                        PipelineAliasStatus::Failed,
+                        format!("the agent was ended by signal {signal}"),
+                    ),
+                }
             } else if booted.is_some_and(|booted| {
                 state.updated_at < booted - BOOT_CLOCK_SLACK
                     && scan.pane_ended_by_boot(pane, work, booted)
             }) {
-                HOST_RESTARTED
+                (PipelineAliasStatus::Failed, HOST_RESTARTED.to_string())
             } else {
                 continue;
             };
-            state.status = PipelineAliasStatus::Failed;
-            state.error = Some(error.to_string());
+            state.status = status;
+            state.error = Some(error);
         }
     }
 
@@ -877,6 +896,25 @@ impl PipelineRunStore {
             let Some(state) = run.aliases.get_mut(&observation.alias) else {
                 continue;
             };
+            // An agent found in its pane as it was left keeps its reason, and a
+            // failed one found stopped is still failed; had it gone on since,
+            // `observe_pane` would have said so.
+            let left = previous
+                .as_ref()
+                .and_then(|run| run.aliases.get(&observation.alias));
+            let as_left = left.filter(|left| {
+                left.pane.as_deref() == Some(observation.pane.as_str())
+                    && matches!(
+                        (left.status, observation.status),
+                        (
+                            PipelineAliasStatus::Failed,
+                            PipelineAliasStatus::Failed | PipelineAliasStatus::Blocked
+                        ) | (PipelineAliasStatus::Blocked, PipelineAliasStatus::Blocked)
+                    )
+            });
+            let (status, error) = as_left.map_or((observation.status, None), |left| {
+                (left.status, left.error.clone())
+            });
             state.pane = Some(observation.pane);
             // Done is explicit and generation-bound. Pane observation must
             // never demote it; invalidation above is the only reset path.
@@ -889,13 +927,14 @@ impl PipelineRunStore {
                         observation.status,
                         PipelineAliasStatus::Blocked | PipelineAliasStatus::Failed
                     ) {
-                        state.status = observation.status;
+                        state.status = status;
+                        state.error = error;
                     }
                 } else {
-                    state.status = observation.status;
+                    state.status = status;
+                    state.error = error;
                     state.generation = run.generation;
                     state.reconcile_pending = false;
-                    state.error = None;
                     state.claim_started_at = None;
                 }
                 state.updated_at = now;
@@ -1243,6 +1282,28 @@ impl PipelineRunStore {
                 "pane observation accepts running, blocked, or failed".to_string(),
             ));
         }
+        let error = (status == PipelineAliasStatus::Failed).then_some(AGENT_FAILED);
+        self.project_pane(pane, status, error).await
+    }
+
+    /// As [`Self::observe_pane`], for an agent that is no longer there: it
+    /// ended its session, or its process or pane is gone. That alone proves
+    /// neither success nor failure, so the alias is `blocked` and says why. One
+    /// already `failed` stays so: stopping does not undo a failure.
+    pub async fn observe_stopped(
+        &self,
+        pane: &str,
+    ) -> Result<Option<PipelineRun>, PipelineRunError> {
+        self.project_pane(pane, PipelineAliasStatus::Blocked, Some(AGENT_STOPPED))
+            .await
+    }
+
+    async fn project_pane(
+        &self,
+        pane: &str,
+        status: PipelineAliasStatus,
+        error: Option<&str>,
+    ) -> Result<Option<PipelineRun>, PipelineRunError> {
         let mut inner = self.inner.lock().await;
         let Some(identity) = inner
             .runs
@@ -1264,7 +1325,9 @@ impl PipelineRunStore {
             .values_mut()
             .find(|state| state.pane.as_deref() == Some(pane))
             .expect("pane found");
-        if state.status == PipelineAliasStatus::Done {
+        if state.status == PipelineAliasStatus::Done
+            || (state.status == PipelineAliasStatus::Failed && error == Some(AGENT_STOPPED))
+        {
             return Ok(Some(run));
         }
         if state.reconcile_pending && state.claim_started_at.is_none() {
@@ -1274,12 +1337,14 @@ impl PipelineRunStore {
                 PipelineAliasStatus::Failed => PipelineAliasStatus::Failed,
                 PipelineAliasStatus::Pending | PipelineAliasStatus::Done => unreachable!(),
             };
-            if state.status == next {
+            if state.status == next
+                && (next != PipelineAliasStatus::Blocked || state.error.as_deref() == error)
+            {
                 return Ok(Some(run));
             }
             let now = OffsetDateTime::now_utc();
             state.status = next;
-            state.error = (next == PipelineAliasStatus::Failed).then(|| AGENT_STOPPED.to_string());
+            state.error = error.map(str::to_string);
             state.updated_at = now;
             run.updated_at = now;
             persist_run(&mut inner, run.clone(), Some(previous)).await?;
@@ -1287,7 +1352,11 @@ impl PipelineRunStore {
             return Ok(Some(run));
         }
         let materialized_claim = state.claim_started_at.is_some();
-        if state.status == status && !materialized_claim {
+        // A blocked alias also says why: waiting for an answer, or stopped.
+        // What a stored failure says is left alone.
+        let same = state.status == status
+            && (status != PipelineAliasStatus::Blocked || state.error.as_deref() == error);
+        if same && !materialized_claim {
             return Ok(Some(run));
         }
         let now = OffsetDateTime::now_utc();
@@ -1298,7 +1367,7 @@ impl PipelineRunStore {
                 PipelineAliasStatus::Blocked | PipelineAliasStatus::Failed
             );
         state.claim_started_at = None;
-        state.error = (status == PipelineAliasStatus::Failed).then(|| AGENT_STOPPED.to_string());
+        state.error = error.map(str::to_string);
         state.updated_at = now;
         run.updated_at = now;
         persist_run(&mut inner, run.clone(), Some(previous)).await?;
@@ -1961,6 +2030,77 @@ mod tests {
         assert_eq!(stopped.aliases["impl"].status, PipelineAliasStatus::Done);
     }
 
+    /// An agent that stops has not failed for that: it is `blocked` with the
+    /// reason, unless it had failed already, and `running` again once it is.
+    #[tokio::test]
+    async fn a_stop_is_not_a_failure_and_does_not_undo_one() {
+        let store = PipelineRunStore::in_memory();
+        let observed = |status| {
+            let mut registration = registration(Vec::new());
+            registration.desired = vec![agent("impl", &[])];
+            registration.observed = vec![PipelineAliasObservation {
+                alias: "impl".to_string(),
+                pane: "%1".to_string(),
+                status,
+            }];
+            registration
+        };
+        store
+            .register(observed(PipelineAliasStatus::Running))
+            .await
+            .unwrap();
+        let of = |run: Option<PipelineRun>| {
+            let state = run.unwrap().aliases.remove("impl").unwrap();
+            (state.status, state.error)
+        };
+        let blocked = (PipelineAliasStatus::Blocked, None);
+        let stopped = (
+            PipelineAliasStatus::Blocked,
+            Some(AGENT_STOPPED.to_string()),
+        );
+        let failed = (PipelineAliasStatus::Failed, Some(AGENT_FAILED.to_string()));
+
+        assert_eq!(of(store.observe_stopped("%1").await.unwrap()), stopped);
+        let again = store.register(observed(PipelineAliasStatus::Blocked));
+        assert_eq!(of(Some(again.await.unwrap())), stopped);
+        let running = store.observe_pane("%1", PipelineAliasStatus::Running);
+        assert_eq!(
+            of(running.await.unwrap()),
+            (PipelineAliasStatus::Running, None)
+        );
+        // Waiting, then gone, then waiting again: the reason follows.
+        let waiting = || store.observe_pane("%1", PipelineAliasStatus::Blocked);
+        assert_eq!(of(waiting().await.unwrap()), blocked);
+        assert_eq!(of(store.observe_stopped("%1").await.unwrap()), stopped);
+        assert_eq!(of(waiting().await.unwrap()), blocked);
+
+        let error = store.observe_pane("%1", PipelineAliasStatus::Failed);
+        assert_eq!(of(error.await.unwrap()), failed);
+        assert_eq!(of(store.observe_stopped("%1").await.unwrap()), failed);
+        // `tend work up` finds the same pane, its agent stopped or failed.
+        for status in [PipelineAliasStatus::Blocked, PipelineAliasStatus::Failed] {
+            let again = store.register(observed(status));
+            assert_eq!(of(Some(again.await.unwrap())), failed);
+            // With a new prompt, which a stopped agent does not get.
+            let mut steered = observed(status);
+            steered.invalidate = vec!["impl".to_string()];
+            assert_eq!(of(Some(store.register(steered).await.unwrap())), failed);
+        }
+
+        let run = store
+            .register(observed(PipelineAliasStatus::Running))
+            .await
+            .unwrap();
+        store
+            .done(&run.identity, "impl", run.generation)
+            .await
+            .unwrap();
+        assert_eq!(
+            of(store.observe_stopped("%1").await.unwrap()).0,
+            PipelineAliasStatus::Done
+        );
+    }
+
     /// Only the recorded pane's own proven exit reads as failed: a failed
     /// scan, another host or socket, a reused number, a passing disconnect
     /// or an older scan leaves what was recorded.
@@ -1999,6 +2139,7 @@ mod tests {
             endpoint: Some(endpoint.into()),
             foreground: "node".into(),
             dead: Some(true),
+            exit: PaneExit::Status(3),
             window_id: run.window_id.clone(),
             work_id: Some(run.identity.work_id.clone()),
             agent_alias: Some("impl".into()),
@@ -2028,6 +2169,39 @@ mod tests {
             PipelineAliasStatus::Failed,
             "the proven exit"
         );
+        // How it ended decides what is said; nothing of it is `done`.
+        for (exit, status, error) in [
+            (
+                PaneExit::Status(0),
+                PipelineAliasStatus::Blocked,
+                AGENT_QUIT,
+            ),
+            (
+                PaneExit::Unknown,
+                PipelineAliasStatus::Blocked,
+                AGENT_STOPPED,
+            ),
+            (
+                PaneExit::Status(3),
+                PipelineAliasStatus::Failed,
+                "the agent exited with status 3",
+            ),
+            (
+                PaneExit::Signal("kill".into()),
+                PipelineAliasStatus::Failed,
+                "the agent was ended by signal kill",
+            ),
+        ] {
+            let mut scan = exited.clone();
+            scan.hosts[0].panes[0].exit = exit;
+            let mut run = run.clone();
+            run.report_exited_panes(&scan, None, at);
+            let state = &run.aliases["impl"];
+            assert_eq!(
+                (state.status, state.error.as_deref()),
+                (status, Some(error))
+            );
+        }
 
         let unproven: [(&str, Change<'_>); 16] = [
             ("incomplete scan", &|s| s.hosts[0].complete = false),
