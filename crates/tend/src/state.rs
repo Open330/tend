@@ -490,32 +490,53 @@ impl Agent {
         }
     }
 
-    /// A prompt that arrived after later events of its own turn. Unless that
-    /// turn is known to have ended, or the session has started again since, it
-    /// is still the newest prompt, so older
-    /// stops are measured against it. Only a state older than the prompt
-    /// gives way to it; anything that happened since stands. Returns whether
-    /// the row went back to work.
+    /// A prompt that arrived after later events of its own turn. Unless the
+    /// session has started again since, it is still the newest prompt, so
+    /// older stops are measured against it. Only a state older than the
+    /// prompt gives way to it; anything that happened since stands, an end of
+    /// its turn included. Returns whether the row went back to work.
     fn begin_turn_late(&mut self, prompt: &str, at: OffsetDateTime) -> bool {
         if self.state == AgentState::Stopped
             || self.last_prompt_at.is_some_and(|last| at <= last)
             || self.last_input_after.is_some_and(|last| at <= last)
-            || self.ended_at().is_some_and(|ended| at <= ended)
         {
             return false;
         }
+        let ended = self.ended_at().is_some_and(|ended| at <= ended);
         self.end_last_input(at);
-        self.awaiting_reply = None;
+        // Its own answer can ask; one from before it is answered.
+        if !ended || self.last_response_at.is_none_or(|last| last < at) {
+            self.awaiting_reply = None;
+        }
         self.last_prompt = Some(prompt.to_owned());
         self.last_prompt_at = Some(at);
         self.last_activity_at = self.last_activity_at.max(at);
-        let resumed = self.state != AgentState::Working
+        let resumed = !ended
+            && self.state != AgentState::Working
             && self.state_source.is_some_and(|source| source.at < at);
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
         }
         resumed
+    }
+
+    /// Who sent the newest prompt, made at `at`. Its turn can have ended
+    /// already: what that asked is a peer's when the prompt was, and the
+    /// person's when it was kept back only because the prompt before was a
+    /// peer's.
+    fn take_prompt_origin(&mut self, origin: PromptOrigin, at: OffsetDateTime) {
+        let peer = |origin| matches!(origin, PromptOrigin::Peer | PromptOrigin::Automation);
+        let kept_back = self.last_prompt_origin.is_some_and(peer);
+        self.last_prompt_origin = Some(origin);
+        if peer(origin) {
+            self.awaiting_reply = None;
+        } else if kept_back && self.state == AgentState::Idle {
+            let answer = self.last_response_at.filter(|last| *last > at);
+            if let (Some(answered), Some(text)) = (answer, self.last_response.as_deref()) {
+                self.awaiting_reply = awaiting_reply_after(self, text, answered);
+            }
+        }
     }
 
     /// When the newest turn the agent itself reported over ended.
@@ -1791,9 +1812,7 @@ fn mutate_for_event(
         }
         AgentEvent::ToolCompleted { tool, .. } => {
             let late = agent.tool_is_late(at);
-            if !late {
-                agent.pending_command = None;
-            }
+            agent.pending_command = None;
             // Tool activity proves the agent isn't waiting on the user
             // any more. Specifically targets these cases:
             //   - Codex grants permission, runs the tool, the
@@ -1873,9 +1892,9 @@ fn mutate_for_event(
             let late = agent.stop_is_late(at);
             // An idle row stays idle, but an older stop must not date it.
             let newest = !agent.ended_after(at);
-            if !late {
-                agent.pending_command = None;
-            }
+            // Also when late: the command could be that turn's own, and an
+            // approval must never match one that is over.
+            agent.pending_command = None;
             // An observer's stop carries none and must not erase the hook's.
             if let Some(input) = last_input {
                 agent.record_last_input(*input);
@@ -3076,15 +3095,12 @@ impl Store {
             // a delivery can only describe the prompt that consumed it.
             let origin = self.take_expected_prompt(agent, &record.prompt, at);
             record.origin = origin;
-            agent.last_prompt_origin = Some(origin);
-            // Its turn can have ended already: what it asked was the peer's.
-            if matches!(origin, PromptOrigin::Peer | PromptOrigin::Automation) {
-                agent.awaiting_reply = None;
-            }
+            agent.take_prompt_origin(origin, at);
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
-            // A late prompt that still began its turn.
+            // A late prompt that is still the newest.
             if agent.last_prompt_at != prev_prompt_at {
-                agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
+                let origin = self.take_expected_prompt(agent, prompt, at);
+                agent.take_prompt_origin(origin, at);
             }
         }
         // Unobserved one-shot CLI executions still carry the hook marker.
@@ -11612,7 +11628,8 @@ mod tests {
             assert_eq!(held.state, AgentState::Working, "{late:?}");
             assert_eq!(held.state_entered_at, at(0));
             assert_eq!(held.last_activity_at, at(21));
-            assert_eq!(held.pending_command.as_deref(), Some("make"));
+            // It could be the old turn's: no approval may match it.
+            assert!(held.pending_command.is_none());
             assert!(held.awaiting_reply().is_none());
             assert_eq!(held.last_response.as_deref(), late, "the text is kept");
 
@@ -11726,8 +11743,11 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, state);
             assert_eq!(row.last_activity_at, at(30));
-            assert_eq!(row.last_prompt_at, Some(at(0)));
-            assert!(!changes.has_changed().unwrap());
+            // A turn that ended is still the newest one; a session that did
+            // takes no prompt.
+            let idle = state == AgentState::Idle;
+            assert_eq!(row.last_prompt_at, Some(at(if idle { 20 } else { 0 })));
+            assert_eq!(changes.has_changed().unwrap(), idle);
         }
     }
 
@@ -11823,7 +11843,7 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, state, "{reached:?}");
             let ended = state == AgentState::Idle;
-            assert_eq!(row.last_prompt_at, Some(at(if ended { 0 } else { 20 })));
+            assert_eq!(row.last_prompt_at, Some(at(20)));
             if ended {
                 assert_eq!(row.recap.as_deref(), Some("recap 30"));
                 assert_eq!(row.ai_title.as_deref(), Some("title 30"));
@@ -12250,6 +12270,63 @@ mod tests {
             assert_eq!(row.state, AgentState::Idle);
             assert_eq!(row.awaiting_reply().is_none(), peer);
         }
+    }
+
+    /// A person's question is theirs again when their prompt, reported after
+    /// the turn ended, shows that the peer before had not asked for it.
+    #[tokio::test]
+    async fn a_late_prompt_of_the_person_gives_its_question_back() {
+        let base = OffsetDateTime::now_utc() + time::Duration::minutes(1);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let tool = |seconds| AgentEvent::ToolStarted {
+            id: id("s"),
+            tool: "Bash".into(),
+            subagent: None,
+            command: None,
+            at: at(seconds),
+        };
+        let stop = |text: &str, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some(text.into()),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        store
+            .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
+            .await
+            .unwrap();
+        for event in [
+            tool(11),
+            prompt("peer", 10),
+            stop("Done.", 15),
+            tool(21),
+            stop("Shall I continue?", 30),
+        ] {
+            store.apply(&event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_none());
+        store.apply(&prompt("mine", 20)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
+        assert_eq!(row.last_prompt.as_deref(), Some("mine"));
+        assert!(row.awaiting_reply().is_some());
     }
 
     /// Hooks out of order around a turn that ended without a response, and
