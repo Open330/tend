@@ -144,48 +144,43 @@ impl Notifier {
 struct Fired {
     state: AgentState,
     at: Instant,
-    /// When the answer came that the row held then.
-    answer: Option<time::OffsetDateTime>,
-    /// Whether the question posted turned out to be for another agent.
-    withdrawn: bool,
+    /// The answer it was for, when its question can turn out to be another
+    /// agent's.
+    unsure: Option<time::OffsetDateTime>,
 }
 
-/// Whether to post `t` at `now`, kept in `last_fired`. A question that was
-/// another agent's after all does not hold back the next one; the same one,
-/// back again, still is a repeat.
+/// Whether to post `t` at `now`, kept in `last_fired`. A question posted
+/// while it was uncertain whose it is does not hold back one that follows a
+/// newer prompt.
 fn should_post(
     last_fired: &mut HashMap<NotifyKey, Fired>,
     key: NotifyKey,
     t: &Transition,
     now: Instant,
 ) -> bool {
-    let answer = t.agent.last_response_at;
     if !should_notify(t) {
-        if t.agent.question_is_agents() {
-            if let Some(fired) = last_fired.get_mut(&key) {
-                fired.withdrawn |= fired.state == AgentState::Idle && fired.answer == answer;
-            }
-        }
         return false;
     }
     let last = last_fired
         .get(&key)
-        .filter(|fired| !fired.withdrawn || fired.answer == answer)
+        .filter(|fired| {
+            fired
+                .unsure
+                .is_none_or(|answer| t.agent.newest_prompt_at() <= Some(answer))
+        })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
-        // Back again, it is the person's.
-        if let Some(fired) = last_fired.get_mut(&key) {
-            fired.withdrawn = false;
-        }
         return false;
     }
+    let unsure = (t.to == AgentState::Idle && t.agent.question_is_unsure())
+        .then_some(t.agent.last_response_at)
+        .flatten();
     last_fired.insert(
         key,
         Fired {
             state: t.to,
             at: now,
-            answer,
-            withdrawn: false,
+            unsure,
         },
     );
     true
@@ -406,10 +401,12 @@ mod tests {
         assert!(!should_notify(&t));
     }
 
-    /// A question posted to the person and then found to be a peer's does not
-    /// hold back their next one. The same one, back again, is posted once.
+    /// A question posted to the person while it can still be a peer's does not
+    /// hold back their next one, however the peer's prompt is reported. The
+    /// same one, back again, is posted once.
     #[tokio::test]
-    async fn a_withdrawn_question_does_not_hold_back_the_next_one() {
+    #[allow(clippy::too_many_lines)]
+    async fn an_unsure_question_does_not_hold_back_the_next_one() {
         use crate::event::{AgentEvent, AgentId};
         let base = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
         let at = |seconds| base + time::Duration::seconds(seconds);
@@ -456,6 +453,34 @@ mod tests {
                 (prompt("peer again", 40), 0),
                 (prompt("next", 60), 0),
                 (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // The next turn's tool first, and the person's prompt in time
+            // for its own turn.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I merge?"), 50), 1),
+                (tool(61), 0),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(Some("Shall I ship?"), 70), 1),
+            ],
+            // The same question told twice, and the next prompt told last.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (stop(None, 30), 0),
+                (prompt("mine", 20), 0),
+                (tool(41), 0),
+                (stop(Some("Shall I merge?"), 50), 1),
+                (stop(Some("Shall I merge?"), 51), 0),
+                (prompt("peer again", 40), 0),
+                (tool(61), 0),
+                (stop(Some("Shall I ship?"), 70), 0),
+                (prompt("next", 60), 1),
             ],
             vec![
                 (tool(21), 0),

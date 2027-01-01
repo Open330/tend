@@ -570,13 +570,20 @@ impl Agent {
                 .is_some_and(|person| at >= person && newest.is_none_or(|last| person > last))
     }
 
-    /// Whether an idle row's latest answer is known to be for an agent or a
-    /// rule, whatever it asks.
-    pub(crate) fn question_is_agents(&self) -> bool {
-        self.state == AgentState::Idle
-            && self
-                .last_response_at
-                .is_some_and(|last| self.answers_agent(last))
+    /// The newest prompt reported, also one whose turn had ended by then.
+    pub(crate) fn newest_prompt_at(&self) -> Option<OffsetDateTime> {
+        let times = self.stop_times.unwrap_or_default();
+        self.last_prompt_at
+            .max(times.person_prompt)
+            .max(times.agent_prompt)
+    }
+
+    /// Whether a question is the person's by a prompt of theirs that was
+    /// reported late: a newer one of an agent can be on its way as well.
+    pub(crate) fn question_is_unsure(&self) -> bool {
+        self.stop_times
+            .and_then(|times| times.person_prompt)
+            .is_some_and(|person| self.newest_prompt_at() == Some(person))
     }
 
     /// The person's prompt at `at` turned out to be the one an idle row
@@ -731,16 +738,17 @@ pub struct StopTimes {
         with = "time::serde::rfc3339::option"
     )]
     pub ai_title: Option<OffsetDateTime>,
-    /// The newest prompt of the person that was reported only after its turn
-    /// had ended, so `last_prompt` can still be an earlier peer's.
+    /// The newest prompt of the person that was reported only after later
+    /// events. When its turn had ended by then, `last_prompt` can still be an
+    /// earlier peer's.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
     pub person_prompt: Option<OffsetDateTime>,
-    /// The same of an agent or a rule: an older prompt of the person no
-    /// longer has the question.
+    /// The newest one of an agent or a rule reported after its turn had
+    /// ended: an older prompt of the person no longer has the question.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -3204,7 +3212,12 @@ impl Store {
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
             if agent.last_prompt_at != prev_prompt_at {
                 // A late prompt that still began its turn.
-                agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
+                let origin = self.take_expected_prompt(agent, prompt, at);
+                agent.last_prompt_origin = Some(origin);
+                if !asked_by_agent(origin) {
+                    let times = agent.stop_times.get_or_insert_default();
+                    times.person_prompt = times.person_prompt.max(Some(at));
+                }
             } else if !duplicate_prompt && agent.follows_held_prompt(at) {
                 // Its turn is over: only whose question that is, now or in an
                 // answer still to come, can change.
