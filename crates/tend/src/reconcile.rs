@@ -157,6 +157,9 @@ fn pane_scan(
                             endpoint: key.endpoint.clone(),
                             foreground: pane.current_command.clone(),
                             dead: pane.dead,
+                            window_id: (!pane.window_id.is_empty()).then(|| pane.window_id.clone()),
+                            work_id: pane.work_id.clone(),
+                            agent_alias: pane.agent_alias.clone(),
                             agent_process: identity.map(|i| i.agent).or_else(|| {
                                 workloads
                                     .get(&pane.pane_id)

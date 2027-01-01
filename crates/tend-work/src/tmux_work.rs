@@ -2084,6 +2084,27 @@ pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
         .collect())
 }
 
+/// Panes of `window` whose process exited and that stay only because
+/// `remain-on-exit` keeps them. Only tmux's own `1` counts.
+pub fn exited_panes(window: &str) -> Result<std::collections::HashSet<String>> {
+    Ok(parse_exited_panes(&tmux_output_allow_no_server(&[
+        "list-panes",
+        "-t",
+        window,
+        "-F",
+        "#{pane_id}\t#{pane_dead}",
+    ])?))
+}
+
+fn parse_exited_panes(output: &str) -> std::collections::HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, dead)| tend::tmux::parse_pane_dead(dead) == Some(true))
+        .map(|(pane, _)| pane.to_string())
+        .collect()
+}
+
 /// The provider runs in `pane`; only its pending mark was not cleared.
 pub fn clear_pending(pane: &str) -> Result<()> {
     validate_pane_id(pane)?;
@@ -2563,6 +2584,12 @@ fn print_result(result: &ManageResult, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pane_tmux_calls_dead_has_exited() {
+        let exited = parse_exited_panes("%1\t1\n%2\t0\n%3\t\n%4\tyes\n%5\n");
+        assert_eq!(exited.into_iter().collect::<Vec<_>>(), ["%1"]);
+    }
 
     #[test]
     fn session_only_mark_diagnostics_preserve_shadowed_and_duplicate_marks() {
