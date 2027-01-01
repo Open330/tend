@@ -486,6 +486,12 @@ impl Agent {
         }
     }
 
+    /// Whether a stop at `at` ended a turn before the current one: hooks can
+    /// arrive out of order, and it says nothing about the newer turn's state.
+    fn stop_is_late(&self, at: OffsetDateTime) -> bool {
+        self.last_prompt_at.is_some_and(|prompt| at < prompt)
+    }
+
     /// Keep `input` unless it is from before the current turn or session, or
     /// older than the request already held: hooks can arrive out of order,
     /// and a transcript can still end in the previous turn.
@@ -1442,9 +1448,9 @@ fn event_touches_activity(agent: &Agent, ev: &AgentEvent) -> bool {
         AgentEvent::Started { .. }
         | AgentEvent::PromptSubmitted { .. }
         | AgentEvent::NotificationFired { .. }
-        | AgentEvent::TurnStopped { .. }
         | AgentEvent::SessionEnded { .. }
         | AgentEvent::RateLimited { .. } => true,
+        AgentEvent::TurnStopped { at, .. } => !agent.stop_is_late(*at),
     }
 }
 
@@ -1678,7 +1684,10 @@ fn mutate_for_event(
             idle_confirmed,
             ..
         } => {
-            agent.pending_command = None;
+            let late = agent.stop_is_late(at);
+            if !late {
+                agent.pending_command = None;
+            }
             // An observer's stop carries none and must not erase the hook's.
             if let Some(input) = last_input {
                 agent.record_last_input(*input);
@@ -1691,8 +1700,15 @@ fn mutate_for_event(
             // answer that no longer asks clears an earlier question. A
             // response-less stop says nothing about the text, so it keeps
             // the current marker (cleared below if the row leaves Idle).
-            if let Some(text) = response {
-                agent.awaiting_reply = awaiting_reply_after(agent, text, at);
+            // A late stop asks nothing any more, and its text gives way to a
+            // newer answer.
+            if let Some(text) = response
+                .as_ref()
+                .filter(|_| !late || agent.last_response_at.is_none_or(|last| at > last))
+            {
+                if !late {
+                    agent.awaiting_reply = awaiting_reply_after(agent, text, at);
+                }
                 agent.last_response = Some(text.clone());
                 agent.last_response_at = Some(at);
             }
@@ -1715,7 +1731,9 @@ fn mutate_for_event(
             // produce. `response.is_none()` doesn't qualify: the
             // adapter may simply have failed to read the transcript,
             // including the case where the turn itself was rate-limited.
-            if response.is_some() || (agent.kind == AgentKind::Codex && *idle_confirmed) {
+            if late {
+                // The newer turn's state, cap and error stand.
+            } else if response.is_some() || (agent.kind == AgentKind::Codex && *idle_confirmed) {
                 if agent.kind == AgentKind::Codex {
                     agent.last_notification = None;
                 }
@@ -2858,6 +2876,7 @@ impl Store {
         if agent.ask_origin.is_some()
             && !self.ask_is_active(agent)
             && matches!(ev, AgentEvent::TurnStopped { .. })
+            && !agent.stop_is_late(at)
         {
             agent.state = AgentState::Stopped;
             agent.state_entered_at = at;
@@ -2885,6 +2904,8 @@ impl Store {
         let visible_change = new_agent
             || metrics_changed
             || touches_activity
+            // It can still bring the last answer or what was left running.
+            || matches!(ev, AgentEvent::TurnStopped { .. })
             || agent.state != prev_state
             || new_question;
         if agent.state != prev_state || new_question {
@@ -11317,6 +11338,96 @@ mod tests {
             })
             .await;
         assert_eq!(row().await.background(), None, "working, not waiting");
+    }
+
+    /// Hooks run on their own, so a turn's stop can land after the next prompt.
+    #[tokio::test]
+    async fn a_late_stop_of_the_previous_turn_leaves_the_new_turn_working() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let stop = |response: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: response.map(Into::into),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: Some(BackgroundWork {
+                shells: 1,
+                ..BackgroundWork::default()
+            }),
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        for late in [Some("Shall I go on?"), None] {
+            let store = Store::shared();
+            let row = || async { store.by_session("s").await.unwrap() };
+            store.apply(&prompt("one", 0)).await;
+            store.apply(&prompt("two", 20)).await;
+            store
+                .apply(&AgentEvent::ToolStarted {
+                    id: id("s"),
+                    tool: "Bash".into(),
+                    subagent: None,
+                    command: Some("make".into()),
+                    at: at(21),
+                })
+                .await;
+
+            let changes = store.subscribe_changes();
+            store.apply(&stop(late, 10)).await;
+            assert!(changes.has_changed().unwrap(), "a kept answer is shown");
+            let held = row().await;
+            assert_eq!(held.state, AgentState::Working, "{late:?}");
+            assert_eq!(held.state_entered_at, at(0));
+            assert_eq!(held.last_activity_at, at(21));
+            assert_eq!(held.pending_command.as_deref(), Some("make"));
+            assert!(held.awaiting_reply().is_none());
+            assert_eq!(held.last_response.as_deref(), late, "the text is kept");
+
+            // Its own stop ends it, with what it left running.
+            store.apply(&stop(Some("Started."), 30)).await;
+            let ended = row().await;
+            assert_eq!(ended.state, AgentState::Idle);
+            assert_eq!(ended.background().unwrap().label(), "1 shell");
+
+            // An older stop after that changes neither the answer nor its time.
+            store.apply(&stop(Some("old"), 11)).await;
+            let after = row().await;
+            assert_eq!(after.last_response.as_deref(), Some("Started."));
+            assert_eq!(after.last_response_at, Some(at(30)));
+            assert_eq!(after.state_entered_at, at(30));
+        }
+
+        // A late stop lifts neither the new turn's permission wait nor its error.
+        for (level, state) in [
+            (NotificationLevel::NeedsInput, AgentState::WaitingInput),
+            (NotificationLevel::Error, AgentState::Error),
+        ] {
+            let store = Store::shared();
+            store.apply(&prompt("two", 20)).await;
+            store
+                .apply(&AgentEvent::NotificationFired {
+                    id: id("s"),
+                    level,
+                    message: "now".into(),
+                    at: at(22),
+                })
+                .await;
+            store.apply(&stop(Some("old"), 10)).await;
+            assert_eq!(store.by_session("s").await.unwrap().state, state);
+        }
+
+        // A stop in the same instant as its prompt is that turn's own.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("done"), 0)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
     }
 
     /// Hooks out of order around a turn that ended without a response, and

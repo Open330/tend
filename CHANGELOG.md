@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.
 
 ### Fixed
+- An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That late report also no longer ends a permission wait or an error of the new turn.
 - Tend for Mac: an agent that just asked is in Home's waiting list at once. For up to about five seconds Home left it out, and showed the task's older panel with Answer in Agent, or "Nothing here yet" when it was the only task, so a click could land on the wrong thing.
 - Tend for Mac: after Claude Code's first-run dialogs (text style, security notes, folder trust) Tend takes you back to the task on Home. It stayed on the agent's tab, because the agent's own session replaced the stand-in row it was listed under while the dialogs were up.
 - A Claude that Tend starts on a Mac with only the app installed reports to Tend. Its hooks are `tend` commands and no `tend` was on its PATH, so every one of them failed: Home did not learn that a permission had been answered, and showed the question as an unnamed wait.
