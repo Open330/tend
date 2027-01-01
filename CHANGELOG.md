@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That late report also no longer ends a permission wait or an error of the new turn.
+- An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That also holds when the prompt itself is reported late. A late report no longer ends a permission wait or an error of the new turn, or puts an older title or recap back.
 
 ## [0.10.100] - 2027-01-02
 

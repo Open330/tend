@@ -486,6 +486,27 @@ impl Agent {
         }
     }
 
+    /// A prompt that arrived after later events of its own turn. It is still
+    /// the newest prompt, so older stops are measured against it. Only an idle
+    /// state older than the prompt gives way to it; anything that happened
+    /// since stands. Returns whether the row went back to work.
+    fn begin_turn_late(&mut self, prompt: &str, at: OffsetDateTime) -> bool {
+        if self.state == AgentState::Stopped || self.last_prompt_at.is_some_and(|last| at <= last) {
+            return false;
+        }
+        self.end_last_input(at);
+        self.last_prompt = Some(prompt.to_owned());
+        self.last_prompt_at = Some(at);
+        self.last_prompt_origin = Some(PromptOrigin::Unknown);
+        let resumed = self.state == AgentState::Idle
+            && self.state_source.is_some_and(|source| source.at < at);
+        if resumed {
+            self.state = AgentState::Working;
+            self.state_entered_at = at;
+        }
+        resumed
+    }
+
     /// Whether a stop at `at` ended a turn before the current one: hooks can
     /// arrive out of order, and it says nothing about the newer turn's state.
     fn stop_is_late(&self, at: OffsetDateTime) -> bool {
@@ -1557,11 +1578,12 @@ fn mutate_for_event(
             // Preserve historical evidence, but a delayed/retried prompt must
             // not undo a later state transition or overwrite a newer prompt.
             if stale_prompt {
+                let resumed = !duplicate_prompt && agent.begin_turn_late(prompt, at);
                 return EventEffect {
                     prompt_record: None,
                     history_entry,
                     touches_activity: false,
-                    asserted: false,
+                    asserted: resumed,
                 };
             }
             asserted = true;
@@ -1685,6 +1707,10 @@ fn mutate_for_event(
             ..
         } => {
             let late = agent.stop_is_late(at);
+            // What it says of the session may be older than what is held.
+            let outdated = late
+                || agent.last_response_at.is_some_and(|last| at < last)
+                || agent.background_at().is_some_and(|last| at < last);
             if !late {
                 agent.pending_command = None;
             }
@@ -1717,10 +1743,16 @@ fn mutate_for_event(
             // only when the user returns after being away, and an old one
             // falls out of the transcript tail window), so a turn that
             // surfaced none must not erase the last good recap.
-            if let Some(text) = recap {
+            if let Some(text) = recap
+                .as_ref()
+                .filter(|_| !outdated || agent.recap.is_none())
+            {
                 agent.recap = Some(text.clone());
             }
-            if let Some(text) = ai_title {
+            if let Some(text) = ai_title
+                .as_ref()
+                .filter(|_| !outdated || agent.ai_title.is_none())
+            {
                 agent.ai_title = Some(text.clone());
             }
             // A successful turn (response captured) is empirical proof
@@ -2844,6 +2876,7 @@ impl Store {
         let metrics_changed = heartbeat_changes_metrics(agent, ev);
         let prev_state = agent.state;
         let prev_question = agent.awaiting_reply().map(|marker| marker.question.clone());
+        let prev_prompt_at = agent.last_prompt_at;
         let duplicate_prompt = if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
             !self.history.claim_live_prompt(&id.session_id, at, prompt)
         } else {
@@ -2906,6 +2939,7 @@ impl Store {
             || touches_activity
             // It can still bring the last answer or what was left running.
             || matches!(ev, AgentEvent::TurnStopped { .. })
+            || agent.last_prompt_at != prev_prompt_at
             || agent.state != prev_state
             || new_question;
         if agent.state != prev_state || new_question {
@@ -11428,6 +11462,124 @@ mod tests {
         store.apply(&stop(Some("done"), 0)).await;
         let row = store.by_session("s").await.unwrap();
         assert_eq!(row.state, AgentState::Idle);
+    }
+
+    /// The new turn's own prompt can be the late one: after its first tool,
+    /// and before or after the old turn's late stop.
+    #[tokio::test]
+    async fn a_late_prompt_still_begins_its_turn() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let stop = |text: &str, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some(text.into()),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let tool = AgentEvent::ToolStarted {
+            id: id("s"),
+            tool: "Bash".into(),
+            subagent: None,
+            command: Some("make".into()),
+            at: at(21),
+        };
+        let (old, new) = (stop("old", 10), prompt("two", 20));
+        for order in [[&tool, &new, &old], [&tool, &old, &new]] {
+            let store = Store::shared();
+            let row = || async { store.by_session("s").await.unwrap() };
+            store.apply(&prompt("one", 0)).await;
+            for event in order {
+                store.apply(event).await;
+            }
+            let held = row().await;
+            assert_eq!(held.state, AgentState::Working);
+            assert_eq!(held.last_prompt.as_deref(), Some("two"));
+            assert!(held.awaiting_reply().is_none());
+
+            store.apply(&stop("new", 30)).await;
+            assert_eq!(row().await.state, AgentState::Idle);
+            // Neither a replay of the prompt nor the old stop changes that.
+            store.apply(&new).await;
+            store.apply(&old).await;
+            let ended = row().await;
+            assert_eq!(ended.state, AgentState::Idle);
+            assert_eq!(ended.last_response.as_deref(), Some("new"));
+        }
+
+        // A prompt later than its own turn's stop, or the session's end, does
+        // not put the agent back to work.
+        let ended = AgentEvent::SessionEnded {
+            id: id("s"),
+            at: at(30),
+        };
+        for (end, state) in [
+            (stop("new", 30), AgentState::Idle),
+            (ended, AgentState::Stopped),
+        ] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store.apply(&end).await;
+            let changes = store.subscribe_changes();
+            store.apply(&new).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, state);
+            assert_eq!(row.last_activity_at, at(30));
+            let begun = state == AgentState::Idle;
+            assert_eq!(row.last_prompt_at, Some(at(if begun { 20 } else { 0 })));
+            assert_eq!(changes.has_changed().unwrap(), begun);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_stop_does_not_bring_an_older_recap_or_title_back() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let stop = |text: &str, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some(text.into()),
+            recap: Some(format!("{text} recap")),
+            ai_title: Some(format!("{text} title")),
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let store = Store::shared();
+        let held = || async {
+            let row = store.by_session("s").await.unwrap();
+            (row.recap.unwrap(), row.ai_title.unwrap())
+        };
+        let of = |text: &str| (format!("{text} recap"), format!("{text} title"));
+        store.apply(&prompt("two", 20)).await;
+        // Nothing newer is known yet, so the late one is better than nothing.
+        store.apply(&stop("first", 10)).await;
+        assert_eq!(held().await, of("first"));
+        store.apply(&stop("new", 30)).await;
+        assert_eq!(held().await, of("new"));
+        // From the turn before, and from earlier in the same turn.
+        for late in [10, 25] {
+            store.apply(&stop("old", late)).await;
+            assert_eq!(held().await, of("new"), "stop at {late}s");
+        }
+        store.apply(&prompt("three", 40)).await;
+        store.apply(&stop("old", 30)).await;
+        assert_eq!(held().await, of("new"));
+        store.apply(&stop("newest", 50)).await;
+        assert_eq!(held().await, of("newest"));
     }
 
     /// Hooks out of order around a turn that ended without a response, and
