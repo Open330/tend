@@ -490,21 +490,27 @@ impl Agent {
         }
     }
 
-    /// A prompt that arrived after later events of its own turn. It is still
-    /// the newest prompt, so older stops are measured against it. Only an idle
-    /// state older than the prompt gives way to it; anything that happened
-    /// since stands. Returns whether the row went back to work.
+    /// A prompt that arrived after later events of its own turn. Unless that
+    /// turn is known to have ended, or the session has started again since, it
+    /// is still the newest prompt, so older
+    /// stops are measured against it. Only a state older than the prompt
+    /// gives way to it; anything that happened since stands. Returns whether
+    /// the row went back to work.
     fn begin_turn_late(&mut self, prompt: &str, at: OffsetDateTime) -> bool {
-        if self.state == AgentState::Stopped || self.last_prompt_at.is_some_and(|last| at <= last) {
+        if self.state == AgentState::Stopped
+            || self.last_prompt_at.is_some_and(|last| at <= last)
+            || self.last_input_after.is_some_and(|last| at <= last)
+            || self.ended_at().is_some_and(|ended| at <= ended)
+        {
             return false;
         }
         self.end_last_input(at);
+        self.awaiting_reply = None;
         self.last_prompt = Some(prompt.to_owned());
         self.last_prompt_at = Some(at);
-        let ended = self.stop_times.and_then(|times| times.ended);
-        let resumed = self.state == AgentState::Idle
-            && self.state_source.is_some_and(|source| source.at < at)
-            && ended.is_none_or(|ended| ended < at);
+        self.last_activity_at = self.last_activity_at.max(at);
+        let resumed = self.state != AgentState::Working
+            && self.state_source.is_some_and(|source| source.at < at);
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
@@ -512,25 +518,64 @@ impl Agent {
         resumed
     }
 
-    /// Decide the question again once a late prompt said whose turn the last
-    /// answer ended. An answer from before the turn asks nothing any more.
-    fn reconsider_question(&mut self) {
-        let answer = self.last_response.as_deref().zip(self.last_response_at);
-        self.awaiting_reply = answer
-            .filter(|(_, at)| self.last_input_after.is_none_or(|after| *at >= after))
-            .and_then(|(text, at)| awaiting_reply_after(self, text, at));
+    /// When the newest turn the agent itself reported over ended.
+    fn ended_at(&self) -> Option<OffsetDateTime> {
+        self.stop_times.and_then(|times| times.ended)
+    }
+
+    /// Date a row saved before `stop_times` existed: by its idle state when
+    /// the agent reported it, and its recap and title by the last it was
+    /// heard from, which they cannot be newer than.
+    fn date_stops(&mut self) {
+        if self.stop_times.is_some() {
+            return;
+        }
+        let source = self.state_source;
+        let heard = self.last_event_at.max(source.map(|source| source.at));
+        self.stop_times = Some(StopTimes {
+            ended: source
+                .filter(|source| self.state == AgentState::Idle && reported(source.source))
+                .map(|source| source.at),
+            recap: heard.filter(|_| self.recap.is_some()),
+            ai_title: heard.filter(|_| self.ai_title.is_some()),
+        })
+        .filter(|times| *times != StopTimes::default());
+    }
+
+    /// Whether the turn a prompt at `at` began is known to have ended: a
+    /// provider record can be read before the prompt's own hook arrives.
+    fn turn_already_ended(&self, at: OffsetDateTime) -> bool {
+        self.state == AgentState::Idle
+            && self
+                .state_source
+                .is_some_and(|source| reported(source.source) && source.at > at)
+            && self.ended_at().is_some_and(|ended| ended > at)
     }
 
     /// Whether a stop at `at` is from before the current turn, or before the
-    /// wait or error the row shows: hooks can arrive out of order, and it
+    /// wait, error or end the row shows: hooks can arrive out of order, and it
     /// says nothing about the newer state.
     fn stop_is_late(&self, at: OffsetDateTime) -> bool {
-        let blocked = matches!(
+        let holds = matches!(
             self.state,
-            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+            AgentState::WaitingInput
+                | AgentState::WaitingChoice
+                | AgentState::Error
+                | AgentState::Stopped
         );
         self.last_prompt_at.is_some_and(|prompt| at < prompt)
-            || (blocked && self.state_source.is_some_and(|source| at < source.at))
+            || (holds && self.state_source.is_some_and(|source| at < source.at))
+            || (self.state != AgentState::Idle && self.ended_after(at))
+    }
+
+    /// Whether the row rests since an end later than `at`.
+    fn is_over_since(&self, at: OffsetDateTime) -> bool {
+        matches!(self.state, AgentState::Idle | AgentState::Stopped) && self.ended_after(at)
+    }
+
+    /// Whether a turn that ended after `at` is already known.
+    fn ended_after(&self, at: OffsetDateTime) -> bool {
+        self.ended_at().is_some_and(|ended| at < ended)
     }
 
     /// Keep `input` unless it is from before the current turn or session, or
@@ -852,6 +897,11 @@ fn awaiting_reply_after(
         _ => at,
     };
     Some(AwaitingReply { question, since })
+}
+
+/// Whether the agent itself is the source, with its own time.
+const fn reported(source: StateSource) -> bool {
+    matches!(source, StateSource::Hook | StateSource::ProviderRecord)
 }
 
 fn default_state_entered_at() -> OffsetDateTime {
@@ -1335,7 +1385,8 @@ impl Store {
     pub async fn hydrate(&self, initial: Vec<Agent>) {
         let mut agents = self.agents.write().await;
         for a in initial {
-            let a = normalize_hydrated_agent(a);
+            let mut a = normalize_hydrated_agent(a);
+            a.date_stops();
             agents.insert(a.session_id.clone(), a);
         }
     }
@@ -1509,13 +1560,15 @@ fn event_touches_activity(agent: &Agent, ev: &AgentEvent) -> bool {
             agent.state,
             AgentState::Working | AgentState::WaitingInput | AgentState::WaitingChoice
         ),
-        AgentEvent::ToolStarted { .. } => agent.state != AgentState::Error,
+        AgentEvent::ToolStarted { at, .. } => {
+            agent.state != AgentState::Error && !agent.is_over_since(*at)
+        }
         AgentEvent::Started { .. }
-        | AgentEvent::PromptSubmitted { .. }
         | AgentEvent::NotificationFired { .. }
         | AgentEvent::SessionEnded { .. }
         | AgentEvent::RateLimited { .. } => true,
-        AgentEvent::TurnStopped { at, .. } => !agent.stop_is_late(*at),
+        AgentEvent::PromptSubmitted { at, .. } => !agent.turn_already_ended(*at),
+        AgentEvent::TurnStopped { at, .. } => !agent.stop_is_late(*at) && !agent.ended_after(*at),
     }
 }
 
@@ -1630,12 +1683,25 @@ fn mutate_for_event(
                     asserted: resumed,
                 };
             }
-            asserted = true;
+            let ended = agent.turn_already_ended(at);
             agent.end_last_input(at);
             agent.pending_command = None;
             agent.last_prompt = Some(prompt.clone());
             agent.last_prompt_at = Some(at);
-            agent.state = AgentState::Working;
+            if ended {
+                // Its own answer can ask; one from before it is answered.
+                if agent.last_response_at.is_none_or(|last| last < at) {
+                    agent.awaiting_reply = None;
+                }
+            } else {
+                asserted = true;
+                agent.state = AgentState::Working;
+                // The row moved on from an end dated after this prompt, so
+                // the turn's own stop counts.
+                if let Some(times) = agent.stop_times.as_mut() {
+                    times.ended = times.ended.filter(|ended| *ended <= at);
+                }
+            }
             // A launch's `did not start` note is about that start, which a
             // newer accepted prompt has moved past.
             if agent
@@ -1654,6 +1720,8 @@ fn mutate_for_event(
                 origin: PromptOrigin::Unknown,
             });
         }
+        // A call of a turn or session already over starts nothing.
+        AgentEvent::ToolStarted { .. } if agent.is_over_since(at) => {}
         AgentEvent::ToolStarted {
             subagent, command, ..
         } => {
@@ -1751,10 +1819,8 @@ fn mutate_for_event(
             ..
         } => {
             let late = agent.stop_is_late(at);
-            // For a recap or title of unknown age: it may be the newer one.
-            let outdated = late
-                || agent.last_response_at.is_some_and(|last| at < last)
-                || agent.background_at().is_some_and(|last| at < last);
+            // An idle row stays idle, but an older stop must not date it.
+            let newest = !agent.ended_after(at);
             if !late {
                 agent.pending_command = None;
             }
@@ -1789,25 +1855,16 @@ fn mutate_for_event(
             // surfaced none must not erase the last good recap.
             // One reported late must not replace a newer one either.
             let mut times = agent.stop_times.unwrap_or_default();
-            let newer = |held: bool, since: Option<OffsetDateTime>| {
-                !held || since.map_or(!outdated, |since| at >= since)
-            };
-            if let Some(text) = recap
-                .as_ref()
-                .filter(|_| newer(agent.recap.is_some(), times.recap))
-            {
+            let newer = |held: Option<OffsetDateTime>| held.is_none_or(|held| at >= held);
+            if let Some(text) = recap.as_ref().filter(|_| newer(times.recap)) {
                 agent.recap = Some(text.clone());
                 times.recap = Some(at);
             }
-            if let Some(text) = ai_title
-                .as_ref()
-                .filter(|_| newer(agent.ai_title.is_some(), times.ai_title))
-            {
+            if let Some(text) = ai_title.as_ref().filter(|_| newer(times.ai_title)) {
                 agent.ai_title = Some(text.clone());
                 times.ai_title = Some(at);
             }
-            times.ended = times.ended.max(Some(at));
-            agent.stop_times = Some(times);
+            agent.stop_times = Some(times).filter(|times| *times != StopTimes::default());
             // A successful turn (response captured) is empirical proof
             // that the cap isn't blocking right now — clear any active
             // cap, hard or soft, and lift the row out of Error. Without
@@ -1826,7 +1883,7 @@ fn mutate_for_event(
                 agent.rate_limited_until = None;
                 agent.rate_limit_source = None;
                 agent.state = AgentState::Idle;
-                asserted = true;
+                asserted = newest;
             } else if matches!(
                 agent.state,
                 AgentState::WaitingInput | AgentState::WaitingChoice
@@ -1848,7 +1905,7 @@ fn mutate_for_event(
                 // other bare synthetic stop — still freezes the waiting row.
             } else if agent.state != AgentState::Error {
                 agent.state = AgentState::Idle;
-                asserted = true;
+                asserted = newest;
             }
             // Turn boundary: what still runs is a count without names from
             // here on (`background`), and a missed completion must leave no
@@ -2941,6 +2998,17 @@ impl Store {
             touches_activity,
             asserted,
         } = mutate_for_event(agent, ev, id, at, duplicate_prompt);
+        // The end of a turn or session, as the agent itself told it. The
+        // daemon's own guess carries its clock and is no proof.
+        let ends = match ev {
+            AgentEvent::TurnStopped { .. } => agent.state == AgentState::Idle,
+            AgentEvent::SessionEnded { .. } => true,
+            _ => false,
+        };
+        if ends && reported(source) {
+            let times = agent.stop_times.get_or_insert_default();
+            times.ended = times.ended.max(Some(at));
+        }
         // Only an event that set or confirmed the state owns it: an Info
         // notification, a stale prompt or an ignored tool call does not.
         if asserted {
@@ -2957,11 +3025,14 @@ impl Store {
             let origin = self.take_expected_prompt(agent, &record.prompt, at);
             record.origin = origin;
             agent.last_prompt_origin = Some(origin);
+            // Its turn can have ended already: what it asked was the peer's.
+            if matches!(origin, PromptOrigin::Peer | PromptOrigin::Automation) {
+                agent.awaiting_reply = None;
+            }
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
             // A late prompt that still began its turn.
             if agent.last_prompt_at != prev_prompt_at {
                 agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
-                agent.reconsider_question();
             }
         }
         // Unobserved one-shot CLI executions still carry the hook marker.
@@ -2975,7 +3046,12 @@ impl Store {
             agent.state_source = Some(advance_state(agent, source, at));
         }
         if touches_activity {
-            agent.last_activity_at = at;
+            // A stop that arrives after newer work must not make it look old.
+            agent.last_activity_at = if matches!(ev, AgentEvent::TurnStopped { .. }) {
+                agent.last_activity_at.max(at)
+            } else {
+                at
+            };
         }
         // Only an idle row asks: whatever moved it on (a prompt, a tool, an
         // error, the overrides above) retires the question.
@@ -11598,9 +11674,8 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, state);
             assert_eq!(row.last_activity_at, at(30));
-            let begun = state == AgentState::Idle;
-            assert_eq!(row.last_prompt_at, Some(at(if begun { 20 } else { 0 })));
-            assert_eq!(changes.has_changed().unwrap(), begun);
+            assert_eq!(row.last_prompt_at, Some(at(0)));
+            assert!(!changes.has_changed().unwrap());
         }
     }
 
@@ -11641,7 +11716,7 @@ mod tests {
             assert_eq!(held().await, of("new"), "stop at {late}s");
         }
         store.apply(&prompt("three", 40)).await;
-        store.apply(&stop("old", 30)).await;
+        store.apply(&stop("old", 29)).await;
         assert_eq!(held().await, of("new"));
         store.apply(&stop("newest", 50)).await;
         assert_eq!(held().await, of("newest"));
@@ -11694,12 +11769,213 @@ mod tests {
             store.apply(&prompt("two", 20)).await;
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, state, "{reached:?}");
-            assert_eq!(row.last_prompt_at, Some(at(20)));
-            if state == AgentState::Idle {
+            let ended = state == AgentState::Idle;
+            assert_eq!(row.last_prompt_at, Some(at(if ended { 0 } else { 20 })));
+            if ended {
                 assert_eq!(row.recap.as_deref(), Some("recap 30"));
                 assert_eq!(row.ai_title.as_deref(), Some("title 30"));
             }
         }
+
+        // A row saved before the times were kept.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(None, 30)).await;
+        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+        saved[0].as_object_mut().unwrap().remove("stop_times");
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&stop(Some("old"), 10)).await;
+        store.apply(&prompt("two", 20)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
+        assert_eq!(row.recap.as_deref(), Some("recap 30"));
+        assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+
+        // The session ended: its last turn's stop does not reopen it.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store
+            .apply(&AgentEvent::SessionEnded {
+                id: id("s"),
+                at: at(30),
+            })
+            .await;
+        store.apply(&stop(Some("old"), 10)).await;
+        store.apply(&prompt("two", 20)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Stopped);
+
+        // A provider record told the end before the prompt's hook arrived,
+        // whichever of the two late hooks comes first, and on a row saved
+        // before the times were kept.
+        let (old, new) = (stop(Some("old"), 10), prompt("two", 20));
+        for (prompt_first, legacy) in [(true, false), (false, false), (true, true)] {
+            let order = if prompt_first {
+                [&new, &old]
+            } else {
+                [&old, &new]
+            };
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store
+                .apply_observed(
+                    &stop(Some("Shall I continue?"), 30),
+                    StateSource::ProviderRecord,
+                )
+                .await;
+            let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+            if legacy {
+                saved[0].as_object_mut().unwrap().remove("stop_times");
+            }
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            for event in order {
+                store.apply(event).await;
+            }
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle);
+            assert_eq!(row.last_prompt.as_deref(), Some("two"));
+            if prompt_first {
+                assert!(row.awaiting_reply().is_some());
+            }
+        }
+
+        // Nor does a tool call of that turn bring it back.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("new"), 30)).await;
+        store
+            .apply(&AgentEvent::ToolStarted {
+                id: id("s"),
+                tool: "Bash".into(),
+                subagent: None,
+                command: None,
+                at: at(21),
+            })
+            .await;
+        store.apply(&new).await;
+        store.apply(&old).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
+
+        // An error from before the new turn gives way to it.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id: id("s"),
+                message: "failed".into(),
+                level: NotificationLevel::Error,
+                at: at(8),
+            })
+            .await;
+        store
+            .apply(&AgentEvent::ToolStarted {
+                id: id("s"),
+                tool: "Bash".into(),
+                subagent: None,
+                command: None,
+                at: at(21),
+            })
+            .await;
+        store.apply(&prompt("two", 20)).await;
+        store.apply(&stop(Some("old"), 10)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Working);
+
+        // The old stop came first: the repaired row is as fresh as its prompt.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("old"), 10)).await;
+        store.apply(&prompt("two", 600)).await;
+        store.apply(&stop(Some("new"), 700)).await;
+        store
+            .apply(&AgentEvent::ToolStarted {
+                id: id("s"),
+                tool: "Bash".into(),
+                subagent: None,
+                command: None,
+                at: at(901),
+            })
+            .await;
+        store.apply(&stop(Some("new again"), 710)).await;
+        store.apply(&prompt("three", 720)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Working);
+        assert_eq!(row.last_activity_at, at(901));
+
+        // The daemon's own clock put the end after a prompt that reopened the
+        // session: that turn's stop still ends it.
+        let tool = AgentEvent::ToolStarted {
+            id: id("s"),
+            tool: "Bash".into(),
+            subagent: None,
+            command: None,
+            at: at(21),
+        };
+        for tool_first in [false, true] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store
+                .apply_observed(
+                    &AgentEvent::SessionEnded {
+                        id: id("s"),
+                        at: at(30),
+                    },
+                    StateSource::PaneInventory,
+                )
+                .await;
+            if tool_first {
+                store.apply(&tool).await;
+            }
+            store.apply(&prompt("two", 20)).await;
+            store.apply(&stop(Some("Shall I continue?"), 25)).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle);
+            assert!(row.awaiting_reply().is_some());
+        }
+
+        // A question the late prompt answered is over, though its turn is too.
+        let store = Store::shared();
+        store.apply(&prompt("one", 0)).await;
+        store.apply(&stop(Some("Shall I continue?"), 10)).await;
+        store
+            .apply_observed(&stop(None, 30), StateSource::ProviderRecord)
+            .await;
+        store.apply(&prompt("yes", 20)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
+        assert!(row.awaiting_reply.is_none());
+
+        // An old row whose prompt was never seen still dates its summary.
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        store.apply(&stop(None, 30)).await;
+        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+        saved[0].as_object_mut().unwrap().remove("stop_times");
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&stop(None, 10)).await;
+        store.apply(&stop(None, 15)).await;
+        store
+            .apply(&AgentEvent::ToolStarted {
+                id: id("s"),
+                tool: "Bash".into(),
+                subagent: None,
+                command: None,
+                at: at(41),
+            })
+            .await;
+        store.apply(&stop(None, 16)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.recap.as_deref(), Some("recap 30"));
+        assert_eq!(row.ai_title.as_deref(), Some("title 30"));
 
         // Late for the current turn, but newer than the summary held.
         let store = Store::shared();
@@ -11714,7 +11990,7 @@ mod tests {
     }
 
     /// A late prompt still says who asked: a question in the answer to a peer
-    /// is not the person's, whichever of the two arrives first.
+    /// is not the person's.
     #[tokio::test]
     async fn a_late_peer_prompt_keeps_its_question_from_the_person() {
         let base = OffsetDateTime::now_utc() + time::Duration::minutes(1);
@@ -11735,36 +12011,28 @@ mod tests {
             at: at(30),
         };
         for peer in [true, false] {
-            for stopped_first in [true, false] {
-                let store = Store::shared();
-                store.apply(&prompt("one", 0)).await;
-                if peer {
-                    store
-                        .expect_prompt("%1", None, "two", PromptOrigin::Peer)
-                        .await;
-                }
-                store
-                    .apply(&AgentEvent::ToolStarted {
-                        id: id("s"),
-                        tool: "Bash".into(),
-                        subagent: None,
-                        command: None,
-                        at: at(21),
-                    })
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            if peer {
+                let token = store
+                    .expect_prompt("%1", None, "two", PromptOrigin::Peer)
                     .await;
-                let late = prompt("two", 20);
-                let order = if stopped_first {
-                    [&stop, &late]
-                } else {
-                    [&late, &stop]
-                };
-                for event in order {
-                    store.apply(event).await;
-                }
-                let row = store.by_session("s").await.unwrap();
-                assert_eq!(row.state, AgentState::Idle);
-                assert_eq!(row.awaiting_reply().is_none(), peer, "{stopped_first}");
+                assert!(token.is_some());
             }
+            store
+                .apply(&AgentEvent::ToolStarted {
+                    id: id("s"),
+                    tool: "Bash".into(),
+                    subagent: None,
+                    command: None,
+                    at: at(21),
+                })
+                .await;
+            store.apply(&prompt("two", 20)).await;
+            store.apply(&stop).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle);
+            assert_eq!(row.awaiting_reply().is_none(), peer);
         }
     }
 

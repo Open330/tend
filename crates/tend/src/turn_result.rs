@@ -34,7 +34,8 @@ const MAX_SUMMARY_BYTES: usize = 1024;
 
 /// The agent whose turn `transition` ended with a response, when a hook said
 /// so and the response is not a question back to the person (an agent
-/// asking is waiting on an answer, not offering a result to accept).
+/// asking is waiting on an answer, not offering a result to accept), nor an
+/// earlier turn's that a turn without one left in place.
 #[must_use]
 pub fn ended_turn(transition: &Transition) -> Option<&Agent> {
     let agent = transition.agent.as_ref();
@@ -42,9 +43,14 @@ pub fn ended_turn(transition: &Transition) -> Option<&Agent> {
         .state_source
         .as_ref()
         .is_some_and(|source| source.source == StateSource::Hook);
+    let earlier = agent
+        .last_response_at
+        .zip(agent.last_prompt_at)
+        .is_some_and(|(answer, prompt)| answer < prompt);
     (transition.from == AgentState::Working
         && transition.to == AgentState::Idle
         && by_hook
+        && !earlier
         && agent.awaiting_reply().is_none()
         && agent
             .last_response
@@ -382,6 +388,40 @@ mod tests {
             agent.last_response.as_deref(),
             Some("I created greeting.txt.")
         );
+    }
+
+    /// The turn before can report its answer late; the turn that then ends
+    /// without one does not hand it in as its own.
+    #[tokio::test]
+    async fn an_earlier_turns_answer_is_not_this_turns_result() {
+        let store = Store::shared();
+        let mut transitions = store.subscribe();
+        let base = OffsetDateTime::now_utc();
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        for (prompt, seconds) in [("one", 0), ("two", 20)] {
+            store
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: id(),
+                    prompt: prompt.into(),
+                    at: at(seconds),
+                })
+                .await;
+        }
+        for (response, seconds) in [(Some("One is done."), 10), (None, 30)] {
+            store
+                .apply(&AgentEvent::TurnStopped {
+                    id: id(),
+                    response: response.map(Into::into),
+                    recap: None,
+                    ai_title: None,
+                    last_input: None,
+                    background: None,
+                    idle_confirmed: false,
+                    at: at(seconds),
+                })
+                .await;
+        }
+        assert!(ended(&mut transitions).is_none());
     }
 
     #[tokio::test]
