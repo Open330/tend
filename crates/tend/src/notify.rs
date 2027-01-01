@@ -144,7 +144,9 @@ impl Notifier {
 struct Fired {
     state: AgentState,
     at: Instant,
-    unsure: Option<Unsure>,
+    /// The questions posted in the window while it was uncertain whose they
+    /// are, and when; empty when the last one posted is not such a one.
+    unsure: Vec<(Unsure, Instant)>,
 }
 
 /// A posted question that can turn out to be another agent's.
@@ -177,15 +179,29 @@ fn should_post(
     if !should_notify(t) {
         return false;
     }
+    let asked = Unsure::asked_by(&t.agent).filter(|_| t.to == AgentState::Idle);
+    let recent = |at: Instant| now.saturating_duration_since(at) < RENOTIFY_WINDOW;
     let last = last_fired
         .get(&key)
-        .filter(|fired| fired.unsure.is_none() || fired.unsure == Unsure::asked_by(&t.agent))
+        .filter(|fired| {
+            fired.unsure.is_empty()
+                || fired
+                    .unsure
+                    .iter()
+                    .any(|(unsure, at)| asked.as_ref() == Some(unsure) && recent(*at))
+        })
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
         return false;
     }
-    let unsure = Unsure::asked_by(&t.agent)
-        .filter(|_| t.to == AgentState::Idle && t.agent.question_is_unsure());
+    let mut unsure = Vec::new();
+    if let Some(asked) = asked.filter(|_| t.agent.question_is_unsure()) {
+        if let Some(fired) = last_fired.remove(&key) {
+            unsure = fired.unsure;
+            unsure.retain(|(_, at)| recent(*at));
+        }
+        unsure.push((asked, now));
+    }
     last_fired.insert(
         key,
         Fired {
@@ -574,6 +590,17 @@ mod tests {
                 (prompt("next", 60), 0),
                 (stop(None, 65), 0),
                 (stop(Some("Shall I continue?"), 60), 1),
+            ],
+            // Two answers told over and over.
+            vec![
+                (prompt("mine", 0), 0),
+                (tool(21), 0),
+                (prompt("mine too", 20), 0),
+                (stop(Some("Shall I continue?"), 30), 1),
+                (stop(Some("Shall I ship?"), 31), 1),
+                (stop(Some("Shall I continue?"), 30), 0),
+                (stop(Some("Shall I ship?"), 31), 0),
+                (stop(Some("Shall I continue?"), 30), 0),
             ],
             // A prompt in the same tick as its own answer, told twice.
             vec![
