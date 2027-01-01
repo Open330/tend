@@ -536,14 +536,14 @@ impl Agent {
         let person = self.stop_times.and_then(|times| times.person_prompt);
         self.last_prompt_origin.is_some_and(asked_by_agent)
             && !person.is_some_and(|person| {
-                at > person && self.last_prompt_at.is_none_or(|last| person > last)
+                at >= person && self.last_prompt_at.is_none_or(|last| person > last)
             })
     }
 
     /// The person's prompt at `at` turned out to be the one an idle row
     /// answered: give them the question kept back until then.
     fn give_question_back(&mut self, at: OffsetDateTime) {
-        let answered = self.last_response_at.filter(|last| *last > at);
+        let answered = self.last_response_at.filter(|last| *last >= at);
         if let (AgentState::Idle, None, Some(answered), Some(text)) = (
             self.state,
             &self.awaiting_reply,
@@ -1693,24 +1693,34 @@ fn mutate_for_event(
     // A new Codex prompt or tool execution supersedes a prior quota error.
     // Older tend versions inferred that error from utilization alone and then
     // ignored real work indefinitely. Preserve unrelated errors and agents.
-    if !stale_prompt
+    // One from a turn known to be over does not.
+    let newer_work = match ev {
+        AgentEvent::PromptSubmitted { .. } => {
+            let stands = agent.state == AgentState::Error
+                && agent.state_source.is_some_and(|source| source.at > at);
+            !stale_prompt && !(stands && agent.ended_after(at))
+        }
+        AgentEvent::ToolStarted { .. } | AgentEvent::ToolCompleted { success: true, .. } => {
+            !agent.tool_is_late(at)
+        }
+        _ => false,
+    };
+    if newer_work
         && agent.kind == AgentKind::Codex
         && matches!(
             agent.rate_limit_source,
             Some(RateLimitSource::CodexRollout | RateLimitSource::Statusline)
-        )
-        && matches!(
-            ev,
-            AgentEvent::PromptSubmitted { .. }
-                | AgentEvent::ToolStarted { .. }
-                | AgentEvent::ToolCompleted { success: true, .. }
         )
     {
         agent.rate_limit_source = None;
         agent.rate_limit_scope = None;
         agent.rate_limited_until = None;
         if agent.state == AgentState::Error {
-            agent.state = AgentState::Working;
+            agent.state = if agent.ended_after(at) {
+                AgentState::Idle
+            } else {
+                AgentState::Working
+            };
         }
     }
     // A newer rollout record proves Codex resumed despite a missed prompt
@@ -12350,6 +12360,79 @@ mod tests {
         assert!(store.by_session("s").await.unwrap().subagents.is_empty());
     }
 
+    /// A Codex turn that ended at its quota stays so through its own late
+    /// tool call and prompt, whichever way they arrive.
+    #[tokio::test]
+    async fn late_work_does_not_lift_the_quota_a_turn_ended_at() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let codex = || {
+            let mut codex = id("s");
+            codex.kind = AgentKind::Codex;
+            codex
+        };
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: codex(),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let stop = |response: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: codex(),
+            response: response.map(Into::into),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let started = AgentEvent::ToolStarted {
+            id: codex(),
+            tool: "exec_command".into(),
+            subagent: None,
+            command: None,
+            at: at(21),
+        };
+        let completed = AgentEvent::ToolCompleted {
+            id: codex(),
+            tool: "exec_command".into(),
+            success: true,
+            at: at(21),
+        };
+        let capped = AgentEvent::RateLimited {
+            id: codex(),
+            scope: RateLimitScope::FiveHour,
+            source: RateLimitSource::CodexRollout,
+            resets_at: None,
+            message: None,
+            at: at(25),
+        };
+        for source in [StateSource::Hook, StateSource::ProviderRecord] {
+            for tool in [&started, &completed] {
+                let store = Store::shared();
+                store.apply(&prompt("one", 0)).await;
+                for event in [&capped, &stop(None, 30)] {
+                    if source == StateSource::Hook {
+                        store.apply(event).await;
+                    } else {
+                        store.apply_observed(event, source).await;
+                    }
+                }
+                for event in [tool, &prompt("two", 20), &stop(Some("old"), 10)] {
+                    store.apply(event).await;
+                    let row = store.by_session("s").await.unwrap();
+                    assert_eq!(row.state, AgentState::Error, "{source:?} {event:?}");
+                    assert!(row.rate_limit_source.is_some(), "{source:?} {event:?}");
+                }
+                // The next turn lifts it.
+                store.apply(&prompt("three", 40)).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_eq!(row.state, AgentState::Working);
+                assert_eq!(row.rate_limit_source, None);
+            }
+        }
+    }
+
     /// A question after a peer's prompt is the person's once their own prompt,
     /// however late, shows that it was theirs. The peer's own stays the
     /// peer's.
@@ -12427,29 +12510,31 @@ mod tests {
             idle_confirmed: false,
             at: at(30),
         };
-        let store = Store::shared();
-        store
-            .apply(&AgentEvent::Started {
-                id: id("s"),
-                at: at(0),
-            })
-            .await;
-        let token = store
-            .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
-            .await;
-        assert!(token.is_some());
-        for event in [&tool(11), &peer, &done, &tool(21), &bare, &mine] {
-            store.apply(event).await;
+        for answered in [29, 20] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::Started {
+                    id: id("s"),
+                    at: at(0),
+                })
+                .await;
+            let token = store
+                .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
+                .await;
+            assert!(token.is_some());
+            for event in [&tool(11), &peer, &done, &tool(21), &bare, &mine] {
+                store.apply(event).await;
+            }
+            let row = store.by_session("s").await.unwrap();
+            assert!(row.awaiting_reply().is_none());
+            let saved = serde_json::to_value(store.snapshot().await).unwrap();
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            store.apply(&stop("Shall I continue?", answered)).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle);
+            assert!(row.awaiting_reply().is_some());
         }
-        let row = store.by_session("s").await.unwrap();
-        assert!(row.awaiting_reply().is_none());
-        let saved = serde_json::to_value(store.snapshot().await).unwrap();
-        let store = Store::shared();
-        store.hydrate(serde_json::from_value(saved).unwrap()).await;
-        store.apply(&stop("Shall I continue?", 29)).await;
-        let row = store.by_session("s").await.unwrap();
-        assert_eq!(row.state, AgentState::Idle);
-        assert!(row.awaiting_reply().is_some());
 
         // A peer's late prompt told twice is still the peer's.
         let store = Store::shared();
