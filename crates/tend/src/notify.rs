@@ -148,43 +148,26 @@ struct Fired {
 }
 
 /// A posted question that can turn out to be another agent's.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Unsure {
     question: String,
-    /// When it was asked, and the newest prompt known then.
+    /// When the turn that asked it stopped.
     answer: Option<time::OffsetDateTime>,
-    prompt: Option<time::OffsetDateTime>,
 }
 
 impl Unsure {
-    fn of(agent: &Agent) -> Option<Self> {
-        let marker = agent
-            .awaiting_reply()
-            .filter(|_| agent.question_is_unsure())?;
-        Some(Self {
+    /// The question `agent` asks now.
+    fn asked_by(agent: &Agent) -> Option<Self> {
+        agent.awaiting_reply().map(|marker| Self {
             question: marker.question.clone(),
             answer: agent.last_response_at,
-            prompt: agent.newest_prompt_at(),
         })
-    }
-
-    /// Whether `t` asks this again: not with other words, nor in answer to a
-    /// prompt from after it. At the same time as that prompt, it is its answer
-    /// when the agent worked until then.
-    fn repeats(&self, t: &Transition) -> bool {
-        let answer = t.agent.last_response_at;
-        let newest = t.agent.newest_prompt_at();
-        let answers_newest = answer > newest || (answer == newest && t.from == AgentState::Working);
-        let next = newest > self.prompt && newest >= self.answer && answers_newest;
-        !next
-            && t.agent
-                .awaiting_reply()
-                .is_none_or(|marker| marker.question == self.question)
     }
 }
 
 /// Whether to post `t` at `now`, kept in `last_fired`. A question posted
-/// while it was uncertain whose it is holds back only its own repeat.
+/// while it was uncertain whose it is holds back only itself: told with another
+/// time it can be the next one, and one too many is better than one missed.
 fn should_post(
     last_fired: &mut HashMap<NotifyKey, Fired>,
     key: NotifyKey,
@@ -196,12 +179,13 @@ fn should_post(
     }
     let last = last_fired
         .get(&key)
-        .filter(|fired| fired.unsure.as_ref().is_none_or(|unsure| unsure.repeats(t)))
+        .filter(|fired| fired.unsure.is_none() || fired.unsure == Unsure::asked_by(&t.agent))
         .map(|fired| (fired.state, now.saturating_duration_since(fired.at)));
     if !should_fire(last, t.to, RENOTIFY_WINDOW) {
         return false;
     }
-    let unsure = Unsure::of(&t.agent).filter(|_| t.to == AgentState::Idle);
+    let unsure = Unsure::asked_by(&t.agent)
+        .filter(|_| t.to == AgentState::Idle && t.agent.question_is_unsure());
     last_fired.insert(
         key,
         Fired {
@@ -542,7 +526,8 @@ mod tests {
                 (prompt("next", 50), 0),
                 (stop(Some("Shall I ship?"), 70), 1),
             ],
-            // So again, with the first one told a second time.
+            // So again, with the first one told a second time: now it can be
+            // that prompt's.
             vec![
                 (prompt("peer", 10), 0),
                 (stop(Some("Done."), 15), 0),
@@ -553,7 +538,7 @@ mod tests {
                 (prompt("peer again", 40), 0),
                 (tool(52), 0),
                 (stop(None, 55), 0),
-                (prompt("next", 51), 0),
+                (prompt("next", 51), 1),
                 (stop(Some("Shall I ship?"), 70), 1),
             ],
             // The next turn asks with the same words.
@@ -576,6 +561,18 @@ mod tests {
                 (stop(Some("Shall I continue?"), 50), 1),
                 (prompt("peer again", 40), 0),
                 (prompt("next", 60), 0),
+                (stop(Some("Shall I continue?"), 60), 1),
+            ],
+            // The next turn so too, after a bare stop of its own.
+            vec![
+                (prompt("peer", 10), 0),
+                (stop(Some("Done."), 15), 0),
+                (tool(21), 0),
+                (prompt("mine", 20), 0),
+                (stop(Some("Shall I continue?"), 50), 1),
+                (prompt("peer again", 40), 0),
+                (prompt("next", 60), 0),
+                (stop(None, 65), 0),
                 (stop(Some("Shall I continue?"), 60), 1),
             ],
             // A prompt in the same tick as its own answer, told twice.
