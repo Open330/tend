@@ -542,20 +542,24 @@ impl Agent {
         told
     }
 
-    /// Whether the newest prompt known is an agent's or a rule's and one at
-    /// `at` is newer, though its turn is already over.
-    fn follows_agent_prompt(&self, at: OffsetDateTime) -> bool {
+    /// Whether a prompt at `at` is newer than the one the row holds, though
+    /// its turn is already over.
+    fn follows_held_prompt(&self, at: OffsetDateTime) -> bool {
         self.state != AgentState::Stopped
-            && self.last_prompt_origin.is_some_and(asked_by_agent)
+            && self.last_prompt_origin.is_some()
             && self.last_prompt_at.is_none_or(|last| at > last)
             && self.last_input_after.is_none_or(|last| at >= last)
     }
 
-    /// Whether what a response at `at` asks is for an agent or a rule.
+    /// Whether what a response at `at` asks is for an agent or a rule: the
+    /// newest prompt reported so far says. While a newer one may be missing,
+    /// a question after the person's stays theirs: one too many is better
+    /// than one they never see.
     fn answers_agent(&self, at: OffsetDateTime) -> bool {
         let times = self.stop_times.unwrap_or_default();
         let newest = self.last_prompt_at.max(times.agent_prompt);
-        self.last_prompt_origin.is_some_and(asked_by_agent)
+        (times.agent_prompt > self.last_prompt_at
+            || self.last_prompt_origin.is_some_and(asked_by_agent))
             && !times
                 .person_prompt
                 .is_some_and(|person| at >= person && newest.is_none_or(|last| person > last))
@@ -2712,21 +2716,6 @@ impl Store {
             .retain(|entry| entry.token != token);
     }
 
-    /// Whether a prompt an agent or a rule sent before the row's latest
-    /// answer has not been reported yet.
-    fn expects_agent_prompt(&self, agent: &Agent) -> bool {
-        let now = OffsetDateTime::now_utc();
-        self.expected_prompts.lock().unwrap().iter().any(|entry| {
-            entry.until > now
-                && entry.session == agent.session_id
-                && agent.pane.as_deref() == Some(entry.pane.as_str())
-                && asked_by_agent(entry.origin)
-                && agent
-                    .last_response_at
-                    .is_some_and(|last| entry.registered_at <= last)
-        })
-    }
-
     /// The origin of a prompt `agent` just reported at `at`: the oldest live
     /// registration for this session, pane, endpoint and exact text, made no
     /// later than the
@@ -3185,7 +3174,10 @@ impl Store {
             // a delivery can only describe the prompt that consumed it.
             let origin = self.take_expected_prompt(agent, &record.prompt, at);
             record.origin = origin;
-            let kept_back = agent.last_prompt_origin.is_some_and(asked_by_agent);
+            let kept_back = agent.last_prompt_origin.is_some_and(asked_by_agent)
+                || agent
+                    .stop_times
+                    .is_some_and(|times| times.agent_prompt.is_some());
             agent.last_prompt_origin = Some(origin);
             // Its turn can have ended already: what it asked was the peer's,
             // or is the person's after all.
@@ -3198,19 +3190,23 @@ impl Store {
             if agent.last_prompt_at != prev_prompt_at {
                 // A late prompt that still began its turn.
                 agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
-            } else if !duplicate_prompt && agent.follows_agent_prompt(at) {
+            } else if !duplicate_prompt && agent.follows_held_prompt(at) {
                 // Its turn is over: only whose question that is, now or in an
                 // answer still to come, can change.
                 let by_agent = asked_by_agent(self.take_expected_prompt(agent, prompt, at));
+                let answered = agent.last_response_at.unwrap_or(at);
+                let kept_back = agent.answers_agent(answered);
                 let times = agent.stop_times.get_or_insert_default();
                 if by_agent {
                     times.agent_prompt = times.agent_prompt.max(Some(at));
-                    if times.person_prompt <= times.agent_prompt {
+                    if agent.answers_agent(answered) {
                         agent.awaiting_reply = None;
                     }
                 } else {
                     times.person_prompt = times.person_prompt.max(Some(at));
-                    agent.give_question_back(at);
+                    if kept_back {
+                        agent.give_question_back(at);
+                    }
                 }
             }
         }
@@ -3231,18 +3227,6 @@ impl Store {
             } else {
                 at
             };
-        }
-        // A question would become the person's only through a late prompt of
-        // theirs, while an agent's prompt sent before the answer is still
-        // unreported: the answer is most likely to that one.
-        if agent.last_prompt_origin.is_some_and(asked_by_agent)
-            && agent
-                .awaiting_reply
-                .as_ref()
-                .is_some_and(|marker| prev_question.as_ref() != Some(&marker.question))
-            && self.expects_agent_prompt(agent)
-        {
-            agent.awaiting_reply = None;
         }
         // Only an idle row asks: whatever moved it on (a prompt, a tool, an
         // error, the overrides above) retires the question.
@@ -12657,10 +12641,12 @@ mod tests {
         }
 
         // A peer's prompt after the person's, also late, takes the question,
-        // whichever of the two is told first and also across a restart.
+        // also across a restart. Until it is reported the question may be the
+        // person's, so it is shown.
         let (later, asks_later) = (prompt("peer again", 40), stop("Shall I continue?", 50));
         for order in [
             [&silent, &mine, &tool(41), &asks_later, &later],
+            [&mine, &silent, &tool(41), &asks_later, &later],
             [&silent, &mine, &tool(41), &later, &asks_later],
             [&silent, &tool(41), &asks_later, &later, &mine],
         ] {
@@ -12677,15 +12663,21 @@ mod tests {
                     .await;
                 assert!(token.is_some());
             }
+            let (mut person, mut agent) = (false, false);
             for event in [&peer, &done, &tool(21)].into_iter().chain(order) {
                 store.apply(event).await;
-                // Nor is it shown, and notified, until then.
+                person |= std::ptr::eq(event, &raw const mine);
+                agent |= std::ptr::eq(event, &raw const later);
+                let unsure = person && !agent && std::ptr::eq(event, &raw const asks_later);
                 let row = store.by_session("s").await.unwrap();
-                assert!(row.awaiting_reply().is_none(), "{order:?} {event:?}");
+                assert_eq!(
+                    row.awaiting_reply().is_some(),
+                    unsure,
+                    "{order:?} {event:?}"
+                );
             }
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle, "{order:?}");
-            assert!(row.awaiting_reply().is_none(), "{order:?}");
             let saved = serde_json::to_value(store.snapshot().await).unwrap();
             let store = Store::shared();
             store.hydrate(serde_json::from_value(saved).unwrap()).await;
@@ -12693,6 +12685,34 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert!(row.awaiting_reply().is_none(), "{order:?}");
         }
+
+        // A peer's prompt from before the person's, sent but told last, or
+        // never, leaves them the question.
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        for text in ["peer", "peer between"] {
+            let token = store
+                .expect_prompt("%1", None, text, PromptOrigin::Peer)
+                .await;
+            assert!(token.is_some());
+        }
+        let between = prompt("peer between", 16);
+        let answer = stop("Done.", 19);
+        for event in [&tool(11), &peer, &done, &answer, &tool(21), &asks, &mine] {
+            store.apply(event).await;
+        }
+        for event in [&between, &asks] {
+            let row = store.by_session("s").await.unwrap();
+            assert!(row.awaiting_reply().is_some(), "{event:?}");
+            store.apply(event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_some());
 
         // A peer's late prompt told twice is still the peer's.
         let store = Store::shared();
