@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `tend peek` (`prefix + q`) shows the prompts you typed while Claude Code was working and that it has not started on: a count in the pane's title (`⧗3`), the next two under the latest prompt, and all of them in the `|` reader and `--plain`. Claude's own background-task notices are left out, and so are Tend requests, which the links already show. Codex is not covered yet.
 - On Windows, tendd now knows which process is asking, so actions only you may take (declining a question, resolving a permission, writing the work queue, keeping or closing another host's question) work from your desktop and rmux panes. A command under an agent is refused, as is one whose process chain cannot be followed or that came over SSH outside rmux. Collaboration provenance records the caller's pid. `docs/WINDOWS.md` says what this does not stop.
 
 ### Changed

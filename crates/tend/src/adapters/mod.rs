@@ -16,6 +16,7 @@ pub mod antigravity;
 pub mod antigravity_read_only;
 pub mod antigravity_transcript;
 pub mod claude;
+pub mod claude_queue;
 pub mod codex;
 pub mod codex_rollout;
 pub mod copilot;

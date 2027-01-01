@@ -62,6 +62,9 @@ use crate::watch::agent_kind_short;
 mod identity;
 #[cfg(test)]
 mod layout_tests;
+mod queued;
+#[cfg(test)]
+mod queued_tests;
 mod relations;
 
 /// Budget for the one snapshot round-trip. The overlay is a
@@ -155,6 +158,8 @@ pub(crate) struct PeekCell {
     /// hasn't been reaped yet, or a `tend register`ed task). Surfaced as a
     /// `+N` badge rather than silently dropped.
     pub extra: usize,
+    /// Prompts typed while the agent works, waiting for it, oldest first.
+    pub queued: Vec<tend::adapters::claude_queue::QueuedPrompt>,
     /// When the human last sent this agent a prompt, from the daemon's
     /// prompt history. `None` when history holds nothing for this
     /// agent's session — a fresh session, or history switched off — in
@@ -168,7 +173,26 @@ pub(crate) struct PeekCell {
     pub capture: Vec<String>,
 }
 
-pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
+/// What is read again on every refresh: the daemon's rows and the agents'
+/// own prompt queues.
+struct Live<'a> {
+    client: &'a Client,
+    queues: queued::Queues,
+}
+
+impl Live<'_> {
+    async fn attach(&mut self, cells: &mut [PeekCell]) {
+        attach_prompt_times(self.client, cells).await;
+        attach_collaboration(self.client, cells).await;
+        self.queues.attach(cells);
+    }
+}
+
+pub(crate) async fn run(
+    client: &Client,
+    args: Args,
+    accounts: &tend::accounts::AccountsConfig,
+) -> Result<()> {
     // Pin the window before anything else: every later query is scoped to
     // it, so a keystroke in another terminal can't reroute the overlay
     // onto a different session mid-read.
@@ -198,8 +222,11 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
         &agents,
         tend::backend::rmux::endpoint_from_env().as_deref(),
     );
-    attach_prompt_times(client, &mut cells).await;
-    attach_collaboration(client, &mut cells).await;
+    let mut live = Live {
+        client,
+        queues: queued::Queues::new(accounts),
+    };
+    live.attach(&mut cells).await;
 
     if plain {
         for line in plain_lines(&cells) {
@@ -216,7 +243,7 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
     let detail = args.expanded.then(|| Detail::active(&cells)).flatten();
     let outcome = drive(
         guard.terminal_mut(),
-        client,
+        &mut live,
         cells,
         frame,
         zoomed,
@@ -324,9 +351,11 @@ impl Detail {
             "Saved agent text — Tab opens terminal history for the original output.\n",
         );
         if let Some(agent) = &self.cell.agent {
+            let queued = queued::detail(&self.cell);
             for (title, body) in [
                 ("Latest response", agent.last_response.as_deref()),
                 ("Latest prompt", agent.last_prompt.as_deref()),
+                ("Queued prompts", queued.as_deref()),
                 ("Conversation recap", agent.recap.as_deref()),
                 ("Notification", agent.last_notification.as_deref()),
             ] {
@@ -494,7 +523,7 @@ fn handle_detail_key(
 
 async fn drive(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    client: &Client,
+    live: &mut Live<'_>,
     mut cells: Vec<PeekCell>,
     frame: Option<WindowFrame>,
     mut zoomed: bool,
@@ -564,7 +593,8 @@ async fn drive(
         if stale || last_refresh.elapsed() >= REFRESH_INTERVAL {
             let (panes, now_zoomed) = tend::tmux::layout::current_window_panes(target);
             if !panes.is_empty() {
-                let agents = client
+                let agents = live
+                    .client
                     .snapshot_with_timeout(PEEK_IPC_TIMEOUT)
                     .await
                     .unwrap_or_default();
@@ -573,8 +603,7 @@ async fn drive(
                     &agents,
                     tend::backend::rmux::endpoint_from_env().as_deref(),
                 );
-                attach_prompt_times(client, &mut next).await;
-                attach_collaboration(client, &mut next).await;
+                live.attach(&mut next).await;
                 // Agent state is cheap to re-read and worth keeping live.
                 // Backdrops are neither: one `capture-pane` per pane per
                 // second buys a flicker of scrollback nobody is reading
@@ -706,6 +735,7 @@ fn build_cells_on(panes: Vec<PaneGeometry>, agents: &[Agent], rmux: Option<&str>
                 collaboration: PeekCollaboration::default(),
                 agent: mine.first().map(|a| (*a).clone()),
                 extra,
+                queued: Vec::new(),
                 last_prompt_at: None,
                 capture: Vec::new(),
                 geo,
@@ -1345,6 +1375,7 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             Style::default().fg(Color::DarkGray),
         )
     });
+    let queued = queued::badge(cell);
     let pane_id = Span::styled(
         format!(" {}", pane_address(cell)),
         Style::default()
@@ -1360,7 +1391,7 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             if with_pane_id {
                 spans.push(pane_id.clone());
             }
-            spans.extend(extra.iter().cloned());
+            spans.extend(extra.iter().chain(&queued).cloned());
             spans.push(Span::raw(" "));
             if spans_width(&spans) <= width as usize {
                 return spans;
@@ -1368,11 +1399,15 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             narrowest = spans;
         }
         if with_pane_id {
-            let mut address = badge_spans(cell);
-            address.push(pane_id.clone());
-            address.push(Span::raw(" "));
-            if spans_width(&address) <= width as usize {
-                return address;
+            // The count is the next to go, before the address.
+            for queued in [queued.as_ref(), None] {
+                let mut address = badge_spans(cell);
+                address.push(pane_id.clone());
+                address.extend(queued.cloned());
+                address.push(Span::raw(" "));
+                if spans_width(&address) <= width as usize {
+                    return address;
+                }
             }
         }
     }
@@ -1481,15 +1516,45 @@ pub(crate) fn body_text(cell: &PeekCell, width: u16, height: u16) -> Text<'stati
         );
     }
     if let Some(prompt) = agent.last_prompt.as_deref() {
+        // In a short box the prompt's second row goes to what waits.
+        let allowance = if budget < 4 && !cell.queued.is_empty() {
+            1
+        } else {
+            2
+        };
         push_tier(
             &mut lines,
             &mut budget,
             prompt,
             glyph_prompt(),
-            2,
+            allowance,
             Style::default().fg(Color::White),
             width,
         );
+    }
+    if let Some(next) = cell.queued.first() {
+        let glyph = format!("{} ", queued::glyph());
+        push_tier(
+            &mut lines,
+            &mut budget,
+            &next.text,
+            &glyph,
+            1,
+            queued::style(),
+            width,
+        );
+        if let Some(rest) = queued::rest(cell) {
+            let indent = " ".repeat(display_width(&glyph));
+            push_tier(
+                &mut lines,
+                &mut budget,
+                &rest,
+                &indent,
+                1,
+                queued::style(),
+                width,
+            );
+        }
     }
     if let Some(response) = agent.last_response.as_deref() {
         push_tier(
@@ -1698,18 +1763,19 @@ pub(crate) fn plain_lines(cells: &[PeekCell]) -> Vec<String> {
                 },
             );
             format!(
-                "{} {} {} {:<12} {:>15}  {}",
+                "{} {} {} {:<12} {:>15}  {}{}",
                 cell.geo.pane_index,
                 cell.geo.pane_id,
                 glyph,
                 label,
                 age,
+                summary,
                 if collaboration_lines(cell).is_empty() {
-                    summary
+                    queued::plain(cell)
                 } else {
                     format!(
                         "{}\n  Links · {}\n    {}",
-                        summary,
+                        queued::plain(cell),
                         pane_address(cell),
                         collaboration_lines(cell).join("\n    ")
                     )
@@ -2001,6 +2067,7 @@ mod tests {
                 geo: geo(&i.to_string(), 0, 0, 80, 24, true),
                 agent: Some(a),
                 extra: 0,
+                queued: Vec::new(),
                 last_prompt_at: None,
                 capture: Vec::new(),
                 collaboration: PeekCollaboration::default(),
@@ -2047,6 +2114,7 @@ mod tests {
             geo: geo("0", 0, 0, 80, 24, true),
             agent: Some(agent("%0", AgentState::Idle)),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
             collaboration: PeekCollaboration {
@@ -2123,6 +2191,7 @@ mod tests {
                     },
                     agent: Some(agent),
                     extra: 0,
+                    queued: Vec::new(),
                     last_prompt_at: None,
                     capture: Vec::new(),
                     collaboration: PeekCollaboration {
@@ -2325,6 +2394,7 @@ mod tests {
             geo: geo("0", 0, 0, 80, 24, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -2415,7 +2485,7 @@ mod tests {
         assert!(ClientSurface::Unknown.draws_overlays());
     }
 
-    fn geo(
+    pub(super) fn geo(
         index: &str,
         left: u16,
         top: u16,
@@ -2453,7 +2523,7 @@ mod tests {
         }
     }
 
-    fn agent(pane: &str, state: AgentState) -> Agent {
+    pub(super) fn agent(pane: &str, state: AgentState) -> Agent {
         let now = time::OffsetDateTime::now_utc();
         Agent {
             public_omit: None,
@@ -2703,6 +2773,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 10, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -2738,6 +2809,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 10, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -2766,6 +2838,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 10, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -2790,6 +2863,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 10, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -2855,6 +2929,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 10, true),
             agent: Some(agent("%0", AgentState::Working)),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -3061,6 +3136,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 30, true),
             agent: Some(a),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
@@ -3085,6 +3161,7 @@ mod tests {
             geo: geo("0", 0, 0, 40, 24, true),
             agent: Some(agent("%0", AgentState::Idle)),
             extra: 0,
+            queued: Vec::new(),
             last_prompt_at: None,
             capture: Vec::new(),
         };
