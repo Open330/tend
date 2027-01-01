@@ -351,6 +351,28 @@ pub(super) struct PurposeGrant {
 }
 
 impl PurposeGrant {
+    pub(super) fn confirms_worker(
+        &self,
+        id: &str,
+        fence: &ProcessFence,
+        room: &RoomId,
+        kind: AgentKind,
+        pane: &str,
+        socket: Option<&str>,
+    ) -> bool {
+        self.id == id
+            && self.fence.as_ref() == Some(fence)
+            && &self.room == room
+            && self.kind == kind
+            && self.pane == pane
+            && self.socket.as_deref() == socket
+            && self.purpose == LaunchPurpose::Worker
+            && self
+                .consumed_by
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && !is_pending_session(s))
+    }
+
     fn owns_session(&self, participant: &Participant) -> bool {
         self.consumed_by.as_deref() == Some(&participant.agent_session_id)
             && self.room.host == participant.room.host

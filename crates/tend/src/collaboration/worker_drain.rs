@@ -584,7 +584,7 @@ impl CollaborationStore {
         let mut candidates = Vec::new();
         for p in participants {
             let mut candidate = self.drain_candidate(p, agents, policy).await;
-            if candidate.eligible && spawns.iter().any(|s| s.incomplete_for(p)) {
+            if candidate.eligible && self.unfinished_launch_for(&spawns, p).await {
                 candidate.eligible = false;
                 candidate.reason = "unfinished_launch".into();
             }
@@ -636,7 +636,7 @@ impl CollaborationStore {
                 reason: candidate.reason,
             });
         }
-        if spawns.iter().any(|s| s.incomplete_for(p)) {
+        if self.unfinished_launch_for(&spawns, p).await {
             return Ok(WorkerDrainAcquire::Skipped {
                 reason: "unfinished_launch".into(),
             });
@@ -765,8 +765,10 @@ impl CollaborationStore {
             reason = "process_fence_changed".into();
         }
         let spawns = self.worker_spawns.lock().await;
-        if current.is_some_and(|p| spawns.iter().any(|s| s.incomplete_for(p))) {
-            reason = "unfinished_launch".into();
+        if let Some(p) = current {
+            if self.unfinished_launch_for(&spawns, p).await {
+                reason = "unfinished_launch".into();
+            }
         }
         let _transaction = self.transaction_lock.lock().await;
         let mut records = self.worker_drains.lock().await;
@@ -830,7 +832,7 @@ impl CollaborationStore {
         let Some(p) = participants.iter().find(|p| token.target.owns(p)) else {
             return false;
         };
-        if spawns.iter().any(|s| s.incomplete_for(p)) {
+        if self.unfinished_launch_for(&spawns, p).await {
             return false;
         }
         if !self.effective_worker(p).await {

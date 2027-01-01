@@ -663,10 +663,13 @@ pub fn scan_pane_workload(pane: &PaneInfo) -> WorkloadSummary {
 
 fn summarize(procs: Vec<ProcessInfo>) -> WorkloadSummary {
     let parent_by_pid: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.parent_pid)).collect();
-    let primary_pid = procs
+    let primary_agent = procs
         .iter()
         .filter(|p| agent_kind(p).is_some())
-        .min_by_key(|p| (p.depth, p.pid))
+        .min_by_key(|p| (p.depth, p.pid));
+    let primary_pid = primary_agent.map(|p| p.pid);
+    let codex_pid = primary_agent
+        .filter(|p| agent_kind(p) == Some(AgentKind::Codex))
         .map(|p| p.pid);
 
     let mut summary = WorkloadSummary {
@@ -684,6 +687,15 @@ fn summarize(procs: Vec<ProcessInfo>) -> WorkloadSummary {
             }
         }
 
+        // Codex keeps the bundled REPL open between turns. Only ignore the
+        // direct, argument-free helper. Its descendants still count as work.
+        if codex_pid == Some(proc.parent_pid)
+            && command_name(&proc.comm) == "node_repl"
+            && proc.cmdline == "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+        {
+            summary.helper_count = summary.helper_count.saturating_add(1);
+            continue;
+        }
         let kind = classify_workload_process(proc);
         let command = display_command(proc, kind);
         if kind == WorkloadProcessKind::Helper {
@@ -1444,6 +1456,30 @@ mod tests {
         assert_eq!(summary.shell_count, 0);
         assert_eq!(summary.process_count, 0);
         assert!(summary.preview.is_empty());
+    }
+
+    #[test]
+    fn bundled_repl_only_exempts_the_direct_idle_codex_helper() {
+        let path = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl";
+        let mut tree = vec![
+            proc(20, 10, 1, "codex", "codex"),
+            proc(30, 20, 2, path, path),
+        ];
+        let idle = summarize(tree.clone());
+        assert_eq!((idle.helper_count, idle.process_count), (1, 0));
+        tree.extend([
+            proc(31, 30, 3, "cargo", "cargo test"),
+            proc(32, 20, 2, path, &format!("{path} script.js")),
+            proc(33, 20, 2, "node_repl", "/tmp/node_repl"),
+            proc(34, 30, 3, path, path),
+        ]);
+        let busy = summarize(tree);
+        assert_eq!((busy.helper_count, busy.process_count), (1, 4));
+        let other = summarize(vec![
+            proc(20, 10, 1, "claude", "claude"),
+            proc(30, 20, 2, path, path),
+        ]);
+        assert_eq!(other.process_count, 1);
     }
 
     #[test]
