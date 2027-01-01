@@ -4629,7 +4629,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
         window_id: Some("@1".to_string()),
         observed: vec![PipelineAliasObservation {
             alias: "impl".to_string(),
-            pane: "%281".to_string(),
+            pane: "%9".to_string(),
             status: PipelineAliasStatus::Running,
         }],
         invalidate: Vec::new(),
@@ -4654,7 +4654,7 @@ async fn a_run_on_an_exited_pane_is_not_reported_running() {
                     }),
                 }],
                 panes: vec![ScannedPane {
-                    pane_id: "%281".into(),
+                    pane_id: "%9".into(),
                     endpoint: Some("default".into()),
                     foreground: "node".into(),
                     dead: Some(dead),
