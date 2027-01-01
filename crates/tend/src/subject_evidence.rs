@@ -292,21 +292,32 @@ impl PaneScan {
             && rows.all(|row| row.endpoint.as_deref() == Some(endpoint) && row.dead == Some(true))
     }
 
-    /// Whether this scan asked all of `pane`'s backend and found no pane of
-    /// that number marked as `alias` of Work `work_id`.
+    /// Whether this scan shows that `pane` of Work `work_id` went away when
+    /// the host started at `booted`: it asked all of the pane's backend, and
+    /// a pane of that number is absent or is known to be another Work's. A
+    /// server running from before `booted` means the clock was set since, so
+    /// that boot time proves nothing.
     #[must_use]
-    pub fn pane_gone(&self, pane: &str, work_id: &str, alias: &str) -> bool {
-        crate::backend::pane_id_host_kind(pane)
-            .and_then(|kind| self.complete_host(kind))
-            .is_some_and(|host| {
-                !host.panes.iter().any(|row| {
-                    row.pane_id == pane
-                        && row.agent_alias.as_deref() == Some(alias)
-                        && row
-                            .work_id
-                            .as_deref()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(work_id))
-                })
+    pub fn pane_ended_by_boot(&self, pane: &str, work_id: &str, booted: OffsetDateTime) -> bool {
+        let Some(host) =
+            crate::backend::pane_id_host_kind(pane).and_then(|kind| self.complete_host(kind))
+        else {
+            return false;
+        };
+        let clock_moved = self
+            .hosts
+            .iter()
+            .flat_map(|host| &host.servers)
+            .filter(|server| server.running)
+            .filter_map(|server| i64::try_from(server.incarnation?.start_time).ok())
+            .any(|started| started < booted.unix_timestamp());
+        !clock_moved
+            && host.panes.iter().all(|row| {
+                row.pane_id != pane
+                    || row
+                        .work_id
+                        .as_deref()
+                        .is_some_and(|id| !id.eq_ignore_ascii_case(work_id))
             })
     }
 

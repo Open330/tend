@@ -196,7 +196,8 @@ impl PipelineRun {
         booted: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) {
-        if now - scan.at > EXIT_SCAN_FRESH {
+        // A scan from the future was taken before the clock was set back.
+        if scan.at > now || now - scan.at > EXIT_SCAN_FRESH {
             return;
         }
         let work = &self.identity.work_id;
@@ -215,9 +216,10 @@ impl PipelineRun {
                 scan.pane_exited(pane, window, work, &state.alias, state.updated_at)
             }) {
                 AGENT_STOPPED
-            } else if booted.is_some_and(|booted| state.updated_at < booted - BOOT_CLOCK_SLACK)
-                && scan.pane_gone(pane, work, &state.alias)
-            {
+            } else if booted.is_some_and(|booted| {
+                state.updated_at < booted - BOOT_CLOCK_SLACK
+                    && scan.pane_ended_by_boot(pane, work, booted)
+            }) {
                 HOST_RESTARTED
             } else {
                 continue;
@@ -2104,6 +2106,7 @@ mod tests {
         // Before the last boot, a pane that is not there proves the end.
         let mut gone = exited.clone();
         gone.hosts[0].panes.clear();
+        gone.hosts[0].servers[0].incarnation = started(400);
         let booted = |run: &PipelineRun, scan: &PaneScan, after: Option<i64>| {
             let mut run = run.clone();
             let boot = after.map(|seconds| recorded + time::Duration::seconds(seconds));
@@ -2115,16 +2118,26 @@ mod tests {
         let mut windowless = run.clone();
         windowless.window_id = None;
         assert_eq!(booted(&windowless, &gone, Some(301)), ended);
-        let mut renumbered = exited.clone();
+        let mut renumbered = gone.clone();
+        renumbered.hosts[0].panes.push(row("default"));
         renumbered.hosts[0].panes[0].work_id = Some("OTHER-9".into());
         assert_eq!(booted(&run, &renumbered, Some(301)), ended);
 
         assert_eq!(booted(&run, &gone, Some(300)), kept, "within clock slack");
         assert_eq!(booted(&run, &gone, Some(-60)), kept, "recorded since boot");
         assert_eq!(booted(&run, &gone, None), kept, "boot time unknown");
-        let mut alive = exited.clone();
+        let mut alive = gone.clone();
+        alive.hosts[0].panes.push(row("default"));
         alive.hosts[0].panes[0].dead = Some(false);
         assert_eq!(booted(&run, &alive, Some(301)), kept, "pane is there");
+        alive.hosts[0].panes[0].work_id = None;
+        assert_eq!(booted(&run, &alive, Some(301)), kept, "marks not read");
+        let mut stepped = gone.clone();
+        stepped.hosts[0].servers[0].incarnation = started(-60);
+        assert_eq!(booted(&run, &stepped, Some(301)), kept, "clock was set");
+        let mut future = gone.clone();
+        future.at = at + time::Duration::seconds(1);
+        assert_eq!(booted(&run, &future, Some(301)), kept, "scan from later");
         let mut partial = gone.clone();
         partial.hosts[0].complete = false;
         assert_eq!(booted(&run, &partial, Some(301)), kept, "incomplete scan");
