@@ -28,8 +28,8 @@ private let pane = TendWatchPaneIdentity(hostAlias: "local", socket: "/tmp/tmux-
     #expect(!TendDialogHandoff.isProviderDialog(state: "waiting_input", notification: nil))
 }
 
-private func agentOnPane(_ state: String, _ note: String? = nil, id: String = "s1", prompted: Bool = false) -> TendDialogHandoff.Row {
-    TendDialogHandoff.Row(sessionID: id, state: state, notification: note, prompted: prompted)
+private func agentOnPane(_ state: String, _ note: String? = nil, id: String = "s1", kind: String = "claude_code", prompted: Bool = false) -> TendDialogHandoff.Row {
+    TendDialogHandoff.Row(sessionID: id, kind: kind, state: state, notification: note, prompted: prompted)
 }
 
 private let setup = "Claude needs first-run setup — open the agent to answer"
@@ -114,13 +114,13 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: TendDialogHandoff
     func atTheDialogs() -> TendDialogHandoff {
         var handoff = TendDialogHandoff(pane: pane, origin: .start, at: start)
         handoff.markShown()
-        #expect(step(&handoff, agentOnPane("waiting_input", firstRun, id: "synthetic-7:default:%7"), start + 1) == .wait)
+        #expect(step(&handoff, agentOnPane("waiting_input", firstRun, id: "synthetic-7:default:%7"), start + 150) == .wait)
         // The row may be away for a moment between the two.
-        #expect(step(&handoff, nil, start + 12) == .wait)
+        #expect(step(&handoff, nil, start + 155) == .wait)
         // Idle with the dialogs still up: not a reason to leave them, however
         // long the person reads.
-        #expect(step(&handoff, agentOnPane("idle"), start + 13) == .wait)
-        #expect(step(&handoff, agentOnPane("idle"), start + 20) == .wait)
+        #expect(step(&handoff, agentOnPane("idle"), start + 156) == .wait)
+        #expect(step(&handoff, agentOnPane("idle"), start + 170) == .wait)
         #expect(step(&handoff, agentOnPane("idle"), start + 300) == .wait)
         return handoff
     }
@@ -136,7 +136,44 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: TendDialogHandoff
     #expect(step(&replaced, agentOnPane("working", id: "other", prompted: true), start + 301) == .drop)
     // Never answered: left as it is in the end.
     var unread = atTheDialogs()
-    #expect(step(&unread, agentOnPane("idle"), start + TendDialogHandoff.answerWindow + 1) == .drop)
+    #expect(step(&unread, agentOnPane("idle"), start + 150 + TendDialogHandoff.answerWindow + 1) == .drop)
+}
+
+@Test func aStartEndsWhenItsAgentLeavesDuringTheDialogs() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    let standIn = "synthetic-7:default:%7"
+    // Another provider took the pane: not the agent that was started.
+    var other = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    other.markShown()
+    #expect(step(&other, agentOnPane("waiting_input", setup, id: standIn), start + 1) == .wait)
+    #expect(step(&other, nil, start + 2) == .wait)
+    #expect(step(&other, agentOnPane("working", id: "codex", kind: "codex", prompted: true), start + 3) == .drop)
+    // No agent came back.
+    var gone = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    gone.markShown()
+    #expect(step(&gone, agentOnPane("waiting_input", setup, id: standIn), start + 1) == .wait)
+    #expect(step(&gone, nil, start + 2 + TendDialogHandoff.replacementWindow) == .drop)
+}
+
+// An agent without hooks keeps its stand-in row and never reports a prompt.
+@Test func aStartReturnsForAnAgentThatNeverReportsItsSession() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    var handoff = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    handoff.markShown()
+    #expect(step(&handoff, agentOnPane("waiting_input", setup, id: "synthetic-7:default:%7"), start + 1) == .wait)
+    #expect(step(&handoff, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 5) == .wait)
+    #expect(step(&handoff, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 7) == .returnToTask)
+    // Listed idle before its dialog was read: the person is still at it.
+    var early = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    early.markShown()
+    #expect(step(&early, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 1) == .wait)
+    #expect(step(&early, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 6) == .wait)
+    #expect(step(&early, agentOnPane("waiting_input", setup, id: "synthetic-7:default:%7"), start + 7) == .wait)
+    // No dialog at all, and idle stays.
+    var none = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    none.markShown()
+    #expect(step(&none, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 1) == .wait)
+    #expect(step(&none, agentOnPane("idle", id: "synthetic-7:default:%7"), start + 1 + TendDialogHandoff.unseenSettle) == .returnToTask)
 }
 
 @Test func answerInAgentOnTheStandInRowFollowsTheSessionToo() {
@@ -144,6 +181,7 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: TendDialogHandoff
     var handoff = TendDialogHandoff(pane: pane, origin: .action, agentSessionID: "synthetic-7:default:%7", at: start)
     handoff.markShown()
     #expect(step(&handoff, agentOnPane("waiting_input", setup, id: "synthetic-7:default:%7"), start) == .wait)
+    #expect(step(&handoff, nil, start + 0.5) == .wait)
     #expect(step(&handoff, agentOnPane("idle"), start + 1) == .wait)
     #expect(step(&handoff, agentOnPane("idle"), start + 5) == .wait)
     #expect(step(&handoff, agentOnPane("working", prompted: true), start + 6) == .wait)

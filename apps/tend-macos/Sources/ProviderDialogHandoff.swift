@@ -33,8 +33,8 @@ struct TendDialogHandoff: Equatable {
         /// asking something else.
         case past
         /// A starting agent is listed but nothing shows its dialogs are
-        /// answered: Claude reports its session, idle, while its first-run
-        /// dialogs are still on screen. Its first prompt tells.
+        /// answered: Claude is listed under its session, idle, while its
+        /// first-run dialogs are still on screen. Its first prompt tells.
         case starting
         /// Not the outcome the person was sent for: the pane or its agent
         /// is gone, the agent stopped or failed, or another agent took the
@@ -48,6 +48,8 @@ struct TendDialogHandoff: Equatable {
     /// The agent the handoff is for: the one asked about, or for a start
     /// the first agent seen on the pane. Another agent there ends it.
     private(set) var agentSessionID: String?
+    /// That agent's provider, once seen.
+    private(set) var kind: String?
     /// The agent's startup dialogs are what the person answers: a start, or
     /// an action on a pane whose agent had not reported its session yet.
     private(set) var startup: Bool
@@ -56,6 +58,9 @@ struct TendDialogHandoff: Equatable {
     /// from then: the person is at the dialog).
     private(set) var shown = false
     private(set) var clearSince: Date?
+    /// The last look that told where the agent is: at a dialog, or past it.
+    /// The start, before any.
+    private(set) var lastTold: Date
 
     /// How long the dialog must stay gone: consecutive dialogs (theme,
     /// security notes, trust) redraw one after another, and the screen is
@@ -63,16 +68,24 @@ struct TendDialogHandoff: Equatable {
     static let settle: TimeInterval = 1.5
     /// A start whose agent is not live in this long is left as it is.
     static let startWindow: TimeInterval = 120
-    /// How long a listed agent may stay at its startup dialogs: a person
-    /// reads them in their own time.
+    /// How long an agent may be listed with nothing telling whether its
+    /// startup dialogs are answered: a person reads them in their own time.
     static let answerWindow: TimeInterval = 600
+    /// How long the pane may have no agent between the stand-in row and the
+    /// agent's own session (the list is read every few seconds).
+    static let replacementWindow: TimeInterval = 10
+    /// How long a stand-in row must read as past a dialog none was seen of:
+    /// tendd lists it idle a moment before it reads the dialog on screen,
+    /// and the app may hold that reading until its next one.
+    static let unseenSettle: TimeInterval = 10
 
     init(pane: TendWatchPaneIdentity, origin: Origin, agentSessionID: String? = nil, at now: Date = Date()) {
         self.pane = pane
         self.origin = origin
         self.agentSessionID = agentSessionID
         startedAt = now
-        startup = origin == .start
+        lastTold = now
+        startup = origin == .start || agentSessionID.map(Self.isPlaceholder) ?? false
         // The action is offered only while a dialog is on screen.
         seenDialog = origin == .action
     }
@@ -83,6 +96,7 @@ struct TendDialogHandoff: Equatable {
     /// One listed agent, as a look reads it.
     struct Row {
         let sessionID: String
+        let kind: String
         let state: String
         let notification: String?
         /// The agent took a prompt: it is past its startup dialogs.
@@ -90,7 +104,7 @@ struct TendDialogHandoff: Equatable {
     }
 
     /// tendd lists an agent found on a pane under a stand-in id until the
-    /// agent reports its own session (`SYNTHETIC_SESSION_PREFIX`).
+    /// agent's own session is known (`SYNTHETIC_SESSION_PREFIX`).
     static func isPlaceholder(_ sessionID: String) -> Bool { sessionID.hasPrefix("synthetic-") }
 
     /// What a look at the pane's agent says. `agent` is the agent on the
@@ -99,20 +113,22 @@ struct TendDialogHandoff: Equatable {
         guard let agent else { return .ended }
         if let bound = agentSessionID, bound != agent.sessionID {
             // The same agent under its own id is not another agent.
-            guard Self.isPlaceholder(bound), !Self.isPlaceholder(agent.sessionID) else { return .ended }
-            agentSessionID = nil
-            startup = true
+            guard Self.isPlaceholder(bound), !Self.isPlaceholder(agent.sessionID),
+                  kind == nil || kind == agent.kind else { return .ended }
         }
         let dialog = Self.isProviderDialog(state: agent.state, notification: agent.notification)
         if Self.liveStates.contains(agent.state) {
             // Bound to the first live agent seen on the pane.
             agentSessionID = agent.sessionID
+            kind = agent.kind
         }
         // Startup is over with the first prompt: a permission asked after it
         // is a later question, which Home shows.
         if startup, agent.prompted, Self.liveStates.contains(agent.state) { return .past }
         if dialog { return .dialog }
-        if startup, agent.state == "idle" { return .starting }
+        // A stand-in row's state is read from the screen, and its agent may
+        // never report a prompt: idle there is past the dialog.
+        if startup, agent.state == "idle", !Self.isPlaceholder(agent.sessionID) { return .starting }
         return Self.liveStates.contains(agent.state) ? .past : .ended
     }
 
@@ -122,20 +138,25 @@ struct TendDialogHandoff: Equatable {
 
     mutating func observe(_ look: Look, at now: Date) -> Step {
         switch look {
-        case .ended where startup && agentSessionID.map(Self.isPlaceholder) ?? true:
+        case .ended where startup && agentSessionID == nil:
             // A start's agent is not listed during its startup dialogs, or
             // is still starting: until it is, only the window ends the wait.
             return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
+        case .ended where startup && agentSessionID.map(Self.isPlaceholder) ?? false:
+            clearSince = nil
+            return now.timeIntervalSince(lastTold) > Self.replacementWindow ? .drop : .wait
         case .ended:
             return .drop
         case .dialog:
             seenDialog = true
             clearSince = nil
+            lastTold = now
             return .wait
         case .starting:
             clearSince = nil
-            return now.timeIntervalSince(startedAt) > Self.answerWindow ? .drop : .wait
+            return now.timeIntervalSince(lastTold) > Self.answerWindow ? .drop : .wait
         case .past:
+            lastTold = now
             // A start is over once its agent is live past any dialog: its
             // startup dialogs may not have been seen.
             guard seenDialog || startup else {
@@ -145,7 +166,8 @@ struct TendDialogHandoff: Equatable {
             guard shown else { return .wait }
             let since = clearSince ?? now
             clearSince = since
-            return now.timeIntervalSince(since) >= Self.settle ? .returnToTask : .wait
+            let unseen = !seenDialog && agentSessionID.map(Self.isPlaceholder) ?? false
+            return now.timeIntervalSince(since) >= (unseen ? Self.unseenSettle : Self.settle) ? .returnToTask : .wait
         }
     }
 
@@ -274,7 +296,7 @@ extension AppModel {
             : hostedAgents.first { TendAgentAttentionCenter.paneIdentity(for: $0) == handoff.pane }
         let look = handoff.look(at: agent.map {
             TendDialogHandoff.Row(
-                sessionID: $0.agent.agentSessionID, state: $0.agent.state,
+                sessionID: $0.agent.agentSessionID, kind: $0.agent.kind, state: $0.agent.state,
                 notification: $0.agent.lastNotification, prompted: $0.agent.lastPromptAt != nil)
         })
         let step = handoff.observe(look, at: Date())

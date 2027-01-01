@@ -126,16 +126,21 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitEvent(events, "prompt", 60), "the task's prompt never reached the agent")
         phase("prompt_reached")
         // Accept on Home opens the task's panel; so does the handoff's return.
+        // An agent that asked before the return is already in the waiting
+        // list, and Home shows its question instead.
         let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
-        require(waitGone(element("tend.dialogHandoff.bar"), 30) && panel.waitForExistence(timeout: 10),
-                "answering the startup dialogs did not return to the task's panel on Home")
+        let typeHere = app.buttons["tend.home.typeHere"].firstMatch
+        require(waitGone(element("tend.dialogHandoff.bar"), 30), "answering the startup dialogs did not end the handoff")
+        let back = Date().addingTimeInterval(10)
+        while Date() < back, !panel.exists, !typeHere.exists { usleep(100_000) }
+        require(panel.exists || typeHere.exists, "answering the startup dialogs did not return to the task on Home")
+        if !panel.exists { note("the agent asked before Tend was back: Home showed the question at once") }
         phase("returned_after_startup")
         shot("returned")
 
         // A later dialog (the permission to write greeting.txt) comes to the
         // person on Home: it joins the waiting list and shows its question
         // with the agent's terminal, where Type Here answers it in place.
-        let typeHere = app.buttons["tend.home.typeHere"].firstMatch
         requireQuestionFirst(typeHere, events)
         phase("permission_on_home")
         shot("permission-on-home")
