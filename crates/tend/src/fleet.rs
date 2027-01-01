@@ -77,6 +77,25 @@ pub fn local_boot_id() -> Option<String> {
     linux
 }
 
+/// When this machine last started, or `None` where that cannot be read. The
+/// wall clock can move it a little, so compare it with room to spare.
+#[must_use]
+pub fn local_boot_time() -> Option<time::OffsetDateTime> {
+    #[cfg(target_os = "linux")]
+    let seconds = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let seconds = i64::try_from(sysinfo::System::boot_time()).ok()?;
+    (seconds > 0)
+        .then(|| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .flatten()
+}
+
 pub const FLEET_PROTOCOL_VERSION: u32 = 1;
 pub const FLEET_MIN_PROTOCOL_VERSION: u32 = 1;
 /// Reserved inventory alias for the daemon's own physical node.

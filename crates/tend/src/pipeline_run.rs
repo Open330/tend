@@ -27,6 +27,11 @@ const CLAIM_LEASE_SECONDS: i64 = 15;
 const EXIT_SCAN_FRESH: time::Duration = time::Duration::seconds(90);
 /// Why an alias whose agent stopped is `failed`.
 const AGENT_STOPPED: &str = "agent entered a failed/stopped state";
+/// Why an alias recorded before this host last started is `failed`.
+const HOST_RESTARTED: &str = "the host restarted after this agent was last seen";
+/// How much earlier than the boot a record must be: setting the clock moves
+/// the boot time the system reports.
+const BOOT_CLOCK_SLACK: time::Duration = time::Duration::minutes(5);
 
 #[cfg(unix)]
 const STORE_FILE_MODE: u32 = 0o600;
@@ -178,40 +183,49 @@ pub struct QueueLease {
 }
 
 impl PipelineRun {
-    /// Report an alias whose pane the newest scan proves exited as `failed`,
-    /// the status a stopped agent has, instead of the `running`/`blocked` it
-    /// was last recorded with. For answers only: the record is not changed,
-    /// so a pane that runs again, or a scan that proves nothing, leaves what
-    /// was recorded.
+    /// Report an alias whose pane cannot be running any more as `failed`, the
+    /// status a stopped agent has, instead of the `running`/`blocked` it was
+    /// last recorded with: the newest scan proves the pane exited, or the
+    /// record is from before this host started (`booted`), which ended every
+    /// multiplexer server, and the scan does not show the pane. For answers
+    /// only: the record is not changed, so a pane that runs again, or a scan
+    /// that proves nothing, leaves what was recorded.
     pub(crate) fn report_exited_panes(
         &mut self,
         scan: &crate::subject_evidence::PaneScan,
+        booted: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) {
-        let Some(window) = self.window_id.as_deref() else {
-            return;
-        };
-        if now - scan.at > EXIT_SCAN_FRESH {
+        // A scan from the future was taken before the clock was set back.
+        if scan.at > now || now - scan.at > EXIT_SCAN_FRESH {
             return;
         }
+        let work = &self.identity.work_id;
         for state in self.aliases.values_mut() {
-            if matches!(
+            if !matches!(
                 state.status,
                 PipelineAliasStatus::Running | PipelineAliasStatus::Blocked
-            ) && state.claim_started_at.is_none()
-                && state.pane.as_deref().is_some_and(|pane| {
-                    scan.pane_exited(
-                        pane,
-                        window,
-                        &self.identity.work_id,
-                        &state.alias,
-                        state.updated_at,
-                    )
-                })
+            ) || state.claim_started_at.is_some()
             {
-                state.status = PipelineAliasStatus::Failed;
-                state.error = Some(AGENT_STOPPED.to_string());
+                continue;
             }
+            let Some(pane) = state.pane.as_deref() else {
+                continue;
+            };
+            let error = if self.window_id.as_deref().is_some_and(|window| {
+                scan.pane_exited(pane, window, work, &state.alias, state.updated_at)
+            }) {
+                AGENT_STOPPED
+            } else if booted.is_some_and(|booted| {
+                state.updated_at < booted - BOOT_CLOCK_SLACK
+                    && scan.pane_ended_by_boot(pane, work, booted)
+            }) {
+                HOST_RESTARTED
+            } else {
+                continue;
+            };
+            state.status = PipelineAliasStatus::Failed;
+            state.error = Some(error.to_string());
         }
     }
 
@@ -2006,7 +2020,7 @@ mod tests {
         };
         let reported = |run: &PipelineRun, scan: &PaneScan, now: OffsetDateTime| {
             let mut run = run.clone();
-            run.report_exited_panes(scan, now);
+            run.report_exited_panes(scan, None, now);
             run.aliases["impl"].status
         };
         assert_eq!(
@@ -2088,6 +2102,49 @@ mod tests {
             PipelineAliasStatus::Running,
             "being launched"
         );
+
+        // Before the last boot, a pane that is not there proves the end.
+        let mut gone = exited.clone();
+        gone.hosts[0].panes.clear();
+        gone.hosts[0].servers[0].incarnation = started(400);
+        let booted = |run: &PipelineRun, scan: &PaneScan, after: Option<i64>| {
+            let mut run = run.clone();
+            let boot = after.map(|seconds| recorded + time::Duration::seconds(seconds));
+            run.report_exited_panes(scan, boot, at);
+            run.aliases["impl"].status
+        };
+        let (ended, kept) = (PipelineAliasStatus::Failed, PipelineAliasStatus::Running);
+        assert_eq!(booted(&run, &gone, Some(301)), ended);
+        let mut windowless = run.clone();
+        windowless.window_id = None;
+        assert_eq!(booted(&windowless, &gone, Some(301)), ended);
+        let mut renumbered = gone.clone();
+        renumbered.hosts[0].panes.push(row("default"));
+        renumbered.hosts[0].panes[0].work_id = Some("OTHER-9".into());
+        assert_eq!(booted(&run, &renumbered, Some(301)), ended);
+
+        assert_eq!(booted(&run, &gone, Some(300)), kept, "within clock slack");
+        assert_eq!(booted(&run, &gone, Some(-60)), kept, "recorded since boot");
+        assert_eq!(booted(&run, &gone, None), kept, "boot time unknown");
+        let mut alive = gone.clone();
+        alive.hosts[0].panes.push(row("default"));
+        alive.hosts[0].panes[0].dead = Some(false);
+        assert_eq!(booted(&run, &alive, Some(301)), kept, "pane is there");
+        alive.hosts[0].panes[0].work_id = None;
+        assert_eq!(booted(&run, &alive, Some(301)), kept, "marks not read");
+        let mut stepped = gone.clone();
+        stepped.hosts[0].servers[0].incarnation = started(-60);
+        assert_eq!(booted(&run, &stepped, Some(301)), kept, "clock was set");
+        let mut future = gone.clone();
+        future.at = at + time::Duration::seconds(1);
+        assert_eq!(booted(&run, &future, Some(301)), kept, "scan from later");
+        let mut partial = gone.clone();
+        partial.hosts[0].complete = false;
+        assert_eq!(booted(&run, &partial, Some(301)), kept, "incomplete scan");
+        assert_eq!(booted(&claimed, &gone, Some(301)), kept, "being launched");
+        let mut done = run.clone();
+        done.aliases.get_mut("impl").unwrap().status = PipelineAliasStatus::Done;
+        assert_eq!(booted(&done, &gone, Some(301)), PipelineAliasStatus::Done);
     }
 
     #[tokio::test]
