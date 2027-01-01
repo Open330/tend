@@ -399,6 +399,7 @@ where
     for limit in pages {
         let shared = answers.iter().find_map(|(_, answer)| match answer {
             Ok(queue) if queue.answers_limit(limit) => Some(queue.clone()),
+            Ok(queue) => queue.smaller_page(limit),
             _ => None,
         });
         let answer = if let Some(queue) = shared {
@@ -2361,6 +2362,16 @@ impl DecisionQueueReuse {
             .find(|fresh| current(fresh) && fresh.queue.answers_limit(limit.limit))
         {
             return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
+        }
+        // Home can also use a larger push page when the combined queue
+        // crosses its limit but each individual source still fits.
+        if let Some(queue) = self
+            .fresh
+            .iter()
+            .filter(|(page, fresh)| page.external == limit.external && current(fresh))
+            .find_map(|(_, fresh)| fresh.queue.smaller_page(limit.limit))
+        {
+            return DecisionQueueServe::Fresh(Arc::new(queue));
         }
         if let Some((id, epoch)) = self.inflight.get(&limit) {
             if *epoch == self.epoch && pending.contains_key(id) {
@@ -4897,6 +4908,41 @@ mod tests {
             request_item("a", &serde_json::json!({"action": "approval"})),
             request_item("f", &serde_json::json!({"attention": "fyi"})),
         ])
+    }
+
+    #[test]
+    fn mixed_push_page_can_answer_home_without_another_relay_read() {
+        use tend::collaboration::ExternalCards;
+        let now = Instant::now();
+        let mut reuse = DecisionQueueReuse::default();
+        let page = |limit, external| DecisionPage { limit, external };
+        let hide = ExternalCards::Hide;
+        let mut queue = mixed_queue(
+            (0..13)
+                .map(|i| request_item(&format!("q{i}"), &serde_json::json!({})))
+                .collect(),
+        );
+        for i in 1..100 {
+            queue.items.extend(review_queue(&format!("r{i}")).items);
+        }
+        reuse.answered(page(500, hide), "push", reuse.epoch, Some(&queue), now);
+        let read = |reuse: &DecisionQueueReuse, external| {
+            reuse.serve(page(100, external), &HashMap::new(), now)
+        };
+        assert!(matches!(read(&reuse, hide), DecisionQueueServe::Fresh(q)
+            if q.truncated && q.items == queue.items[..100]));
+        assert!(matches!(
+            read(&reuse, ExternalCards::Ordinary),
+            DecisionQueueServe::Read
+        ));
+        reuse.invalidate();
+        assert!(matches!(read(&reuse, hide), DecisionQueueServe::Read));
+        assert!(queue.smaller_page(99).is_none());
+        queue.turn_people.insert("x".into(), vec!["owner".into()]);
+        assert!(queue.smaller_page(100).is_none());
+        queue.turn_people.clear();
+        queue.truncated = true;
+        assert!(queue.smaller_page(100).is_none());
     }
 
     /// Reads of `queue` every 10s for `secs`, "s" live in a snapshot before
