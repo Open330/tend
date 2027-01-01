@@ -22,14 +22,9 @@ struct FleetTurnArrivals: Equatable, Sendable {
     /// When each unit not yet filed began to wait.
     private(set) var since: [String: Date] = [:]
     private var waiting: Set<String> = []
-    /// What waits in the first units read did not begin to wait now.
-    private var hasUnits = false
 
     mutating func note(waiting now: Set<String>, at date: Date) {
-        if hasUnits {
-            for id in now.subtracting(waiting) { since[id] = date }
-        }
-        hasUnits = true
+        for id in now.subtracting(waiting) { since[id] = date }
         waiting = now
         since = since.filter { now.contains($0.key) }
     }
@@ -94,7 +89,7 @@ final class FleetDecisionFeed: ObservableObject {
     }
 
     /// Whether a unit that waits belongs in Your turn: tendd says so, or it
-    /// has not been asked since. `decisions` are the ones Your turn shows:
+    /// has not been asked since. Of `decisions`, those in Your turn count:
     /// a wait that the agent's own question is about is that question, not a
     /// second item.
     func showsInYourTurn(_ work: FleetWork, decisions: [FleetDecision]) -> Bool {
@@ -103,7 +98,8 @@ final class FleetDecisionFeed: ObservableObject {
         guard isUnread(work.id) else { return false }
         guard let focus = work.focus, focus.agent.awaitingReply != nil else { return true }
         return !decisions.contains {
-            guard case .humanRequest = $0.source, !$0.isSystemAsk else { return false }
+            guard case .humanRequest = $0.source, !$0.isSystemAsk, $0.isYourTurn,
+                  turn.cards[$0.id]?.lane == "needs_you" else { return false }
             return $0.askerAgentID == focus.id
         }
     }

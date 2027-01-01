@@ -195,7 +195,10 @@ private extension FleetDecisionFeed {
         let feed = FleetDecisionFeed()
         feed.noteUnits([unit(.needsYou)], at: t)
         #expect(feed.showsInYourTurn(unit(.needsYou), decisions: []), "no answer yet: everything that waits shows")
+        // The first units may come with a question newer than the first read.
         feed.take(try turn([:]), asked: t)
+        #expect(feed.showsInYourTurn(unit(.needsYou), decisions: []))
+        feed.take(try turn([:]), asked: t.addingTimeInterval(FleetTurnArrivals.settle))
         #expect(!feed.showsInYourTurn(unit(.needsYou), decisions: []))
         // A failed read shows everything again.
         feed.take(nil, asked: t.addingTimeInterval(5))
@@ -223,7 +226,12 @@ private extension FleetDecisionFeed {
         var decision = FleetDecision(humanRequest: entry, host: host)
         #expect(feed.showsInYourTurn(work, decisions: [decision]))
         decision.askerAgentID = hosted.id
+        #expect(feed.showsInYourTurn(work, decisions: [decision]), "the question itself is not in Your turn")
+        feed.take(try turn([decision.id: "needs_you"]), asked: t.addingTimeInterval(1))
         #expect(!feed.showsInYourTurn(work, decisions: [decision]))
+        decision.isFYI = true
+        #expect(feed.showsInYourTurn(work, decisions: [decision]))
+        decision.isFYI = false
         // What tendd opened itself about the agent is not its question.
         decision.isSystemAsk = true
         #expect(feed.showsInYourTurn(work, decisions: [decision]))

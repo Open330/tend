@@ -272,6 +272,9 @@ final class FirstRunTimingTests: XCTestCase {
         let older = app.buttons.matching(NSPredicate(
             format: "identifier IN %@", ["tend.task.answerDialog", "tend.home.answerDialog"]
         )).firstMatch
+        if hasEvent(events, "show claude-permission") {
+            note("the watch for the older panel began after the dialog was drawn")
+        }
         let deadline = Date().addingTimeInterval(90)
         var drawn: Date?, olderAt: Date?, shown: Date?
         while Date() < deadline {
