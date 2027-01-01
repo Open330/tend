@@ -1728,7 +1728,7 @@ fn mutate_for_event(
         AgentEvent::PromptSubmitted { .. } => {
             let stands = agent.state == AgentState::Error
                 && agent.state_source.is_some_and(|source| source.at > at);
-            !stale_prompt && !(stands && agent.ended_after(at))
+            !(stale_prompt || (stands && agent.ended_after(at)))
         }
         AgentEvent::ToolStarted { .. } | AgentEvent::ToolCompleted { success: true, .. } => {
             !agent.tool_is_late(at)
@@ -12592,7 +12592,9 @@ mod tests {
             // Only the peer's.
             [&tool(11), &peer, &done, &tool(21), &asks, &peer],
         ] {
-            let theirs = order.iter().any(|event| std::ptr::eq(*event, &mine));
+            let theirs = order
+                .iter()
+                .any(|event| std::ptr::eq(*event, &raw const mine));
             let store = Store::shared();
             store
                 .apply(&AgentEvent::Started {
@@ -12618,7 +12620,7 @@ mod tests {
 
         // The answer can come after the person's prompt and a bare stop, also
         // across a daemon restart.
-        let bare = AgentEvent::TurnStopped {
+        let silent = AgentEvent::TurnStopped {
             id: id("s"),
             response: None,
             recap: None,
@@ -12640,7 +12642,7 @@ mod tests {
                 .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
                 .await;
             assert!(token.is_some());
-            for event in [&tool(11), &peer, &done, &tool(21), &bare, &mine] {
+            for event in [&tool(11), &peer, &done, &tool(21), &silent, &mine] {
                 store.apply(event).await;
             }
             let row = store.by_session("s").await.unwrap();
@@ -12658,9 +12660,9 @@ mod tests {
         // whichever of the two is told first and also across a restart.
         let (later, asks_later) = (prompt("peer again", 40), stop("Shall I continue?", 50));
         for order in [
-            [&bare, &mine, &tool(41), &asks_later, &later],
-            [&bare, &mine, &tool(41), &later, &asks_later],
-            [&bare, &tool(41), &asks_later, &later, &mine],
+            [&silent, &mine, &tool(41), &asks_later, &later],
+            [&silent, &mine, &tool(41), &later, &asks_later],
+            [&silent, &tool(41), &asks_later, &later, &mine],
         ] {
             let store = Store::shared();
             store
