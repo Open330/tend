@@ -1513,6 +1513,7 @@ use navigation::{
     jump_to_topology_pane, jump_to_topology_pane_logged, CALLER_CLIENT,
 };
 
+mod activity;
 #[cfg(unix)]
 mod codex_task;
 mod hook_handlers;
