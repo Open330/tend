@@ -23,7 +23,8 @@
         "at": "2026-11-12T00:00:01Z",
         "deterministic_at": "2026-11-12T00:00:01Z",
         "source": "hook"
-      }
+      },
+      "stop_times": {}
     },
     {
       "agent_session_id": "c1",
@@ -46,7 +47,8 @@
         "at": "2026-11-12T00:00:02Z",
         "deterministic_at": "2026-11-12T00:00:02Z",
         "source": "hook"
-      }
+      },
+      "stop_times": {}
     }
   ],
   "ok": true,
