@@ -3,6 +3,9 @@
 Reviews and claims are different units. Completion is the original request's
 reported status, and says nothing about acceptance of a review.
 """
+import argparse
+import json
+import sys
 
 
 def _list(value):
@@ -20,7 +23,7 @@ def _ids(values):
 def _originals(report):
     # aging omits this section when no old result refers to a request.
     if "originals" not in report:
-        return 0, 0
+        return {}, 0
     section = report["originals"]
     outcomes, requests = {}, {}
     for group in _list(section["groups"]):
@@ -31,18 +34,39 @@ def _originals(report):
         for result in results:
             review, request = result["review_id"], result["request_id"]
             _ids([review, request])
-            if (requests.setdefault(request, status) != status
-                    or outcomes.setdefault(review, request) != request):
+            if requests.setdefault(request, status) != status or review in outcomes:
                 raise ValueError
+            outcomes[review] = request
     if not outcomes or len(outcomes) != section["results"] or len(requests) != section["requests"]:
         raise ValueError
     known = {"completed", "failed", "blocked", "declined", "expired", "cancelled",
              "queued", "claimed"}
-    statuses = [requests[request] for request in outcomes.values()]
-    return statuses.count("completed"), sum(status not in known for status in statuses)
+    completed = {review: request for review, request in outcomes.items()
+                 if requests[request] == "completed"}
+    return completed, sum(requests[request] not in known for request in outcomes.values())
 
 
-def _lifecycle(report):
+def _completed_batches(completed, missing, incomplete, later, duplicates):
+    """One next step per review, even when a card has multiple findings."""
+    batches = {key: [] for key in ("inspect_incomplete_patch", "locate_evidence",
+                                   "compare_later_run", "compare_duplicates", "inspect_evidence")}
+    copies = set().union(*duplicates)
+    for review, request in completed.items():
+        if review in incomplete:
+            step = "inspect_incomplete_patch"
+        elif review in missing:
+            step = "locate_evidence"
+        elif review in later:
+            step = "compare_later_run"
+        elif review in copies:
+            step = "compare_duplicates"
+        else:
+            step = "inspect_evidence"
+        batches[step].append({"review_id": review, "request_id": request})
+    return batches
+
+
+def _lifecycle(report, *, preview=False):
     lifecycle = report["lifecycle"]
     old = lifecycle["old_results"]
     if type(old) is not int or old < 0 or report["days"] != 7:
@@ -60,19 +84,29 @@ def _lifecycle(report):
             raise ValueError
     missing = _ids(lifecycle["no_evidence_ids"])
     incomplete = _ids(lifecycle["patch_incomplete_ids"])
-    completed, unchecked = _originals(report)
+    links, unchecked = _originals(report)
+    completed = len(links)
     if max(len(missing | incomplete), len(later), completed + unchecked) > old:
         raise ValueError
     partial = (report["complete"] is not True or report["truncated"] is not False
                or bool(_list(report["unavailable"])))
+    batches = _completed_batches(links, missing, incomplete, later, duplicates)
+    if preview:
+        # IDs are opt-in and local. Do not return them to the evidence collector.
+        return dict(partial=partial, unknown_original_reviews=unchecked,
+                    pending_reviews=completed, batches=batches)
     unknown = partial or missing or incomplete or unchecked
     detail = (f"{old} open reviews aged 7d+, {completed} with a completed original, "
               f"{len(duplicates)} duplicate sets to compare, {len(later)} followed by a later run")
     if unknown:
-        detail += "; coverage or evidence incomplete"
+        detail += ". Coverage or evidence incomplete"
+    if completed:
+        detail += (". Preview with tend review aging --json | "
+                   "python3 scripts/reliability_queue.py --preview-completed")
     return dict(status="unknown" if unknown else "ok", detail=detail,
                 old_reviews=old, duplicate_candidate_sets=len(duplicates),
                 reviews_with_later_run=len(later), completed_original_pending_reviews=completed,
+                completed_original_steps={key: len(rows) for key, rows in batches.items()},
                 unknown_original_reviews=unchecked, reviews_without_evidence=len(missing),
                 incomplete_patches=len(incomplete), partial=partial)
 
@@ -120,6 +154,27 @@ def _recovery(report):
                 may_have_run=len(uncertain), partial=partial)
 
 
+def critical_recoveries(report):
+    """Count held originals at any age, including ones never claimed."""
+    if report.get("critical") is not True:
+        raise ValueError
+    partial = False
+    counts = {}
+    for name in ("claims", "queued"):
+        section = report[name]
+        rows = _list(section["items"])
+        partial |= section.get("more") is not False
+        counts[name] = len(rows)
+    held = sum(counts.values())
+    status = "problem" if held else "unknown" if partial else "ok"
+    detail = f"Held recoveries at any age, {counts['claims']} claimed and {counts['queued']} queued"
+    if held:
+        detail += ". Inspect tend review backlog --critical --plan before retrying"
+    if partial:
+        detail += ". Partial scan"
+    return dict(status=status, detail=detail, partial=partial, **counts)
+
+
 def queue_checks(aging: dict, backlog: dict) -> dict:
     """An unreadable source must not conceal findings from the other."""
     checks = {}
@@ -130,3 +185,22 @@ def queue_checks(aging: dict, backlog: dict) -> dict:
         except (KeyError, TypeError, ValueError, AttributeError):
             checks[name] = dict(status="unknown", detail=f"Missing or invalid {name} evidence")
     return checks
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Read tend review aging --json from stdin. No reviews are changed.")
+    parser.add_argument("--preview-completed", action="store_true", required=True,
+                        help="include review and original request IDs for local inspection")
+    parser.parse_args()
+    try:
+        plan = _lifecycle(json.load(sys.stdin), preview=True)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        print("Missing or invalid aging evidence", file=sys.stderr)
+        return 3
+    print(json.dumps(plan, indent=2))
+    return 3 if plan["partial"] or plan["unknown_original_reviews"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

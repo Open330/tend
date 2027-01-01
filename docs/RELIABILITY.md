@@ -45,6 +45,23 @@ failed live probe, run `python3 scripts/check-tend-readiness.py --expect-host AL
 | 2 | Command usage error. |
 | 3 | No problem was confirmed, but evidence is missing or inconclusive. |
 
+## Inspect pending reviews of completed requests
+
+The evidence report shows counts in `completed_original_steps`. For a local
+preview with IDs, use a single aging snapshot.
+
+```sh
+tend review aging --json | python3 scripts/reliability_queue.py --preview-completed
+```
+
+Each review appears once, even if several reviews share an original request.
+Inspect incomplete patches first, then locate evidence absent from the card,
+compare later runs and possible copies, and inspect the remaining evidence.
+Use `tend review show REVIEW_ID` to examine the result. No step records a
+decision. A reported completion does not verify any evidence. Exit 3 means
+the input is invalid or coverage is incomplete. Treat partial counts as
+lower bounds and keep the preview private.
+
 ## What each PR must show
 
 1. **Implemented.** The author records a failing example, the change,
@@ -74,3 +91,12 @@ approval, retirement or withdrawal.
 Post only aggregate counts, test conditions and links to reviewed evidence.
 Keep request bodies, host identifiers, private paths and credentials out of
 public records.
+
+## Held recoveries
+
+The independent `held` check runs `tend review backlog --critical --json` at
+all ages, including work that could have reached a recipient before a claim was
+recorded. Counts can overlap the older claims check. Inspect individual IDs
+with `tend review backlog --critical --plan` and look for a recipient turn,
+tool use, terminal error and final reply before deciding whether to retry.
+A closed recovery question does not prove that the original finished.
