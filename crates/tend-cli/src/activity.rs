@@ -28,6 +28,29 @@ fn hash(s: &[u8]) -> String {
     format!("{:x}", Sha256::digest(s))
 }
 
+fn tail_fingerprint(cmd: &str) -> String {
+    cmd.match_indices("tail -")
+        .find_map(|(at, _)| {
+            if cmd[..at].trim_end().ends_with('|') {
+                return None;
+            }
+            let mut parts = cmd[at + 6..].split_whitespace();
+            let arg = parts.next()?;
+            let count = if arg == "n" {
+                parts.next()?
+            } else {
+                arg.trim_start_matches('n')
+            };
+            count.parse::<usize>().ok()?;
+            let file = parts
+                .next()?
+                .split([';', '|', '&', '"', '\'', '`', ')'])
+                .next()?;
+            (!file.is_empty() && !file.starts_with('-')).then(|| hash(file.as_bytes()))
+        })
+        .unwrap_or_default()
+}
+
 impl State {
     fn observe(&mut self, v: &Value, now: u64) -> Option<String> {
         let name = v["tool_name"].as_str()?;
@@ -47,27 +70,7 @@ impl State {
             .or(input["code"].as_str())
             .or(input.as_str())
             .unwrap_or("");
-        let target = cmd
-            .match_indices("tail -")
-            .find_map(|(at, _)| {
-                if cmd[..at].trim_end().ends_with('|') {
-                    return None;
-                }
-                let mut parts = cmd[at + 6..].split_whitespace();
-                let arg = parts.next()?;
-                let count = if arg == "n" {
-                    parts.next()?
-                } else {
-                    arg.trim_start_matches('n')
-                };
-                count.parse::<usize>().ok()?;
-                let file = parts
-                    .next()?
-                    .split([';', '|', '&', '"', '\'', '`', ')'])
-                    .next()?;
-                (!file.is_empty() && !file.starts_with('-')).then(|| hash(file.as_bytes()))
-            })
-            .unwrap_or_default();
+        let target = tail_fingerprint(cmd);
         self.targets.push(target.clone());
         if self.targets.len() > 12 {
             self.targets.remove(0);
@@ -239,7 +242,7 @@ mod tests {
         }
         assert!(s
             .observe(
-                &json!({"tool_name":"Read","tool_response":"x".repeat(100000)}),
+                &json!({"tool_name":"Read","tool_response":"x".repeat(100_000)}),
                 501
             )
             .is_some());
