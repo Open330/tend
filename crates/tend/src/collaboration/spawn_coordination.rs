@@ -335,19 +335,35 @@ impl WorkerSpawnRecord {
             && self.room.host == token.target.room.host
             && self.socket == token.target.socket
     }
-    pub(super) fn incomplete_at(&self, pane: &str, socket: Option<&str>) -> bool {
-        !matches!(
-            self.phase,
-            WorkerSpawnPhase::Failed | WorkerSpawnPhase::SessionBound
-        ) && self.pane.as_deref() == Some(pane)
-            && self.socket.as_deref() == socket
+    // A hook can consume the grant after Observe. The next acquisition may
+    // never happen, so inventory and prune must also consult that binding.
+    // This is a read-only projection, never a new grant or a lease timeout.
+    fn effective_phase(&self, grants: &[super::purpose::PurposeGrant]) -> WorkerSpawnPhase {
+        if self.phase == WorkerSpawnPhase::PaneObserved {
+            if let (Some(fence), Some(pane)) = (&self.fence, &self.pane) {
+                if grants.iter().any(|g| {
+                    g.confirms_worker(
+                        &self.launch_id,
+                        fence,
+                        &self.room,
+                        self.agent_kind,
+                        pane,
+                        self.socket.as_deref(),
+                    )
+                }) {
+                    return WorkerSpawnPhase::SessionBound;
+                }
+            }
+        }
+        self.phase
     }
-
-    pub(super) fn incomplete_for(&self, p: &Participant) -> bool {
-        !matches!(
-            self.phase,
-            WorkerSpawnPhase::Failed | WorkerSpawnPhase::SessionBound
-        ) && (self.owner.same_session(p) || self.incomplete_at(&p.pane, p.socket.as_deref()))
+    fn incomplete_for(&self, p: &Participant, grants: &[super::purpose::PurposeGrant]) -> bool {
+        (self.owner.same_session(p)
+            || (self.pane.as_deref() == Some(&p.pane) && self.socket == p.socket))
+            && !matches!(
+                self.effective_phase(grants),
+                WorkerSpawnPhase::Failed | WorkerSpawnPhase::SessionBound
+            )
     }
     fn close(&mut self, detail: String) {
         self.phase = WorkerSpawnPhase::Failed;
@@ -638,17 +654,25 @@ impl CollaborationStore {
         }
         Ok(())
     }
+    pub(super) async fn unfinished_launch_for(
+        &self,
+        records: &[WorkerSpawnRecord],
+        p: &Participant,
+    ) -> bool {
+        let grants = self.purposes.read().await;
+        records.iter().any(|r| r.incomplete_for(p, &grants))
+    }
     pub async fn worker_spawn_records(&self) -> Vec<WorkerSpawnView> {
-        self.worker_spawns
-            .lock()
-            .await
+        let records = self.worker_spawns.lock().await;
+        let grants = self.purposes.read().await;
+        records
             .iter()
             .map(|r| WorkerSpawnView {
                 launch_id: r.launch_id.clone(),
                 room: r.room.clone(),
                 agent_kind: r.agent_kind,
                 role: r.role.clone(),
-                phase: r.phase,
+                phase: r.effective_phase(&grants),
                 pane: r.pane.clone(),
                 socket: r.socket.clone(),
                 detail: r.detail.clone(),
@@ -1298,6 +1322,55 @@ mod tests {
             record.lease_until = OffsetDateTime::now_utc() - time::Duration::seconds(1);
             store.persist_spawn(record).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn prune_sees_a_consumed_grant_before_the_next_acquisition() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let launch = ticket(acquire(&store, None).await);
+        let mut child = caller();
+        child.pane = "%2".into();
+        child.agent_session_id = "child".into();
+        child.agent_kind = AgentKind::Codex;
+        let mut records = store.worker_spawns.lock().await;
+        let r = &mut records[0];
+        r.phase = WorkerSpawnPhase::PaneObserved;
+        r.pane = Some(child.pane.clone());
+        r.socket.clone_from(&child.socket);
+        r.fence = Some(ProcessFence {
+            pid: 42,
+            birth: "old".into(),
+        });
+        let grant = serde_json::json!({
+            "id":launch.launch_id, "room":r.room, "kind":child.agent_kind,
+            "pane":child.pane, "socket":child.socket, "purpose":LaunchPurpose::Worker,
+            "fence":r.fence, "consumed_by": "child"
+        });
+        assert!(r.incomplete_for(&caller(), &[]));
+        for (key, value) in [
+            ("consumed_by", serde_json::Value::Null),
+            ("pane", serde_json::json!("%3")),
+            ("fence", serde_json::json!({"pid":42,"birth":"new"})),
+        ] {
+            let mut bad = grant.clone();
+            bad[key] = value;
+            assert!(r.incomplete_for(&child, &[serde_json::from_value(bad).unwrap()]));
+        }
+        store
+            .purposes
+            .write()
+            .await
+            .push(serde_json::from_value(grant).unwrap());
+        assert!(!store.unfinished_launch_for(&records, &caller()).await);
+        assert!(!store.unfinished_launch_for(&records, &child).await);
+        records[0].phase = WorkerSpawnPhase::Uncertain;
+        assert!(store.unfinished_launch_for(&records, &child).await);
+        records[0].phase = WorkerSpawnPhase::PaneObserved;
+        drop(records);
+        assert_eq!(
+            store.worker_spawn_records().await[0].phase,
+            WorkerSpawnPhase::SessionBound
+        );
     }
 
     #[tokio::test]
