@@ -73,6 +73,7 @@ pub mod fleet;
 pub mod fleet_decisions;
 mod fleet_wait;
 pub mod history;
+pub mod history_burst;
 pub mod home_board;
 pub mod hook_spool;
 pub mod ipc;

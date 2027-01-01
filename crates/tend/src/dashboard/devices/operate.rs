@@ -1768,10 +1768,18 @@ pub(super) async fn home(
     let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
         crate::dashboard::home::device_board_source(&state, 100, &actor, false, person.as_deref()),
-        crate::dashboard::decisions::device_history_json(&state, 100, false)
+        // Only the filtered history is common. Rebuild the board and
+        // permissions for each caller, and never retain a completed hit
+        // for a later refresh at this layer.
+        state.home_history.read(Duration::ZERO, async {
+            Ok::<_, std::convert::Infallible>(std::sync::Arc::new(
+                crate::dashboard::decisions::device_history_json(&state, 100, false).await,
+            ))
+        })
     );
     // Every host's cards and history combined: projected here, never read
     // back by the redactor (whose read-back limit would refuse a large one).
+    let Ok(history) = history;
     let mut projected = device_board(&board, Some(&history));
     projected["followup_work"] = state.devices.work_board(&device.id);
     projected["remote_approvals"] = json!(crate::dashboard::decisions::remote_approvals(

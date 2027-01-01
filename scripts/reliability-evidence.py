@@ -14,7 +14,7 @@ import sys
 
 from reliability_build import build
 from reliability_monitor import monitor
-from reliability_queue import queue_checks
+from reliability_queue import critical_recoveries, queue_checks
 from reliability_traffic import traffic
 
 
@@ -100,6 +100,7 @@ def scan(args):
     queue = evaluate(queue_checks, aging, backlog)
     checks["lifecycle"] = queue.get("lifecycle") if aging else None
     checks["recovery"] = queue.get("recovery") if backlog else None
+    checks["held"] = evaluate(critical_recoveries, tend("review", "backlog", "--critical"))
     health = tend("health", "--since", "1h", "--compare", "1h")
     checks["traffic"] = evaluate(traffic, health) if health else None
     daemon = tend("daemon", "status")

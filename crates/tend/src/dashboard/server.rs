@@ -156,6 +156,8 @@ pub struct AppState {
     /// requests. Entries are immutable behind an `Arc`, so handlers do not
     /// clone the full retained activity set.
     activity_ledger_cache: Arc<tokio::sync::Mutex<crate::activity::ActivityCache>>,
+    /// Shared only while a filtered Home history fetch is in flight.
+    pub(super) home_history: Arc<crate::history_burst::HistoryBurst<Arc<serde_json::Value>>>,
     /// Compact final response cache. This protects the daemon from multiple
     /// dashboard tabs rebuilding the same retained-history projection at once.
     timeline_summary_cache: Arc<tokio::sync::Mutex<TimelineSummaryCache>>,
@@ -294,6 +296,7 @@ impl AppState {
             activity_ledger_cache: Arc::new(tokio::sync::Mutex::new(
                 crate::activity::ActivityCache::default(),
             )),
+            home_history: Arc::default(),
             timeline_summary_cache: Arc::new(tokio::sync::Mutex::new(
                 TimelineSummaryCache::default(),
             )),

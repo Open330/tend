@@ -137,6 +137,22 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(self.check("fleet", expected)["status"], status)
         self.assertIn("--expect-host=a", sum(self.calls, []))
 
+    def test_steady_polling_counts_confirmed_hits_only(self):
+        counts = {"calls": 5200, "failed": 0, "boundary_calls": 150,
+                  "queue": {"calls": 5000, "conditional": {"hits": 4950, "samples": 5000}}}
+        self.answers["health"] = traffic(current={"coverage": "spanned", "counts": counts})
+        self.assertEqual(self.check("traffic")["status"], "problem")
+        counts["boundary_calls"] += 1
+        self.assertEqual(self.check("traffic")["status"], "ok")
+        counts["boundary_calls"] = 0
+        counts["queue"]["conditional"]["hits"] -= 1
+        self.assertEqual(self.check("traffic")["status"], "ok")
+
+        counts["queue"]["conditional"] = {"hits": 4900, "samples": 4900}
+        self.assertEqual(self.check("traffic")["status"], "problem")
+        counts["queue"]["conditional"] = {"hits": 4000, "samples": 4000}
+        self.assertEqual(self.check("traffic")["status"], "unknown")
+
     def test_traffic_anomaly_quiet_and_unavailable_differ(self):
         cases = [
             (traffic("elevated"), "problem"),
