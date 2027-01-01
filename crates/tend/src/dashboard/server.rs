@@ -501,6 +501,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/panes/{pane}/prompt", post(pane_prompt_handler))
         .route("/api/fleet/{host}/command", post(fleet_command_handler))
         .route("/api/panes/{pane}/abort", post(pane_abort_handler))
+        .route("/api/home/tell", post(home_tell_handler))
         .route("/api/work-metadata", put(work_metadata_put_handler))
         .route("/api/work-control/prompt", post(work_prompt_handler))
         .route("/api/work-control/up", post(work_up_handler))
@@ -2860,6 +2861,85 @@ async fn pane_prompt_handler(
             "submitted": delivered.submitted,
         }))
         .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeTellRequest {
+    pane: String,
+    /// The session the words are for.
+    session_id: String,
+    socket: Option<String>,
+    text: String,
+}
+
+/// `POST /api/home/tell`: what the person decided about a result, typed to
+/// the agent that filed it. Unlike the pane prompt it is gated as IPC
+/// `send_prompt` with `force: false`: that session, at its prompt, with no
+/// choice or permission request on its screen, judged while the pane is held.
+/// A refusal types nothing.
+async fn home_tell_handler(
+    State(state): State<AppState>,
+    Json(input): Json<HomeTellRequest>,
+) -> Response {
+    use crate::prompt_delivery::{deliver_prompt_holding, lock_pane, prompt_gate, PromptDelivery};
+    let pane = input.pane;
+    if input.text.trim().is_empty() || input.session_id.is_empty() {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "nothing to tell, or nobody to tell",
+        );
+    }
+    let backend = match control_backend(&state, &pane) {
+        Ok(backend) if backend.caps().send_text => backend,
+        Ok(backend) => {
+            return control_error(
+                StatusCode::NOT_IMPLEMENTED,
+                format!("{} backend does not support pane input", backend.kind()),
+            );
+        }
+        Err(failure) => return failure.into_response(),
+    };
+    let socket = match control_socket(&state, &backend, &pane, input.socket.as_deref()).await {
+        Ok(socket) => socket,
+        Err(failure) => return failure.into_response(),
+    };
+    let guard = lock_pane(&state.collaboration, &pane).await;
+    let agents = state.store.by_pane(&pane).await;
+    let gated = prompt_gate(
+        &state.store,
+        &backend,
+        &pane,
+        &agents,
+        socket.as_deref(),
+        Some(&input.session_id),
+    )
+    .await;
+    let socket = match gated {
+        Ok(socket) => socket,
+        Err(refused) => return control_error(StatusCode::CONFLICT, refused),
+    };
+    let delivered = deliver_prompt_holding(
+        guard,
+        &state.collaboration,
+        &state.store,
+        &agents,
+        backend,
+        PromptDelivery {
+            pane: &pane,
+            socket: socket.as_deref(),
+            text: &input.text,
+            submit: true,
+            origin: None,
+        },
+    )
+    .await;
+    match delivered {
+        Err(refused) => delivery_refused(refused, "pane input failed"),
+        Ok(delivered) => {
+            Json(json!({ "ok": true, "submitted": delivered.submitted })).into_response()
+        }
     }
 }
 
@@ -14572,6 +14652,65 @@ mod tests {
                 ("herdr:p1".to_string(), "\r".to_string()),
             ]
         );
+    }
+
+    /// `POST /api/home/tell` types only to the named session at its prompt.
+    #[tokio::test]
+    async fn home_tell_types_only_to_that_session_at_its_prompt() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let backend: SharedBackend = Arc::new(RecordingControlBackend {
+            sent: sent.clone(),
+            panes: Vec::new(),
+        });
+        let state = public_read_state("edit-pat").with_backend(backend);
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "asker".into(),
+            surface: None,
+            pane: Some("herdr:p1".into()),
+            cwd: None,
+        };
+        let at = OffsetDateTime::now_utc();
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        let app = router(state.clone());
+        let tell = |session: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/home/tell")
+                        .header(header::AUTHORIZATION, "Bearer edit-pat")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"pane": "herdr:p1", "session_id": session, "text": "chose A"})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(tell("someone-else").await, StatusCode::CONFLICT);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(tell("asker").await, StatusCode::OK);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id,
+                prompt: "busy now".into(),
+                at,
+            })
+            .await;
+        assert_eq!(tell("asker").await, StatusCode::CONFLICT);
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -830,11 +830,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::paths::canonicalize(dir.path()).unwrap();
         let home = root.join("home");
-        std::fs::create_dir_all(home.join("workspace/ix")).unwrap();
+        std::fs::create_dir_all(home.join("workspace").join("ix")).unwrap();
         Fixture {
             db: root.join("requests.sqlite3"),
             home: home.to_string_lossy().into_owned(),
-            repo: home.join("workspace/ix").to_string_lossy().into_owned(),
+            repo: home
+                .join("workspace")
+                .join("ix")
+                .to_string_lossy()
+                .into_owned(),
             _dir: dir,
         }
     }

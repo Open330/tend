@@ -51,6 +51,46 @@ to edit TOML (Tend's `config.toml`, Codex's `config.toml`): with an older
 Python, such as the one macOS ships, those two files are reported for a manual
 edit instead. `brew install python` gives a newer one.
 
+## Windows
+
+`install-tend.ps1` warns when it finds a Muxa install and changes none of it.
+The same script migrates it; run it from a normal PowerShell, as the user who
+ran Muxa. It needs Python 3.8+ (`winget install Python.Python.3.12`; 3.11+, or
+pip's bundled TOML parser, to edit Codex's and Tend's `config.toml`).
+
+```powershell
+irm https://raw.githubusercontent.com/Open330/tend/main/scripts/migrate-from-muxa.py -OutFile migrate-from-muxa.py
+python migrate-from-muxa.py -v       # the plan; nothing changes
+python migrate-from-muxa.py --apply
+```
+
+If Tend is not installed yet, apply first and then run `install-tend.ps1`
+([WINDOWS.md](WINDOWS.md)): an existing `%APPDATA%\tend` is never overwritten,
+so Muxa's data only moves while there is no Tend data. When both exist, both
+stay, the script names what only Muxa has, and you merge by hand.
+
+On Windows it covers, besides the files above:
+
+- `%APPDATA%\muxa` and `%LOCALAPPDATA%\muxa`;
+- the PowerShell profiles (also under a OneDrive Documents folder),
+  `~\.rmux.conf` and `%APPDATA%\rmux\rmux.conf`;
+- the Claude Code and Codex homes under `%APPDATA%\aas\profiles` (pass
+  `--claude-home` / `--codex-home` for others);
+- your running `muxad`, which it stops, and Muxa's logon tasks
+  `muxa-daemon-<SID>` and `muxa-restore`, which it unregisters after saving
+  each as XML in `%LOCALAPPDATA%`. Other tasks that mention muxa are only
+  listed.
+
+Where `muxa init` and `tend init` both ran, the Muxa hooks and managed blocks
+that Tend already has are removed instead of renamed, so nothing runs twice.
+Codex's trust records move with the hooks that remain; Codex asks again for any
+hook that had to be renamed.
+
+`muxa.exe` and `muxad.exe` in `~\.cargo\bin` are listed, not deleted: run
+`cargo uninstall muxa-cli muxad` once Tend works, and delete any
+`*.parked-*.exe` left behind. Then run `tend init --component
+restore-at-login` if you had restore at login.
+
 ## What the script does
 
 - Stops `muxad`, restarts a brew service under `tend` (or tells you how), and moves its launchd job or systemd unit (and the restore job, and `.d/` drop-ins in any user unit directory) to the Tend name.

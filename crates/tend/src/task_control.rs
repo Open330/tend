@@ -711,7 +711,7 @@ mod tests {
     fn request() -> TaskStartRequest {
         TaskStartRequest {
             prompt: "--flag-shaped prompt".into(),
-            selected: "/src/app".into(),
+            selected: crate::test_paths::abs("/src/app"),
             ..TaskStartRequest::default()
         }
     }
@@ -798,7 +798,7 @@ mod tests {
                 "--json",
                 "--dry-run",
                 "--cwd",
-                "/src/app",
+                &crate::test_paths::abs("/src/app"),
                 "--",
                 "--flag-shaped prompt"
             ]
@@ -817,7 +817,7 @@ mod tests {
                 "new",
                 "--json",
                 "--cwd",
-                "/src/app",
+                &crate::test_paths::abs("/src/app"),
                 "--agent",
                 "codex",
                 "--worktree",

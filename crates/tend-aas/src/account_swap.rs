@@ -1975,7 +1975,7 @@ mod prerequisite_tests {
         let file = dir.path().join("work.env");
         std::fs::write(&file, "TOKEN=x\n").unwrap();
         let profile: tend::accounts::AccountProfile = toml::from_str(&format!(
-            "name = \"work\"\nenv_file = \"{}\"\nenv = {{ CLAUDE_CONFIG_DIR = \"/w\" }}\n",
+            "name = \"work\"\nenv_file = '{}'\nenv = {{ CLAUDE_CONFIG_DIR = \"/w\" }}\n",
             file.display()
         ))
         .unwrap();
@@ -6475,17 +6475,22 @@ pub(crate) mod tests {
     fn a_panic_in_the_pool_starts_nothing_more_and_goes_on_after_the_started_finish() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (slow_done, later_started) = (AtomicBool::new(false), AtomicBool::new(false));
+        let blowing = AtomicBool::new(false);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             map_bounded(vec![0, 1, 2, 3], 2, |item| {
                 match item {
                     // Started first and still running when 1 blows up.
                     0 => {
+                        while !blowing.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         slow_done.store(true, Ordering::SeqCst);
                     }
+                    // No panic hook: printing a backtrace can outlast 0.
                     1 => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        panic!("item 1 blew up");
+                        blowing.store(true, Ordering::SeqCst);
+                        std::panic::resume_unwind(Box::new("item 1 blew up"));
                     }
                     _ => later_started.store(true, Ordering::SeqCst),
                 }
@@ -6955,8 +6960,15 @@ pub(crate) mod tests {
         );
         let aas = relaunch_line(&user, AgentKind::Codex, "019a", "b", BareMode::Wrap).unwrap();
         let home = account("home", "CODEX_HOME", "/h");
-        let profile = profile_relaunch_line(&user, AgentKind::Codex, "019a", &home).unwrap();
-        for line in [aas, profile] {
+        let profile = profile_relaunch_line(&user, AgentKind::Codex, "019a", &home);
+        // Windows has no `env`/`sh` for a configured account: refused.
+        let profile = if cfg!(windows) {
+            assert!(profile.is_err(), "{profile:?}");
+            None
+        } else {
+            Some(profile.unwrap())
+        };
+        for line in std::iter::once(aas).chain(profile) {
             assert!(
                 !line.contains("check_for_update_on_startup=false"),
                 "{line}"
@@ -8608,9 +8620,16 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         assert!(check.env.is_empty());
         // A wrapper named by path is the one asked; a frontend word is kept,
         // as the relaunch keeps it.
-        let line = LaunchLine::from_aas("/tmp/x/aas e a@zai claude --verbose").unwrap();
+        // Forward slashes: absolute on either platform, and the line's
+        // shell-word splitting keeps them.
+        let wrapper = if cfg!(windows) {
+            "C:/tmp/x/aas"
+        } else {
+            "/tmp/x/aas"
+        };
+        let line = LaunchLine::from_aas(&format!("{wrapper} e a@zai claude --verbose")).unwrap();
         let check = AccountCheck::new(&line, "b@zai", None, "/opt/bin/aas");
-        assert_eq!(check.program, "/tmp/x/aas");
+        assert_eq!(check.program, wrapper);
         assert_eq!(check.args, ["e", "b@zai", "claude", "--", "--version"]);
         // `aas`'s own options are asked about too (a fallback, a store), the
         // agent's arguments are not.
@@ -8696,6 +8715,8 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         }
     }
 
+    // Configured accounts relaunch through `env`/`sh`; Windows refuses them.
+    #[cfg(unix)]
     #[test]
     fn an_aas_started_agent_moves_onto_a_configured_account_without_aas() {
         let line = LaunchLine::from_aas_argv(
@@ -8729,6 +8750,8 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         );
     }
 
+    // Configured accounts relaunch through `env`/`sh`; Windows refuses them.
+    #[cfg(unix)]
     #[test]
     fn a_bare_codex_behind_node_keeps_its_own_binary_and_flags() {
         let line = LaunchLine::bare(
@@ -9733,9 +9756,15 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
         let bare = LaunchLine::bare("claude --dangerously-skip-permissions");
         assert!(same_aas_account(&bare).is_none());
         let profile = account("work", "CLAUDE_CONFIG_DIR", "/acct/work");
-        let command = profile_relaunch_line(&bare, AgentKind::ClaudeCode, "sid", &profile).unwrap();
-        assert!(command.contains("CLAUDE_CONFIG_DIR=/acct/work"));
-        assert!(!command.contains("aas"));
+        let command = profile_relaunch_line(&bare, AgentKind::ClaudeCode, "sid", &profile);
+        // Windows has no `env`/`sh` for a configured account: refused.
+        if cfg!(windows) {
+            assert!(command.unwrap_err().contains("this shell lacks"));
+        } else {
+            let command = command.unwrap();
+            assert!(command.contains("CLAUDE_CONFIG_DIR=/acct/work"));
+            assert!(!command.contains("aas"));
+        }
     }
 
     #[test]

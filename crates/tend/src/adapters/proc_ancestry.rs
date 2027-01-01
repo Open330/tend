@@ -51,15 +51,17 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
 
-/// Windows: one parent lookup through the shared process table. Hooks walk a
-/// whole snapshot instead (see `hook.rs`); this per-pid form serves the MCP
-/// ancestry recovery, which asks only a handful of times.
+/// Windows keeps a child's parent pid after that parent has exited and its
+/// pid has been reused, so this answers only while the process holding the pid
+/// was created no later than the child. Hooks walk a whole snapshot first (see
+/// `hook.rs`).
 #[cfg(windows)]
 pub fn parent_pid(pid: u32) -> Option<u32> {
-    crate::process_snapshot::read_parent_pid_map()
-        .get(&pid)
-        .copied()
+    windows::parent_pid(pid)
 }
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(not(any(unix, windows)))]
 pub fn parent_pid(_pid: u32) -> Option<u32> {
@@ -200,19 +202,26 @@ where
 /// own process tree. In particular a command whose parent became launchd or
 /// init (`nohup … &`, a double fork, a new `tmux` window) reads as
 /// [`Caller::Person`], whether an agent or an SSH session started it.
+///
+/// Windows does not reparent orphans, so a broken chain is refused there; a
+/// new rmux window, a program opened through Explorer and a forged parent
+/// (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) still read as the person, and an
+/// SSH session never does (`windows.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     /// An agent process is above it.
     Agent,
     /// No agent and, on macOS, no SSH session is above it, up to the root of
-    /// the process tree. On other systems an SSH session reads as this too.
+    /// the process tree. On Linux an SSH session reads as this too. On Windows
+    /// it means the chain reached the desktop or an rmux server.
     Person,
     /// macOS: no agent is above it, but it came in over SSH with a terminal.
     /// A person does that, and so can an agent: one on another host
     /// (`ssh -tt`), or one on this host through `ssh -tt localhost`, whose
     /// process is not above the command either.
     PersonOverSsh,
-    /// macOS: as [`Caller::PersonOverSsh`], without a terminal. A script of
+    /// macOS and Windows: as [`Caller::PersonOverSsh`], without a terminal that
+    /// can be told. A script of
     /// the person's, a Fleet relay and an agent all start one alike.
     SshNoTerminal,
 }
@@ -232,7 +241,11 @@ pub fn caller_in_ancestry(start_pid: u32) -> Option<Caller> {
         })?;
         Some(if agent { Caller::Agent } else { Caller::Person })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        caller_in_ancestry_since(start_pid, windows::born(start_pid)?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let seen = std::cell::RefCell::new(std::collections::HashMap::new());
         let lookup = |pid: u32| {
@@ -255,8 +268,32 @@ pub fn caller_in_ancestry(start_pid: u32) -> Option<Caller> {
     }
 }
 
+/// When `pid` was created, which with the pid names one process. Windows
+/// reuses pids quickly, so a caller noted at connect is checked against this
+/// later. `None` elsewhere, and when it cannot be read.
+#[must_use]
+pub fn process_born(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::born(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// [`caller_in_ancestry`] for the process of `start_pid` created at `born`
+/// ([`process_born`]).
+#[cfg(windows)]
+#[must_use]
+pub fn caller_in_ancestry_since(start_pid: u32, born: u64) -> Option<Caller> {
+    windows::caller(start_pid, born)
+}
+
 /// [`caller_in_ancestry`] over injected lookups.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn caller_with<P, A, T>(start_pid: u32, parent_of: P, argv_of: A, terminal: T) -> Option<Caller>
 where
     P: Fn(u32) -> Option<u32>,
@@ -297,11 +334,6 @@ fn terminal_root_parent_and_cmdline(pid: u32) -> Option<(Option<u32>, String)> {
     parse_terminal_root(&String::from_utf8_lossy(&output.stdout))
 }
 
-#[cfg(not(unix))]
-fn terminal_root_parent_and_cmdline(_pid: u32) -> Option<(Option<u32>, String)> {
-    None
-}
-
 /// `ps -o uid=,ppid=,args=` for one process, when it is root's `sshd` or
 /// `login`.
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -317,7 +349,7 @@ fn parse_terminal_root(row: &str) -> Option<(Option<u32>, String)> {
 /// Whether a process title is `sshd`'s. Its own `@notty` does not say whether
 /// this command has a terminal, since a shared connection names the terminals
 /// of its other sessions ([`has_terminal`] asks).
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn is_sshd(cmdline: &str) -> bool {
     let program = cmdline.split_whitespace().next().unwrap_or_default();
     matches!(
@@ -337,11 +369,6 @@ fn has_terminal(pid: u32) -> bool {
             let tty = String::from_utf8_lossy(&output.stdout);
             output.status.success() && !tty.trim().is_empty() && !tty.contains('?')
         })
-}
-
-#[cfg(not(unix))]
-fn has_terminal(_pid: u32) -> bool {
-    false
 }
 
 /// Whether a command line (NUL- or space-separated) runs an agent: any of
@@ -700,7 +727,7 @@ TracerPid:\t0
     }
 
     /// An SSH terminal is its own answer, never a plain person.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn a_person_over_ssh_is_told_from_one_at_this_host() {
         let answer = |entries: &[(u32, u32, &str)], terminal: bool| {

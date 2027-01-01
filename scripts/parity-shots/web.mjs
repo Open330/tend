@@ -170,6 +170,8 @@ async function run(viewport, scheme, lang) {
     blocked.push(`${suffix} ${method} ${scrub(new URL(route.request().url()).pathname)}`);
     return route.abort("blockedbyclient");
   });
+  // The shots are of the board's lanes, not the default "waiting first" list.
+  await context.addInitScript(() => localStorage.setItem("tend.home.cardLayout", "emphasis"));
   console.log(`web ${suffix}`);
   // On the phone viewport Playwright's pointer click times out on every
   // control (the board is its own scroller under a fixed shell), so the

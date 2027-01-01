@@ -647,7 +647,7 @@ impl RemoteWorkRunner for FakeWorkUp {
                     after: Vec::new(),
                     purpose: crate::collaboration::LaunchPurpose::Primary,
                 }],
-                cwd: "/repo".into(),
+                cwd: crate::test_paths::abs_path("/repo"),
                 window_id: None,
                 observed: Vec::new(),
                 invalidate: Vec::new(),
@@ -779,7 +779,10 @@ async fn a_queued_work_starts_under_its_lease_and_is_released_after() {
         ..
     } = serve_launches(dir.path(), Launch::Starts).await;
     let item = client
-        .work_queue_add(&new_work_request("k1", Some("/repo/webapp")))
+        .work_queue_add(&new_work_request(
+            "k1",
+            Some(&crate::test_paths::abs("/repo/webapp")),
+        ))
         .await
         .unwrap();
     let identity = identity_of(&item);
@@ -819,7 +822,10 @@ async fn a_launch_that_fails_after_registering_is_uncertain_and_suspended() {
         ..
     } = serve_launches(dir.path(), Launch::FailsAfterRegistering).await;
     let item = client
-        .work_queue_add(&new_work_request("k1", Some("/repo/webapp")))
+        .work_queue_add(&new_work_request(
+            "k1",
+            Some(&crate::test_paths::abs("/repo/webapp")),
+        ))
         .await
         .unwrap();
     let identity = identity_of(&item);
@@ -883,7 +889,10 @@ async fn a_work_started_elsewhere_first_fails_cleanly_and_is_final() {
         ..
     } = serve_launches(dir.path(), Launch::FindsItStarted).await;
     let item = client
-        .work_queue_add(&new_work_request("k1", Some("/repo/webapp")))
+        .work_queue_add(&new_work_request(
+            "k1",
+            Some(&crate::test_paths::abs("/repo/webapp")),
+        ))
         .await
         .unwrap();
     let failed = wait_for(&client, &item.id, |item| item.state.label() == "failed").await;
@@ -910,7 +919,7 @@ async fn a_retried_new_work_add_returns_the_first_item() {
     let launches = serve_launches(dir.path(), Launch::Starts).await;
     let client = &launches.client;
     // A fresh Work id is minted per resolution; the retry still matches.
-    let request = new_work_request("same-key", Some("/repo/webapp"));
+    let request = new_work_request("same-key", Some(&crate::test_paths::abs("/repo/webapp")));
     let (first, second) = tokio::join!(
         client.work_queue_add(&request),
         client.work_queue_add(&request)
@@ -945,7 +954,10 @@ async fn a_lease_release_that_failed_survives_clearing_and_is_written_later() {
     .await;
     let client = &launches.client;
     let item = client
-        .work_queue_add(&new_work_request("k1", Some("/repo/webapp")))
+        .work_queue_add(&new_work_request(
+            "k1",
+            Some(&crate::test_paths::abs("/repo/webapp")),
+        ))
         .await
         .unwrap();
     let identity = identity_of(&item);

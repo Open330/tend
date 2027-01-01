@@ -19,7 +19,7 @@ try {
   let page = browser.pages()[0];
   const start = performance.now();
   await page.goto(url + "/home#token=" + token);
-  const card = page.locator(".lane.needsYou .card.decision").filter({ hasText: "Publish the remote decision fixture?" });
+  const card = page.locator("#inspector .card.decision").filter({ hasText: "Publish the remote decision fixture?" });
   await card.waitFor({ state: "visible" });
   assert.match(await card.innerText(), /build/i);
   const found = performance.now();

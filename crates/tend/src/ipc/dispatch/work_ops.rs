@@ -385,6 +385,17 @@ async fn work_compose(
 pub(super) async fn declarer(ctx: &ServerCtx, conn: &mut Conn) -> crate::work_verify::Declarer {
     conn.collaboration_actor.observe_pane(&ctx.backends).await;
     let Some(pane) = conn.collaboration_actor.observed_pane.clone() else {
+        // Windows: agents often run outside any pane; one seen above the
+        // caller is not the operator.
+        if cfg!(windows)
+            && !conn.collaboration_actor.is_this_daemon()
+            && conn.collaboration_actor.ancestry_caller().await
+                == Some(crate::adapters::proc_ancestry::Caller::Agent)
+        {
+            return crate::work_verify::Declarer::Agent {
+                session_id: "unplaced-agent".into(),
+            };
+        }
         return crate::work_verify::Declarer::Operator;
     };
     ctx.store

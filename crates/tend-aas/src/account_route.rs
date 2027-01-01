@@ -461,6 +461,23 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn configured_accounts_are_refused_on_windows() {
+        let mut route = route(SpawnAccount::Auto);
+        route.profiles = vec![profile("work")];
+        let never = |_: &str, _: &str| -> Result<Vec<Candidate>, String> {
+            panic!("aas must not be queried")
+        };
+        assert!(matches!(
+            decide_with(&route, &[], never),
+            Err(NotRouted::Bare(reason)) if reason.contains("this shell lacks")
+        ));
+    }
+
+    // Configured accounts launch through `env`/`sh`; Windows refuses them
+    // (`configured_accounts_are_refused_on_windows`).
+    #[cfg(unix)]
     #[test]
     fn configured_accounts_route_without_aas() {
         let mut route = route(SpawnAccount::Auto);
@@ -484,6 +501,9 @@ mod tests {
         ));
     }
 
+    // Configured accounts launch through `env`/`sh`; Windows refuses them
+    // (`configured_accounts_are_refused_on_windows`).
+    #[cfg(unix)]
     #[test]
     fn auto_takes_the_best_ranked_configured_account_and_refuses_when_all_are_held() {
         let mut route = route(SpawnAccount::Auto);

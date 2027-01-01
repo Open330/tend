@@ -94,8 +94,8 @@ mod prompt_headline;
 pub mod provenance;
 pub mod provider_approval;
 pub mod task_control;
-#[cfg(test)]
-pub(crate) mod test_paths;
+#[doc(hidden)]
+pub mod test_paths;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod test_support;

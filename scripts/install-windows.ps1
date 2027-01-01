@@ -247,6 +247,44 @@ function StopTend([string]$dir) {
     }
 }
 
+# --- Muxa ---------------------------------------------------------------------
+# Tend was called Muxa and reads none of its names. What an install under that
+# name left behind is only reported here: moving it is the migration script's
+# job, run by the person, after reading its plan.
+$MigrationGuide = 'https://github.com/Open330/tend/blob/main/docs/MIGRATING_FROM_MUXA.md'
+
+function FindMuxa([string]$roaming, [string]$localData, [string]$userHome, [string]$documents) {
+    $found = @()
+    foreach ($data in @((Join-Path $roaming 'muxa'), (Join-Path $localData 'muxa'))) {
+        if (Test-Path -LiteralPath $data) { $found += $data }
+    }
+    foreach ($name in 'muxa.exe', 'muxad.exe') {
+        $exe = Join-Path $userHome ".cargo\bin\$name"
+        if (Test-Path -LiteralPath $exe) { $found += $exe }
+    }
+    foreach ($shell in 'PowerShell', 'WindowsPowerShell') {
+        foreach ($name in 'profile.ps1', 'Microsoft.PowerShell_profile.ps1') {
+            $file = Join-Path $documents "$shell\$name"
+            if ((Test-Path -LiteralPath $file) -and (Select-String -LiteralPath $file -SimpleMatch '>>> muxa managed (' -Quiet)) {
+                $found += "the muxa block in $file"
+            }
+        }
+    }
+    return $found
+}
+
+function WarnMuxa {
+    # A failed look must not fail an install.
+    try {
+        $found = @(FindMuxa $env:APPDATA $env:LOCALAPPDATA $env:USERPROFILE ([Environment]::GetFolderPath('MyDocuments')))
+        $found += @(Get-ScheduledTask -TaskName 'muxa-*' -ErrorAction SilentlyContinue | ForEach-Object { "the scheduled task $($_.TaskName)" })
+        $found += @(Get-Process -Name 'muxad' -ErrorAction SilentlyContinue | ForEach-Object { "a running muxad (pid $($_.Id))" })
+    } catch { return }
+    if (-not $found) { return }
+    Warn ("a Muxa install is still here ($($found -join '; ')). Tend does not read it and this installer did not change it. " +
+        "See the plan and migrate with scripts/migrate-from-muxa.py: $script:MigrationGuide")
+}
+
 # --- registrations ------------------------------------------------------------
 function TaskFor([string]$dir) {
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -473,7 +511,7 @@ function Install([string]$dir) {
             Say "added the Start menu shortcut $ShortcutPath"
         }
     }
-    if ($NoStart) { Say 'done (not started: -NoStart)'; return }
+    if ($NoStart) { Say 'done (not started: -NoStart)'; WarnMuxa; return }
     StartDaemon $dir
     if ($withApp) {
         if ($runForeign) {
@@ -487,6 +525,7 @@ function Install([string]$dir) {
         Say 'started tend-app; it is in the notification area (Windows may put it under the ^ arrow)'
     }
     Say 'done. In a new terminal, run tend init (inside an rmux pane) to wire agent hooks and key bindings.'
+    WarnMuxa
 }
 
 function Remove([string]$dir) {

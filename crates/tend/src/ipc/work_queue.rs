@@ -108,6 +108,11 @@ pub(super) async fn actor(
         if scan_empty && ctx.store.snapshot().await.iter().any(plan::live) {
             return QueueActor::Unknown;
         }
+        // Windows: a broken process chain leaves an agent in no pane, so
+        // "no pane" is the person only when ancestry says so too.
+        if cfg!(windows) && !stands_for_the_person(caller).await {
+            return QueueActor::Unknown;
+        }
         return QueueActor::Operator;
     };
     ctx.store
@@ -124,6 +129,14 @@ pub(super) async fn actor(
         .map_or(QueueActor::Operator, |agent| QueueActor::Agent {
             session_id: agent.session_id,
         })
+}
+
+/// Whether ancestry says the person connected.
+async fn stands_for_the_person(caller: &super::identity::CollaborationConnectionActor) -> bool {
+    if caller.is_this_daemon() {
+        return true;
+    }
+    caller.ancestry_caller().await == Some(crate::adapters::proc_ancestry::Caller::Person)
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,5 +1378,42 @@ pub fn wait_text(reason: WaitReason) -> &'static str {
         WaitReason::Launching => "another queued Work is starting",
         WaitReason::RetryLater => "it will be tried again shortly",
         WaitReason::StoreUnsaved => "tendd could not save the queue",
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::stands_for_the_person;
+    use crate::collaboration::CollaborationClientKind;
+    use crate::ipc::identity::CollaborationConnectionActor;
+
+    /// A pid this daemon cannot place, or one that is no longer the process
+    /// that connected, is not the person.
+    #[tokio::test]
+    async fn an_unplaced_or_replaced_caller_is_not_the_person() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let born = crate::adapters::proc_ancestry::process_born(pid);
+        child.wait().unwrap();
+        drop(child);
+        for (pid, born) in [(None, None), (Some(pid), None), (Some(pid), born)] {
+            let actor = CollaborationConnectionActor {
+                client_kind: CollaborationClientKind::Unknown,
+                caller_pid: pid,
+                caller_born: born,
+                caller_uid: None,
+                caller_gid: None,
+                executable: None,
+                observed_pane: None,
+                pane_evidence: None,
+                pane_observed: false,
+                pane_scan_ok: false,
+                request_panes: None,
+            };
+            assert!(!stands_for_the_person(&actor).await, "{pid:?}");
+        }
     }
 }
