@@ -946,10 +946,13 @@ fn awaiting_reply_after(
     response: &str,
     at: OffsetDateTime,
 ) -> Option<AwaitingReply> {
-    if agent.last_prompt_origin.is_some_and(asked_by_agent) {
-        return None;
-    }
-    question_in(agent, response, at)
+    let marker = question_in(agent, response, at)?;
+    // One already given to the person is theirs, however often it is told.
+    let given = agent
+        .awaiting_reply
+        .as_ref()
+        .is_some_and(|held| held.question == marker.question);
+    (given || !agent.last_prompt_origin.is_some_and(asked_by_agent)).then_some(marker)
 }
 
 /// The marker for what `response` asks, whoever it is for.
@@ -3113,7 +3116,9 @@ impl Store {
             if agent.last_prompt_at != prev_prompt_at {
                 // A late prompt that still began its turn.
                 agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
-            } else if let Some(question) = agent.question_kept_back(at) {
+            } else if let Some(question) =
+                agent.question_kept_back(at).filter(|_| !duplicate_prompt)
+            {
                 // Its turn is over, and its question is the person's after
                 // all when the prompt is not a peer's.
                 if !asked_by_agent(self.take_expected_prompt(agent, prompt, at)) {
@@ -12337,7 +12342,32 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle);
             assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
+            // The same answer told again changes nothing.
+            store.apply(&asks).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
         }
+
+        // A peer's late prompt told twice is still the peer's.
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        for text in ["peer", "peer again"] {
+            let token = store
+                .expect_prompt("%1", None, text, PromptOrigin::Peer)
+                .await;
+            assert!(token.is_some());
+        }
+        let again = prompt("peer again", 20);
+        for event in [&peer, &done, &tool(21), &asks, &again, &again] {
+            store.apply(event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_none());
     }
 
     /// Hooks out of order around a turn that ended without a response, and
