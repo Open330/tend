@@ -522,20 +522,36 @@ impl Agent {
         resumed
     }
 
-    /// The question of an idle row that was kept from the person because the
-    /// newest prompt known was a peer's, when a prompt at `at` is newer and
-    /// the answer came after it.
-    fn question_kept_back(&self, at: OffsetDateTime) -> Option<AwaitingReply> {
-        let answered = self.last_response_at.filter(|last| *last > at)?;
-        if self.state != AgentState::Idle
-            || self.awaiting_reply.is_some()
-            || !self.last_prompt_origin.is_some_and(asked_by_agent)
-            || self.last_prompt_at.is_some_and(|last| at <= last)
-            || self.last_input_after.is_some_and(|last| at < last)
-        {
-            return None;
+    /// Whether the newest prompt known is an agent's or a rule's and one at
+    /// `at` is newer, though its turn is already over.
+    fn follows_agent_prompt(&self, at: OffsetDateTime) -> bool {
+        self.state != AgentState::Stopped
+            && self.last_prompt_origin.is_some_and(asked_by_agent)
+            && self.last_prompt_at.is_none_or(|last| at > last)
+            && self.last_input_after.is_none_or(|last| at >= last)
+    }
+
+    /// Whether what a response at `at` asks is for an agent or a rule.
+    fn answers_agent(&self, at: OffsetDateTime) -> bool {
+        let person = self.stop_times.and_then(|times| times.person_prompt);
+        self.last_prompt_origin.is_some_and(asked_by_agent)
+            && !person.is_some_and(|person| {
+                at > person && self.last_prompt_at.is_none_or(|last| person > last)
+            })
+    }
+
+    /// The person's prompt at `at` turned out to be the one an idle row
+    /// answered: give them the question kept back until then.
+    fn give_question_back(&mut self, at: OffsetDateTime) {
+        let answered = self.last_response_at.filter(|last| *last > at);
+        if let (AgentState::Idle, None, Some(answered), Some(text)) = (
+            self.state,
+            &self.awaiting_reply,
+            answered,
+            self.last_response.as_deref(),
+        ) {
+            self.awaiting_reply = awaiting_reply_after(self, text, answered);
         }
-        question_in(self, self.last_response.as_deref()?, answered)
     }
 
     /// When the newest turn the agent itself reported over ended.
@@ -573,41 +589,49 @@ impl Agent {
             ended,
             recap: summary.filter(|_| self.recap.is_some()),
             ai_title: summary.filter(|_| self.ai_title.is_some()),
+            person_prompt: None,
         });
     }
 
     /// Whether the turn a prompt at `at` began is known to have ended: a
     /// provider record can be read before the prompt's own hook arrives.
-    /// A wait or error from before that end does not hold the row.
+    /// A wait from before that end does not hold the row.
     fn turn_already_ended(&self, at: OffsetDateTime) -> bool {
-        (self.state == AgentState::Idle || self.hold_is_over()) && self.ended_after(at)
+        (matches!(self.state, AgentState::Idle | AgentState::Error) || self.hold_is_over())
+            && self.ended_after(at)
     }
 
-    /// Whether the row shows a wait or error from before the newest end.
+    /// Whether the row shows a wait from before the newest end, or an error
+    /// from before the newest answer: a turn can end without one and leave
+    /// its error standing.
     fn hold_is_over(&self) -> bool {
-        matches!(
-            self.state,
-            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
-        ) && self
-            .state_source
-            .is_some_and(|source| self.ended_after(source.at))
+        self.state_source.is_some_and(|source| match self.state {
+            AgentState::WaitingInput | AgentState::WaitingChoice => self.ended_after(source.at),
+            AgentState::Error => self.last_response_at.is_some_and(|last| source.at < last),
+            _ => false,
+        })
     }
 
     /// Whether a stop at `at` is from before the current turn, or before the
     /// wait, error or end the row shows: hooks can arrive out of order, and it
     /// says nothing about the newer state.
     fn stop_is_late(&self, at: OffsetDateTime) -> bool {
-        let holds = matches!(
-            self.state,
-            AgentState::WaitingInput
-                | AgentState::WaitingChoice
-                | AgentState::Error
-                | AgentState::Stopped
-        );
-        let over = self.hold_is_over();
-        self.last_prompt_at.is_some_and(|prompt| at < prompt)
-            || (holds && !over && self.state_source.is_some_and(|source| at < source.at))
-            || (self.state != AgentState::Idle && !over && self.ended_after(at))
+        if self.last_prompt_at.is_some_and(|prompt| at < prompt) {
+            return true;
+        }
+        if self.hold_is_over() {
+            return false;
+        }
+        let before_state = self.state_source.is_some_and(|source| at < source.at);
+        match self.state {
+            AgentState::Idle => false,
+            // The turn the error is from can still report its answer.
+            AgentState::Error => before_state,
+            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Stopped => {
+                before_state || self.ended_after(at)
+            }
+            AgentState::Starting | AgentState::Working => self.ended_after(at),
+        }
     }
 
     /// What a tool call at `at` shows: work, unless it is from an earlier
@@ -667,6 +691,14 @@ pub struct StopTimes {
         with = "time::serde::rfc3339::option"
     )]
     pub ai_title: Option<OffsetDateTime>,
+    /// The newest prompt of the person that was reported only after its turn
+    /// had ended, so `last_prompt` can still be an earlier peer's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub person_prompt: Option<OffsetDateTime>,
 }
 
 /// How much an agent left running or scheduled when its turn ended. Counts
@@ -946,17 +978,9 @@ fn awaiting_reply_after(
     response: &str,
     at: OffsetDateTime,
 ) -> Option<AwaitingReply> {
-    let marker = question_in(agent, response, at)?;
-    // One already given to the person is theirs, however often it is told.
-    let given = agent
-        .awaiting_reply
-        .as_ref()
-        .is_some_and(|held| held.question == marker.question);
-    (given || !agent.last_prompt_origin.is_some_and(asked_by_agent)).then_some(marker)
-}
-
-/// The marker for what `response` asks, whoever it is for.
-fn question_in(agent: &Agent, response: &str, at: OffsetDateTime) -> Option<AwaitingReply> {
+    if agent.answers_agent(at) {
+        return None;
+    }
     let question = crate::awaiting_reply::classify(response)?;
     let since = match &agent.awaiting_reply {
         Some(existing) if existing.question == question => existing.since,
@@ -1757,7 +1781,13 @@ fn mutate_for_event(
             agent.last_prompt = Some(prompt.clone());
             agent.last_prompt_at = Some(at);
             if ended {
-                agent.state = AgentState::Idle;
+                // An error of the turn itself stands.
+                if agent.state != AgentState::Error
+                    || agent.hold_is_over()
+                    || agent.state_source.is_some_and(|source| source.at < at)
+                {
+                    agent.state = AgentState::Idle;
+                }
                 // Its own answer can ask; one from before it is answered.
                 if agent.last_response_at.is_none_or(|last| last < at) {
                     agent.awaiting_reply = None;
@@ -3083,7 +3113,10 @@ impl Store {
         // The end of a turn or session, as the agent itself told it. The
         // daemon's own guess carries its clock and is no proof.
         let ends = match ev {
-            AgentEvent::TurnStopped { .. } => agent.state == AgentState::Idle,
+            // A turn that failed shows its error past its end.
+            AgentEvent::TurnStopped { .. } => {
+                matches!(agent.state, AgentState::Idle | AgentState::Error)
+            }
             AgentEvent::SessionEnded { .. } => true,
             _ => false,
         };
@@ -3107,23 +3140,28 @@ impl Store {
             // a delivery can only describe the prompt that consumed it.
             let origin = self.take_expected_prompt(agent, &record.prompt, at);
             record.origin = origin;
+            let kept_back = agent.last_prompt_origin.is_some_and(asked_by_agent);
             agent.last_prompt_origin = Some(origin);
-            // Its turn can have ended already: what it asked was the peer's.
+            // Its turn can have ended already: what it asked was the peer's,
+            // or is the person's after all.
             if asked_by_agent(origin) {
                 agent.awaiting_reply = None;
+            } else if kept_back {
+                agent.give_question_back(at);
             }
         } else if let AgentEvent::PromptSubmitted { prompt, .. } = ev {
             if agent.last_prompt_at != prev_prompt_at {
                 // A late prompt that still began its turn.
                 agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
-            } else if let Some(question) =
-                agent.question_kept_back(at).filter(|_| !duplicate_prompt)
+            } else if !duplicate_prompt
+                && agent.follows_agent_prompt(at)
+                && !asked_by_agent(self.take_expected_prompt(agent, prompt, at))
             {
-                // Its turn is over, and its question is the person's after
-                // all when the prompt is not a peer's.
-                if !asked_by_agent(self.take_expected_prompt(agent, prompt, at)) {
-                    agent.awaiting_reply = Some(question);
-                }
+                // Its turn is over: only what it asks, now or in an answer
+                // still to come, is the person's after all.
+                let times = agent.stop_times.get_or_insert_default();
+                times.person_prompt = times.person_prompt.max(Some(at));
+                agent.give_question_back(at);
             }
         }
         // Unobserved one-shot CLI executions still carry the hook marker.
@@ -11993,6 +12031,35 @@ mod tests {
             assert_eq!(row.last_response.as_deref(), Some("new"));
         }
 
+        // A turn that ended without an answer under an older error ended all
+        // the same: its late prompt does not put it back to work. Its own
+        // error stands.
+        for (failed, observed) in [(8, false), (25, false), (25, true)] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            let error = AgentEvent::NotificationFired {
+                id: id("s"),
+                message: "failed".into(),
+                level: NotificationLevel::Error,
+                at: at(failed),
+            };
+            let end = stop(None, 30);
+            if observed {
+                let source = StateSource::ProviderRecord;
+                store.apply_observed(&error, source).await;
+                store.apply_observed(&end, source).await;
+            } else {
+                store.apply(&error).await;
+                store.apply(&tool(26)).await;
+                store.apply(&end).await;
+            }
+            for event in [&new, &old] {
+                store.apply(event).await;
+                let row = store.by_session("s").await.unwrap();
+                assert_ne!(row.state, AgentState::Working, "{failed} {observed}");
+            }
+        }
+
         // A tool call of an earlier turn answers nothing the new one asks,
         // whether or not that turn's stop has arrived.
         let done = AgentEvent::ToolCompleted {
@@ -12347,6 +12414,42 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.awaiting_reply().is_some(), theirs, "{order:?}");
         }
+
+        // The answer can come after the person's prompt and a bare stop, also
+        // across a daemon restart.
+        let bare = AgentEvent::TurnStopped {
+            id: id("s"),
+            response: None,
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: None,
+            idle_confirmed: false,
+            at: at(30),
+        };
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(0),
+            })
+            .await;
+        let token = store
+            .expect_prompt("%1", None, "peer", PromptOrigin::Peer)
+            .await;
+        assert!(token.is_some());
+        for event in [&tool(11), &peer, &done, &tool(21), &bare, &mine] {
+            store.apply(event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert!(row.awaiting_reply().is_none());
+        let saved = serde_json::to_value(store.snapshot().await).unwrap();
+        let store = Store::shared();
+        store.hydrate(serde_json::from_value(saved).unwrap()).await;
+        store.apply(&stop("Shall I continue?", 29)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Idle);
+        assert!(row.awaiting_reply().is_some());
 
         // A peer's late prompt told twice is still the peer's.
         let store = Store::shared();
