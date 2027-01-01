@@ -148,6 +148,15 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: TendDialogHandoff
     #expect(step(&other, agentOnPane("waiting_input", setup, id: standIn), start + 1) == .wait)
     #expect(step(&other, nil, start + 2) == .wait)
     #expect(step(&other, agentOnPane("working", id: "codex", kind: "codex", prompted: true), start + 3) == .drop)
+    // Another provider under the same stand-in id, which names the pane.
+    var sameRow = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    sameRow.markShown()
+    #expect(step(&sameRow, agentOnPane("waiting_input", setup, id: standIn), start + 1) == .wait)
+    #expect(step(&sameRow, agentOnPane("idle", id: standIn, kind: "codex"), start + 3) == .drop)
+    // Answer in Agent knows the provider before its first look.
+    var asked = TendDialogHandoff(pane: pane, origin: .action, agentSessionID: standIn, kind: "claude_code", at: start)
+    asked.markShown()
+    #expect(step(&asked, agentOnPane("working", id: "codex", kind: "codex", prompted: true), start + 1) == .drop)
     // No agent came back.
     var gone = TendDialogHandoff(pane: pane, origin: .start, at: start)
     gone.markShown()

@@ -37,9 +37,10 @@ struct TendDialogHandoff: Equatable {
         /// first-run dialogs are still on screen. Its first prompt tells.
         case starting
         /// Not the outcome the person was sent for: the pane or its agent
-        /// is gone, the agent stopped or failed, or another agent took the
-        /// pane.
+        /// is gone, or the agent stopped or failed.
         case ended
+        /// Another agent has the pane.
+        case replaced
     }
 
     let pane: TendWatchPaneIdentity
@@ -48,7 +49,8 @@ struct TendDialogHandoff: Equatable {
     /// The agent the handoff is for: the one asked about, or for a start
     /// the first agent seen on the pane. Another agent there ends it.
     private(set) var agentSessionID: String?
-    /// That agent's provider, once seen.
+    /// That agent's provider: a stand-in id names only the pane, so the
+    /// provider tells another agent there.
     private(set) var kind: String?
     /// The agent's startup dialogs are what the person answers: a start, or
     /// an action on a pane whose agent had not reported its session yet.
@@ -79,10 +81,11 @@ struct TendDialogHandoff: Equatable {
     /// and the app may hold that reading until its next one.
     static let unseenSettle: TimeInterval = 10
 
-    init(pane: TendWatchPaneIdentity, origin: Origin, agentSessionID: String? = nil, at now: Date = Date()) {
+    init(pane: TendWatchPaneIdentity, origin: Origin, agentSessionID: String? = nil, kind: String? = nil, at now: Date = Date()) {
         self.pane = pane
         self.origin = origin
         self.agentSessionID = agentSessionID
+        self.kind = kind
         startedAt = now
         lastTold = now
         startup = origin == .start || agentSessionID.map(Self.isPlaceholder) ?? false
@@ -111,10 +114,10 @@ struct TendDialogHandoff: Equatable {
     /// pane now (nil when there is none, or the pane is gone).
     mutating func look(at agent: Row?) -> Look {
         guard let agent else { return .ended }
+        if let kind, kind != agent.kind { return .replaced }
         if let bound = agentSessionID, bound != agent.sessionID {
             // The same agent under its own id is not another agent.
-            guard Self.isPlaceholder(bound), !Self.isPlaceholder(agent.sessionID),
-                  kind == nil || kind == agent.kind else { return .ended }
+            guard Self.isPlaceholder(bound), !Self.isPlaceholder(agent.sessionID) else { return .replaced }
         }
         let dialog = Self.isProviderDialog(state: agent.state, notification: agent.notification)
         if Self.liveStates.contains(agent.state) {
@@ -145,7 +148,7 @@ struct TendDialogHandoff: Equatable {
         case .ended where startup && agentSessionID.map(Self.isPlaceholder) ?? false:
             clearSince = nil
             return now.timeIntervalSince(lastTold) > Self.replacementWindow ? .drop : .wait
-        case .ended:
+        case .ended, .replaced:
             return .drop
         case .dialog:
             seenDialog = true
@@ -219,7 +222,7 @@ extension AppModel {
             select(.agent(hosted.id))
             return
         }
-        beginDialogHandoff(TendDialogHandoff(pane: pane, origin: .action, agentSessionID: hosted.agent.agentSessionID))
+        beginDialogHandoff(TendDialogHandoff(pane: pane, origin: .action, agentSessionID: hosted.agent.agentSessionID, kind: hosted.agent.kind))
         // Through the window's tabs, as Start opens its agent: pinned and in
         // front. Selecting the pane alone could be put back to the tab in
         // front (Home) before the tab bar followed it.

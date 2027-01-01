@@ -144,6 +144,8 @@ final class FirstRunTimingTests: XCTestCase {
         requireQuestionFirst(typeHere, events)
         phase("permission_on_home")
         shot("permission-on-home")
+        // Off for a moment after the return: the tab's terminal is let go.
+        require(waitEnabled(typeHere, 15), "Type Here stayed off on Home")
         click(typeHere)
         // "Stop Typing" shows with "Typing goes to this agent", once the
         // terminal is attached.
