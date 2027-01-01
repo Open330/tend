@@ -515,11 +515,31 @@ impl Agent {
             && self
                 .state_source
                 .is_some_and(|source| source.at < at || (idle && reported(source.source)));
+        // Work on supersedes an older quota, as with a prompt on time.
+        if resumed || self.state != AgentState::Error {
+            self.lift_codex_quota();
+        }
         if resumed {
             self.state = AgentState::Working;
             self.state_entered_at = at;
         }
         resumed
+    }
+
+    /// Drop the quota Codex's rollout or statusline told, which newer work
+    /// supersedes. Returns whether there was one.
+    fn lift_codex_quota(&mut self) -> bool {
+        let told = self.kind == AgentKind::Codex
+            && matches!(
+                self.rate_limit_source,
+                Some(RateLimitSource::CodexRollout | RateLimitSource::Statusline)
+            );
+        if told {
+            self.rate_limit_source = None;
+            self.rate_limit_scope = None;
+            self.rate_limited_until = None;
+        }
+        told
     }
 
     /// Whether the newest prompt known is an agent's or a rule's and one at
@@ -1715,23 +1735,12 @@ fn mutate_for_event(
         }
         _ => false,
     };
-    if newer_work
-        && agent.kind == AgentKind::Codex
-        && matches!(
-            agent.rate_limit_source,
-            Some(RateLimitSource::CodexRollout | RateLimitSource::Statusline)
-        )
-    {
-        agent.rate_limit_source = None;
-        agent.rate_limit_scope = None;
-        agent.rate_limited_until = None;
-        if agent.state == AgentState::Error {
-            agent.state = if agent.ended_after(at) {
-                AgentState::Idle
-            } else {
-                AgentState::Working
-            };
-        }
+    if newer_work && agent.lift_codex_quota() && agent.state == AgentState::Error {
+        agent.state = if agent.ended_after(at) {
+            AgentState::Idle
+        } else {
+            AgentState::Working
+        };
     }
     // A newer rollout record proves Codex resumed despite a missed prompt
     // hook. Ordinary tool hooks still preserve unrelated errors.
@@ -2703,6 +2712,21 @@ impl Store {
             .retain(|entry| entry.token != token);
     }
 
+    /// Whether a prompt an agent or a rule sent before the row's latest
+    /// answer has not been reported yet.
+    fn expects_agent_prompt(&self, agent: &Agent) -> bool {
+        let now = OffsetDateTime::now_utc();
+        self.expected_prompts.lock().unwrap().iter().any(|entry| {
+            entry.until > now
+                && entry.session == agent.session_id
+                && agent.pane.as_deref() == Some(entry.pane.as_str())
+                && asked_by_agent(entry.origin)
+                && agent
+                    .last_response_at
+                    .is_some_and(|last| entry.registered_at <= last)
+        })
+    }
+
     /// The origin of a prompt `agent` just reported at `at`: the oldest live
     /// registration for this session, pane, endpoint and exact text, made no
     /// later than the
@@ -3207,6 +3231,18 @@ impl Store {
             } else {
                 at
             };
+        }
+        // A question would become the person's only through a late prompt of
+        // theirs, while an agent's prompt sent before the answer is still
+        // unreported: the answer is most likely to that one.
+        if agent.last_prompt_origin.is_some_and(asked_by_agent)
+            && agent
+                .awaiting_reply
+                .as_ref()
+                .is_some_and(|marker| prev_question.as_ref() != Some(&marker.question))
+            && self.expects_agent_prompt(agent)
+        {
+            agent.awaiting_reply = None;
         }
         // Only an idle row asks: whatever moved it on (a prompt, a tool, an
         // error, the overrides above) retires the question.
@@ -12454,6 +12490,40 @@ mod tests {
         assert_eq!(row.state, AgentState::Error);
         assert!(row.rate_limit_source.is_some());
 
+        // A late prompt that begins its turn lifts an older quota like one on
+        // time, so a later error is not taken for it.
+        let notice = |level, seconds| AgentEvent::NotificationFired {
+            id: codex(),
+            level,
+            message: "note".into(),
+            at: at(seconds),
+        };
+        for level in [NotificationLevel::Info, NotificationLevel::NeedsInput] {
+            let store = Store::shared();
+            let mut older = capped.clone();
+            if let AgentEvent::RateLimited { at: time, .. } = &mut older {
+                *time = at(8);
+            }
+            let mut tool = started.clone();
+            if let AgentEvent::ToolStarted { at: time, .. } = &mut tool {
+                *time = at(23);
+            }
+            for event in [
+                &prompt("one", 0),
+                &older,
+                &notice(level, 21),
+                &prompt("two", 20),
+                &stop(Some("old"), 10),
+                &notice(NotificationLevel::Error, 22),
+                &tool,
+            ] {
+                store.apply(event).await;
+            }
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Error);
+            assert_eq!(row.rate_limit_source, None);
+        }
+
         for source in [StateSource::Hook, StateSource::ProviderRecord] {
             for tool in [&started, &completed] {
                 let store = Store::shared();
@@ -12607,6 +12677,9 @@ mod tests {
             }
             for event in [&peer, &done, &tool(21)].into_iter().chain(order) {
                 store.apply(event).await;
+                // Nor is it shown, and notified, until then.
+                let row = store.by_session("s").await.unwrap();
+                assert!(row.awaiting_reply().is_none(), "{order:?} {event:?}");
             }
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle, "{order:?}");
