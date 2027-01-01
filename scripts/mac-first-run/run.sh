@@ -16,15 +16,17 @@
 #
 #   scripts/mac-first-run/run.sh APP OUT_DIR
 #
-# CI only (.github/workflows/macos-app.yml, release.yml): it writes into the
-# runner's home, installs a stand-in `claude`, and drives the real mouse and
-# keyboard.
+# CI (.github/workflows/macos-app.yml, release.yml) or a test VM only, never a
+# person's Mac: it writes into the runner's home, installs a stand-in `claude`,
+# and drives the real mouse and keyboard.
 set -uo pipefail
 
-if [ "${CI:-}" != "true" ] || [ "${GITHUB_ACTIONS:-}" != "true" ] \
-   || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] || [ ! -d "${RUNNER_TEMP:-}" ] \
-   || [ "$(uname)" != Darwin ]; then
-  echo "mac first run: runs on a GitHub-hosted macOS runner only (it takes over the screen and changes the user's setup)" >&2
+# A test VM counts too, when asked for by name: virtual hardware only, so the
+# switch cannot turn this loose on a Mac someone uses.
+hosted_runner() { [ "${CI:-}" = true ] && [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; }
+test_vm() { [ "${MAC_FIRST_RUN_TEST_VM:-}" = 1 ] && [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ]; }
+if [ "$(uname)" != Darwin ] || [ ! -d "${RUNNER_TEMP:-}" ] || ! { hosted_runner || test_vm; }; then
+  echo "mac first run: runs on a GitHub-hosted macOS runner, or a throwaway macOS VM with MAC_FIRST_RUN_TEST_VM=1 and RUNNER_TEMP set (it takes over the screen and changes the user's setup)" >&2
   exit 2
 fi
 
@@ -201,7 +203,7 @@ checks = {
     "gh pr create ran": pr_created == "true",
     "Clean up removed the task's worktree": int(worktrees) == 1,
 }
-passed = status == "0" and failure is None and all(checks.values()) and "cleaned_up" in at \
+passed = status == "0" and failure is None and all(checks.values()) and "cleaned_up" in at and "questions_filter" in at \
     and at["cleaned_up"] <= float(limit)
 if not failure and "cleaned_up" in at and at["cleaned_up"] > float(limit):
     failure = f"launch to Clean up took {at['cleaned_up']}s (limit {limit}s)"
@@ -228,9 +230,13 @@ labels = {
     "first_dialog_drawn": "agent draws its first dialog", "first_dialog_in_app": "the agent's tab shows it",
     "answered_claude-theme": "answered: theme", "answered_claude-security": "answered: security notes",
     "answered_claude-trust": "answered: trust this folder", "prompt_reached": "task prompt reaches the agent",
-    "agent_done": "agent filed its result", "result_on_home": "result on Home",
+    "handoff_start": "the agent's tab takes typing", "returned_after_startup": "back on the task by itself",
+    "permission_on_home": "permission question on Home", "typing_on_home": "Type Here: typing on Home",
+    "answered_claude-permission": "answered: permission to write",
+    "agent_done": "agent filed its result", "stopped_typing": "Stop Typing", "result_on_home": "result on Home", "accept_enabled": "Accept result can be pressed",
     "accepted": "Accept → task Done", "commit_offered": "Create PR… offers Commit Them",
     "committed": "Commit Them", "pr_created": "Create PR (stand-in gh)", "cleaned_up": "Clean up",
+    "board": "(check) the board", "questions_filter": "(check) its Questions filter, after the panel over it closed",
 }
 lines = ["## Measured Mac first run", "",
          ("**PASS**" if passed else f"**FAIL**: {result['reason']}") +

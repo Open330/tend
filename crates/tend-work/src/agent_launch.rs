@@ -1171,6 +1171,47 @@ fn configure_session_hooks(
     }
 }
 
+/// The line the pane runs: the provider, with `env`, and with `tend` in reach
+/// when the session was given hooks that need it ([`with_tend_reachable`]).
+fn provider_line(
+    argv: &[String],
+    env: &[(&str, &str)],
+    hooks_need: Option<&Path>,
+) -> Result<String> {
+    let line = tend::shell::Dialect::native()
+        .exec_line_with_env(argv, env)
+        .map_err(anyhow::Error::msg)?;
+    Ok(match hooks_need {
+        Some(tend) => with_tend_reachable(line, tend),
+        None => line,
+    })
+}
+
+/// `line`, run with the folder of `tend` at the end of PATH when the pane's own
+/// PATH finds none, so the session's hooks run. The hook commands keep their
+/// plain text: Claude runs one that is also in the person's settings once.
+/// The look is made in a shell of its own, as a hook runs: a `tend` function
+/// of the pane's shell is not one a hook can use.
+/// Windows keeps its line: the installer puts `tend` on PATH there.
+fn with_tend_reachable(line: String, tend: &Path) -> String {
+    let dialect = tend::shell::Dialect::native();
+    let Some(folder) = tend
+        .parent()
+        .filter(|folder| folder.is_absolute())
+        .and_then(Path::to_str)
+        .filter(|folder| !folder.contains([':', '\0']))
+    else {
+        return line;
+    };
+    if dialect != tend::shell::Dialect::Posix || tend.file_name() != Some("tend".as_ref()) {
+        return line;
+    }
+    format!(
+        "sh -c 'command -v tend' >/dev/null 2>&1 || export PATH=\"$PATH\":{}; {line}",
+        dialect.quote(folder)
+    )
+}
+
 /// Whether the settings the launched Claude reads are known to carry tend's
 /// hooks. An account's folder is known only when its launch names it; what
 /// `aas` or an env file picks is not, and counts as missing: Claude runs a
@@ -1827,9 +1868,10 @@ fn start_once(
             launch_env.push(("TEND_SOCKET", socket));
         }
     }
-    let command = tend::shell::Dialect::native()
-        .exec_line_with_env(&launch.argv(), &launch_env)
-        .map_err(anyhow::Error::msg)?;
+    // The hooks given above are `tend` commands, and an app-only install puts
+    // no `tend` on PATH.
+    let hooks_need = has_cards.then(tend::work_control::resolve_tend_binary);
+    let command = provider_line(&launch.argv(), &launch_env, hooks_need.as_deref())?;
     // The surface is created holding a placeholder, and the provider only
     // replaces it once every mark is written: nothing the agent does, however
     // fast, can see its pane without its Work.
@@ -3299,6 +3341,59 @@ mod tests {
             given(claude, Primary, &["--", "--settings"], false).len(),
             4
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_finds_tend_when_its_path_has_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let script = |folder: &str, says: &str| {
+            let folder = root.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("tend");
+            std::fs::write(&file, format!("#!/bin/sh\necho {says} \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        let bundled = script("App's Helpers", "bundled");
+        let own = script("own", "own");
+        // The hook runs as Claude runs it: the plain command, in a shell of
+        // the session's.
+        let hook = tend::adapters::claude::hook_entry("stop")["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let argv = ["sh".to_owned(), "-c".into(), hook];
+        let env = [("TEND_LAUNCH_ID", "id")];
+        let plain = super::provider_line(&argv, &env, None).unwrap();
+        assert!(plain.starts_with("export TEND_LAUNCH_ID="), "{plain}");
+        let line = super::provider_line(&argv, &env, Some(&bundled)).unwrap();
+        // A function of the pane's shell is not a `tend` the hook can run.
+        let line = format!("tend() {{ echo function; }}; {line}");
+        let run = |path: String| {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &line])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(
+            run("/usr/bin:/bin".into()),
+            "bundled hook claude --event stop\n"
+        );
+        // The person's own `tend` is the one used when there is one.
+        assert_eq!(
+            run(format!("/usr/bin:/bin:{}", own.parent().unwrap().display())),
+            "own hook claude --event stop\n"
+        );
+        for unknown in ["tend", "/opt/other/tend-dev", "/a:b/tend"] {
+            assert_eq!(
+                super::with_tend_reachable("exec claude".into(), std::path::Path::new(unknown)),
+                "exec claude"
+            );
+        }
     }
 
     #[test]

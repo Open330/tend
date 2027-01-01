@@ -9,9 +9,10 @@ import XCTest
 ///   tab opens attached and focused (C9-B handoff), showing the provider's
 ///   first-run dialogs (a stand-in Claude draws the captured real ones) →
 ///   type each answer → back on Home in the task's panel by itself → the
-///   permission to write: Answer in Agent → Enter → back again → the
-///   result → Accept → Create PR… → Commit Them → Create PR (stand-in gh)
-///   → Clean up.
+///   permission to write, answered on Home: Type Here → Enter → Stop
+///   Typing → the result → Accept → Create PR… → Commit Them → Create PR
+///   (stand-in gh) → Clean up. Then, off the clock, the board and its
+///   Questions filter.
 ///
 /// Every phase is timed from launch, and every click and key the person
 /// makes is counted. scripts/mac-first-run/run.sh prepares the runner (clean
@@ -125,61 +126,56 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitEvent(events, "prompt", 60), "the task's prompt never reached the agent")
         phase("prompt_reached")
         // Accept on Home opens the task's panel; so does the handoff's return.
+        // An agent that asked before the return is already in the waiting
+        // list, and Home shows its question instead.
         let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
-        require(waitGone(element("tend.dialogHandoff.bar"), 30) && panel.waitForExistence(timeout: 10),
-                "answering the startup dialogs did not return to the task's panel on Home")
+        let typeHere = app.buttons["tend.home.typeHere"].firstMatch
+        require(waitGone(element("tend.dialogHandoff.bar"), 30), "answering the startup dialogs did not end the handoff")
+        let back = Date().addingTimeInterval(10)
+        while Date() < back, !panel.exists, !typeHere.exists { usleep(100_000) }
+        require(panel.exists || typeHere.exists, "answering the startup dialogs did not return to the task on Home")
+        if !panel.exists { note("the agent asked before Tend was back: Home showed the question at once") }
         phase("returned_after_startup")
         shot("returned")
 
-        // C9-B (b): a later dialog (the permission to write greeting.txt)
-        // is met on Home: Answer in Agent takes the person to it, typing,
-        // and back to the task once it is answered.
-        require(waitEvent(events, "show claude-permission", 60), "the agent never asked permission to write")
-        let answerInAgent = app.buttons.matching(NSPredicate(
-            format: "identifier IN %@", ["tend.task.answerDialog", "tend.home.answerDialog"]
-        )).firstMatch
-        require(answerInAgent.waitForExistence(timeout: 30), "Home showed no Answer in Agent for the permission dialog")
+        // A later dialog (the permission to write greeting.txt) comes to the
+        // person on Home: it joins the waiting list and shows its question
+        // with the agent's terminal, where Type Here answers it in place.
+        requireQuestionFirst(typeHere, events)
         phase("permission_on_home")
         shot("permission-on-home")
-        click(answerInAgent)
-        requireHandoff("Answer in Agent")
+        // Off for a moment after the return: the tab's terminal is let go.
+        require(waitEnabled(typeHere, 15), "Type Here stayed off on Home")
+        click(typeHere)
+        // "Stop Typing" shows with "Typing goes to this agent", once the
+        // terminal is attached.
+        let stopTyping = app.buttons["Stop Typing"].firstMatch
+        require(stopTyping.waitForExistence(timeout: 30), "Type Here did not attach the agent's terminal on Home")
+        require(!element("tend.dialogHandoff.bar").exists, "Type Here left Home for the agent's tab")
+        // The terminal takes the keyboard a moment after it is attached.
+        usleep(800_000)
+        phase("typing_on_home")
         answer([("claude-permission", [XCUIKeyboardKey.return])])
         require(waitEvent(events, "result", 60), "the agent never filed its result")
         phase("agent_done")
-        require(waitGone(element("tend.dialogHandoff.bar"), 30) && panel.waitForExistence(timeout: 10),
-                "answering the permission did not return to the task's panel on Home")
-        phase("returned_after_permission")
+        // Home keeps the terminal the person types in until they stop.
+        require(seesText("Answered. This agent is no longer waiting for you.", 30), "Home never said the permission was answered")
+        click(stopTyping)
+        require(waitGone(stopTyping, 10), "Stop Typing did not end the typing")
+        phase("stopped_typing")
 
-        // The result, in the task's panel.
-        var accept = app.buttons["Accept result"].firstMatch
-        if !accept.waitForExistence(timeout: 120) {
-            note("the task's panel showed no Accept result: closed it and looked on the board")
-            click(panel)
-            accept = app.buttons["Accept result"].firstMatch
-        }
+        // The result is next in the waiting list: nothing to look for.
+        let accept = app.buttons["Accept result"].firstMatch
         require(accept.waitForExistence(timeout: 60), "the result never showed on Home")
         phase("result_on_home")
         shot("result")
-        if !waitHittable(accept, 5) {
-            // The result's Accept in the panel the handoff returned to is
-            // not reachable here: Accept it on its card on the board.
-            note("the task panel's Accept result was not hittable at \(accept.frame): closed the panel and accepted on the board")
-            click(panel)
-            accept = app.buttons["Accept result"].firstMatch
-            require(accept.waitForExistence(timeout: 30), "the result is not on the board")
-        }
+        // Off while the card reads the changes, and it moves once they show.
+        require(waitSettled(accept, 30), "Accept result stayed off, or kept moving, on Home")
+        phase("accept_enabled")
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
-        // Accept on Home opens the task's panel, where Create PR… is (the
-        // card itself moves to Recent activity).
-        if panel.waitForExistence(timeout: 5) {
-            note("Accept opened the task's panel: no click on its Recent activity card (1 click saved)")
-        } else {
-            note("Accept did not open the task's panel: opened it from Recent activity")
-            let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "greeting.txt says hello")).firstMatch
-            require(card.waitForExistence(timeout: 30), "the accepted task is not under Recent activity")
-            click(card)
-        }
+        // Accept on Home opens the task's panel, where Create PR… is.
+        require(panel.waitForExistence(timeout: 10), "Accept did not open the task's panel")
         require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
         phase("accepted")
         // The finish row names the patch Accept bound (C9-B lead nit).
@@ -189,15 +185,6 @@ final class FirstRunTimingTests: XCTestCase {
         } else {
             note("the finish row names no bound patch")
         }
-        // C8-C: the task panel floats over the board here (the narrow
-        // window), the case where its controls were not hittable. The
-        // board under it is out of the accessibility tree; Close is not.
-        // Your turn's Questions filter: a lane control the panel never
-        // covers, so it only leaves the tree with the board.
-        let laneControl = app.radioButtons["Questions"].firstMatch
-        require(waitGone(laneControl, 5), "the task panel does not float over the board (or the board under it is still in the accessibility tree)")
-        require(waitHittable(panel, 5), "the floating task panel's Close is not hittable")
-
         // Create PR: the agent left greeting.txt uncommitted.
         click(createPR)
         let commit = app.buttons["Commit Them"].firstMatch
@@ -244,10 +231,84 @@ final class FirstRunTimingTests: XCTestCase {
         phase("cleaned_up")
         shot("cleaned-up")
 
-        // Closing the panel puts the board back in the accessibility tree
-        // (not the person's work: a check, off the click count).
-        if panel.exists { panel.click() }
-        require(waitHittable(laneControl, 10), "the board's Your turn filter did not come back to accessibility after closing the panel")
+        checkBoard(closing: panel)
+    }
+
+    /// The board, one step from Home (not the person's work here: a check,
+    /// off the click count). C8-C: in the narrow window the task panel
+    /// floats over it, the case where the panel's controls were not
+    /// hittable. The board under it is out of the accessibility tree; Close
+    /// is not, and closing brings the board back. Your turn's Questions
+    /// filter stands for the board: a lane control the panel never covers,
+    /// so it only leaves the tree with the board.
+    private func checkBoard(closing panel: XCUIElement) {
+        let counted = clicks
+        defer { clicks = counted }
+        click(panel)
+        // Its words name what only the board shows, when there is any.
+        let showBoard = app.buttons.matching(NSPredicate(
+            format: "label == %@ OR label ENDSWITH %@", "Show everything on the board", "set aside, notes and planned"
+        )).firstMatch
+        require(showBoard.waitForExistence(timeout: 10), "Home offers no way to the board")
+        click(showBoard)
+        let questions = app.radioButtons["Questions"].firstMatch
+        require(waitHittable(questions, 10), "the board's Questions filter is not reachable")
+        phase("board")
+        shot("board")
+        // Once Clean up has closed the task's window its card goes by the
+        // task's words, and a panel opened before that closes with the
+        // change: open the card that stays.
+        let card = app.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH %@ AND label CONTAINS %@", "Write a greeting", "greeting.txt says hello"
+        )).firstMatch
+        require(card.waitForExistence(timeout: 30), "the finished task is not on the board")
+        click(card)
+        require(panel.waitForExistence(timeout: 10), "the board's card did not open the task's panel")
+        require(waitGone(questions, 5), "the task panel does not float over the board (or the board under it is still in the accessibility tree)")
+        shot("panel-over-board")
+        click(panel)
+        require(waitHittable(questions, 10), "the board's Questions filter did not come back to accessibility after closing the panel")
+        click(questions)
+        require(waitSelected(questions, 5), "the Questions filter did not take the click")
+        phase("questions_filter")
+        shot("questions")
+    }
+
+    /// The question's own screen has to be the first thing Home shows for
+    /// it. The task's older panel (Answer in Agent) showing in between took
+    /// a click meant for the question: not waited out, it fails the run.
+    /// The watch runs before the question comes, so it is not late for it.
+    private func requireQuestionFirst(_ typeHere: XCUIElement, _ events: String) {
+        let older = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["tend.task.answerDialog", "tend.home.answerDialog"]
+        )).firstMatch
+        if hasEvent(events, "show claude-permission") {
+            note("the watch for the older panel began after the dialog was drawn")
+        }
+        let deadline = Date().addingTimeInterval(90)
+        var drawn: Date?, olderAt: Date?, shown: Date?
+        while Date() < deadline {
+            if drawn == nil, hasEvent(events, "show claude-permission") { drawn = Date() }
+            if drawn != nil, olderAt == nil, older.exists {
+                olderAt = Date()
+                shot("older-panel")
+            }
+            if typeHere.exists { shown = Date(); break }
+            usleep(50_000)
+        }
+        // The older panel has to be gone, too, once the question shows.
+        if olderAt == nil, older.exists { olderAt = Date() }
+        require(drawn != nil || hasEvent(events, "show claude-permission"), "the agent never asked permission to write")
+        guard let shown else { return require(false, "Home never showed the permission question with Type Here") }
+        note(String(format: "the question's screen showed %.1f s after the dialog was drawn", max(0, shown.timeIntervalSince(drawn ?? shown))))
+        if let olderAt {
+            // Fails the run, which still goes on: the rest is worth knowing.
+            let failure = String(format: "the task's older panel (Answer in Agent) showed after the dialog was drawn, until the question or with it, for %.1f s", max(0, shown.timeIntervalSince(olderAt)))
+            print("MAC-FIRST-RUN fail \(failure)")
+            continueAfterFailure = true
+            XCTFail(failure)
+            continueAfterFailure = false
+        }
     }
 
     // MARK: - The handoff
@@ -353,6 +414,20 @@ final class FirstRunTimingTests: XCTestCase {
         return waitAny([value, text(fragment)], seconds)
     }
 
+    /// Enabled, and in the same place for half a second.
+    private func waitSettled(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        var place = CGRect.null
+        var since = Date()
+        while Date() < deadline {
+            let now = element.exists && element.isEnabled ? element.frame : .null
+            if now != place { (place, since) = (now, Date()) }
+            if !now.isNull, Date().timeIntervalSince(since) >= 0.5 { return true }
+            usleep(150_000)
+        }
+        return false
+    }
+
     private func waitEnabled(_ element: XCUIElement, _ seconds: Double) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
@@ -366,6 +441,15 @@ final class FirstRunTimingTests: XCTestCase {
         let deadline = Date().addingTimeInterval(seconds)
         repeat {
             if element.exists, element.isHittable { return true }
+            usleep(200_000)
+        } while Date() < deadline
+        return false
+    }
+
+    private func waitSelected(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if element.isSelected || (element.value as? Int) == 1 { return true }
             usleep(200_000)
         } while Date() < deadline
         return false
@@ -393,13 +477,15 @@ final class FirstRunTimingTests: XCTestCase {
     private func waitEvent(_ path: String, _ event: String, _ seconds: Double) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
-            if let lines = try? String(contentsOfFile: path, encoding: .utf8),
-               lines.split(separator: "\n").contains(where: { $0.hasSuffix(" \(event)") }) {
-                return true
-            }
+            if hasEvent(path, event) { return true }
             usleep(250_000)
         }
         return false
+    }
+
+    private func hasEvent(_ path: String, _ event: String) -> Bool {
+        guard let lines = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+        return lines.split(separator: "\n").contains { $0.hasSuffix(" \(event)") }
     }
 
     // MARK: - Recording

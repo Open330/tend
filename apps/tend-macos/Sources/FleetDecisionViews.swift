@@ -8,6 +8,33 @@ import SwiftUI
 
 // MARK: - Feed
 
+/// Units that began to wait since tendd was last asked how it files what
+/// waits (`home_turn`). The units come with each event and that answer every
+/// few seconds, so without this a unit that just asked was on no list: Home
+/// showed the task's older panel, or that nothing was there, until the next
+/// read.
+struct FleetTurnArrivals: Equatable, Sendable {
+    /// tendd answers several readers from one board for up to two seconds
+    /// (`BOARD_REUSE`): an answer asked for sooner than this after the unit
+    /// began to wait may not know it yet.
+    static let settle: TimeInterval = 3
+
+    /// When each unit not yet filed began to wait.
+    private(set) var since: [String: Date] = [:]
+    private var waiting: Set<String> = []
+
+    mutating func note(waiting now: Set<String>, at date: Date) {
+        for id in now.subtracting(waiting) { since[id] = date }
+        waiting = now
+        since = since.filter { now.contains($0.key) }
+    }
+
+    /// tendd answered with a place for the units in `known`.
+    mutating func answered(asked: Date, known: Set<String>) {
+        since = since.filter { !known.contains($0.key) && asked < $0.value.addingTimeInterval(Self.settle) }
+    }
+}
+
 /// Reads this Mac's decision queue, or the review list from a daemon
 /// without it, and records what the person decides. Other hosts' human
 /// requests come from the console mailbox the app already reads; their open
@@ -15,15 +42,71 @@ import SwiftUI
 @MainActor
 final class FleetDecisionFeed: ObservableObject {
     @Published private(set) var turn: FleetTurnSummary?
+    @Published private var arrivals = FleetTurnArrivals()
+    /// Reads of the turn overlap (the schedule's, and one after each action):
+    /// an answer to an earlier one never replaces a later one's.
+    private var turnReads = (asked: 0, shown: 0)
     @Published private(set) var laterProblem: String?
 
     func loadTurn(_ client: TendIPCClient) async {
-        do {
-            let summary = try await client.homeTurn()
-            if turn != summary { turn = summary }
-        } catch {
-            if turn != nil { turn = nil }
+        let asked = Date()
+        let read = beginTurnRead()
+        let summary = try? await client.homeTurn()
+        ingestTurn(summary, asked: asked, read: read)
+    }
+
+    func beginTurnRead() -> Int {
+        turnReads.asked += 1
+        return turnReads.asked
+    }
+
+    /// The answer to the `homeTurn` begun as `read` at `asked`; nil when it
+    /// failed.
+    func ingestTurn(_ summary: FleetTurnSummary?, asked: Date, read: Int) {
+        guard read > turnReads.shown else { return }
+        turnReads.shown = read
+        if turn != summary { turn = summary }
+        guard let summary else { return }
+        var next = arrivals
+        next.answered(asked: asked, known: Set(summary.cards.keys))
+        if next != arrivals { arrivals = next }
+    }
+
+    /// The units on the board changed, maybe before tendd was asked again
+    /// how it files the ones that wait.
+    func noteUnits(_ works: [FleetWork], at now: Date = .now) {
+        var next = arrivals
+        next.note(waiting: Set(works.lazy.filter { $0.lane == .needsYou }.map(\.id)), at: now)
+        if next != arrivals { arrivals = next }
+    }
+
+    /// This unit began to wait after the turn on screen was read, which
+    /// therefore cannot say where it goes. One tendd has filed elsewhere
+    /// (put off, needs an account) is never unread.
+    func isUnread(_ unitID: String) -> Bool {
+        guard let turn else { return false }
+        return turn.cards[unitID] == nil && arrivals.since[unitID] != nil
+    }
+
+    /// Whether a unit that waits belongs in Your turn: tendd says so, or it
+    /// has not been asked since. Of `decisions`, those in Your turn count:
+    /// a wait that the agent's own question is about is that question, not a
+    /// second item.
+    func showsInYourTurn(_ work: FleetWork, decisions: [FleetDecision]) -> Bool {
+        guard let turn else { return true }
+        if let card = turn.cards[work.id] { return card.lane == "needs_you" }
+        guard isUnread(work.id) else { return false }
+        guard let focus = work.focus, focus.agent.awaitingReply != nil else { return true }
+        return !decisions.contains {
+            guard case .humanRequest = $0.source, !$0.isSystemAsk, $0.isYourTurn,
+                  turn.cards[$0.id]?.lane == "needs_you" else { return false }
+            return $0.askerAgentID == focus.id
         }
+    }
+
+    /// The units that wait and tendd's count does not have yet.
+    func unreadCount(_ works: [FleetWork], decisions: [FleetDecision]) -> Int {
+        works.count { $0.lane == .needsYou && isUnread($0.id) && showsInYourTurn($0, decisions: decisions) }
     }
 
     func later(_ client: TendIPCClient, id: String, choice: String?) async {

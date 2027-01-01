@@ -550,7 +550,10 @@ struct FleetHomeView: View {
             : shownCounts
         let partial = decisionFeed.turn.map { $0.counts.coverage == "partial" }
             ?? decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
-        let turnCount = decisionFeed.turn?.counts.yourTurn
+        // tendd's count, and the units it has not been asked about yet.
+        let turnCount = decisionFeed.turn.map {
+            $0.counts.yourTurn + decisionFeed.unreadCount(filtered ? allWorks : works, decisions: decisionFeed.decisions(model))
+        }
         let numbers = Dictionary(uniqueKeysWithValues: FleetLane.allCases.map { lane in
             (lane, FleetLaneNumber(
                 shown: lane == .needsYou && !filtered ? turnCount ?? shownCounts.count(lane) : shownCounts.count(lane),
@@ -563,8 +566,9 @@ struct FleetHomeView: View {
 
     /// The units on the board under the filters, without what was put off.
     private var activeWorks: [FleetWork] {
-        FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
-            .filter { $0.lane != .needsYou || shownIn($0.id, lane: "needs_you") }
+        let decisions = decisions
+        return FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
+            .filter { $0.lane != .needsYou || decisionFeed.showsInYourTurn($0, decisions: decisions) }
     }
 
     private var board: some View {

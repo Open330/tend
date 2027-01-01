@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend new` says in one line that the task gets its own worktree, and no longer mentions your Claude settings, which it does not change.
 
 ### Fixed
+- Tend for Mac: an agent that just asked is in Home's waiting list at once. For up to about five seconds Home left it out, and showed the task's older panel with Answer in Agent, or "Nothing here yet" when it was the only task, so a click could land on the wrong thing.
+- Tend for Mac: after Claude Code's first-run dialogs (text style, security notes, folder trust) Tend takes you back to the task on Home. It stayed on the agent's tab, because the agent's own session replaced the stand-in row it was listed under while the dialogs were up.
+- A Claude that Tend starts on a Mac with only the app installed reports to Tend. Its hooks are `tend` commands and no `tend` was on its PATH, so every one of them failed: Home did not learn that a permission had been answered, and showed the question as an unnamed wait.
 - On Windows, Tend notices that its activity file was replaced. It could keep showing the old entries, since Windows may give the new file the old creation time.
 - Tend for Windows: Home's newer buttons no longer fail. The window now forwards what a result changed (Review changes), Deny on a permission request, Keep, Seen, Close all, Older, Outside, triage, Dismiss seen and the check of a decision already sent. It does not offer what it still refuses: Create PR, Clean up and Allow once are done in a browser.
 - A prompt sent to an idle Claude or Codex (`tend_send_prompt`, or a decision made on Home) is refused when its screen shows a choice or a permission request that its state does not tell of yet. Its Enter would have answered that request.
@@ -37,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Windows: a read-only agy session could write `HEAD.`, `commondir.` or `name:stream` into its artifact directory, which Windows opens as the git file the check refuses. Those names are refused now.
-- Desktop notifications on Linux use zbus 6.11, which fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message.
+- Desktop notifications on Linux use zbus 6.12. It fixes RUSTSEC-2026-0740: another program of the same user could cut Tend off from D-Bus or use up its memory with one message. It also has the fix for RUSTSEC-2026-0752, a deadlock in D-Bus services.
 
 ## [0.10.99] - 2026-12-30
 

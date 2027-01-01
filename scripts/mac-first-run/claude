@@ -116,10 +116,12 @@ try:
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda n, _f: (event(f"signal {n}"), sys.exit(128 + n)))
     dialog("claude-theme")
+    # tendd lists the real Claude under its session, idle, before the
+    # dialogs are all answered (2.1.358), not after. So does this one.
+    record("session_start")
     dialog("claude-security")
     dialog("claude-trust", menu=True)
     trust_folder()
-    record("session_start")
     composer()
     event("composer")
     if not any(PROMPT in arg for arg in args):
@@ -137,7 +139,7 @@ try:
     # It works a moment, then asks to create the file, as Claude does
     # without bypass: the permission dialog comes after Start's dialogs
     # were answered and Tend went back to the task (C9-B), so the person
-    # meets it on Home and answers it through Answer in Agent.
+    # meets it on Home and answers it there, through Type Here.
     draw("Claude Code\n─────────────────\n> " + PROMPT + "\n\n✻ Thinking…\n")
     time.sleep(WORK_SECONDS)
     record("pre_tool_use", tool_name="Write")
