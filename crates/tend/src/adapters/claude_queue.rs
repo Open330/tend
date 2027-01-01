@@ -94,24 +94,47 @@ impl Queue {
             return;
         }
         let before = self.entries.len();
-        if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
+        // Claude puts a line of its own before another session's message.
+        let is_this = |entry: &QueuedPrompt| {
+            entry.text == text || (is_machine_text(&entry.text) && text.contains(&entry.text))
+        };
+        if let Some(index) = self.entries.iter().position(is_this) {
             self.entries.remove(index);
         } else {
-            // Several can arrive as one message, each on lines of its own.
+            // Several can arrive as one message, in order, each on lines of
+            // its own. Lines one entry accounts for are not another's.
             let lines = format!("\n{text}\n");
+            let mut rest = lines.as_str();
             self.entries.retain(|entry| {
-                entry.text.is_empty() || !lines.contains(&format!("\n{}\n", entry.text))
+                let found = rest.find(&format!("\n{}\n", entry.text));
+                match found {
+                    Some(at) if !entry.text.is_empty() => {
+                        // Keep the line break the next one starts with.
+                        rest = &rest[at + entry.text.len() + 1..];
+                        false
+                    }
+                    _ => true,
+                }
             });
         }
         let settled = before - self.entries.len();
         if settled > 0 {
             self.owed = self.owed.saturating_sub(settled);
+        } else if record["isMeta"] == true || record["isCompactSummary"] == true {
+            // Written by Claude around a message, not one from the queue.
         } else if self.owed > 0 {
+            // Taken from the queue but worded differently, as an expanded
+            // paste is: the oldest of its sort.
             self.owed -= 1;
-        } else if record["isMeta"] != true
-            && record["isCompactSummary"] != true
-            && !is_machine_text(text)
-        {
+            let machine = is_machine_text(text);
+            if let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| is_machine_text(&entry.text) == machine)
+            {
+                self.entries.remove(index);
+            }
+        } else if !is_machine_text(text) {
             self.clear();
         }
     }
@@ -173,6 +196,11 @@ impl QueueFollower {
         }
     }
 
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Read on and return the prompts waiting now, oldest first. A file that
     /// cannot be read has none.
     pub fn refresh(&mut self) -> Vec<QueuedPrompt> {
@@ -192,8 +220,8 @@ impl QueueFollower {
         let mut file = File::open(&self.path)?;
         let len = file.metadata()?.len();
         let (start, mut partial) = match self.offset {
-            Some(offset) if offset <= len && len - offset <= FIRST_READ_BYTES => (offset, false),
-            // First read, a replaced file, or too much at once.
+            Some(offset) if offset <= len => (offset, false),
+            // First read, or a replaced file.
             _ => {
                 self.queue.clear();
                 let start = len.saturating_sub(FIRST_READ_BYTES);
@@ -354,6 +382,49 @@ mod tests {
     }
 
     #[test]
+    fn a_reworded_delivery_settles_the_oldest_typed_prompt() {
+        let records = [
+            enqueue(NOTE),
+            enqueue("[Pasted text #1]"),
+            enqueue("next"),
+            dequeue(),
+            user("the pasted text in full"),
+        ];
+        assert_eq!(waiting(&records), ["next"]);
+    }
+
+    #[test]
+    fn another_sessions_message_settles_under_claudes_heading() {
+        let message = "<cross-session-message from=\"a\">hi</cross-session-message>";
+        let mut delivered = user(&format!(
+            "Another Claude session sent a message:\n{message}"
+        ));
+        delivered["isMeta"] = json!(true);
+        let records = [
+            enqueue(message),
+            enqueue("[Pasted text #1]"),
+            enqueue("next"),
+            dequeue(),
+            delivered,
+            // Nothing is owed any more, so this was typed at an empty queue.
+            user("hello"),
+        ];
+        assert!(waiting(&records).is_empty());
+    }
+
+    #[test]
+    fn lines_of_one_delivered_prompt_do_not_settle_another() {
+        let records = [
+            enqueue("review\nchanges"),
+            enqueue("test"),
+            enqueue("changes"),
+            dequeue(),
+            user("review\nchanges\ntest"),
+        ];
+        assert_eq!(waiting(&records), ["changes"]);
+    }
+
+    #[test]
     fn a_short_prompt_is_not_settled_by_a_longer_one_that_contains_it() {
         assert_eq!(
             waiting(&[
@@ -413,9 +484,14 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let filler = json!({"type":"assistant","text":"x".repeat(1024 * 1024)});
         append(&path, &[enqueue("too old")]);
-        append(&path, &vec![filler; 5]);
+        let filler = vec![filler; 5];
+        append(&path, &filler);
         append(&path, &[enqueue("recent")]);
-        assert_eq!(texts(&QueueFollower::new(path).refresh()), ["recent"]);
+        let mut follower = QueueFollower::new(path.clone());
+        assert_eq!(texts(&follower.refresh()), ["recent"]);
+        // What is known to wait outlasts any amount of output after it.
+        append(&path, &filler);
+        assert_eq!(texts(&follower.refresh()), ["recent"]);
     }
 
     #[test]

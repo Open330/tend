@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -18,11 +19,21 @@ use time::OffsetDateTime;
 
 use super::{collapse, PeekCell};
 
+/// How often to look for a session's transcript again: it may not have been
+/// written yet, and moving the session to another account starts a new copy.
+/// Looking visits every project directory, so not on every refresh.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
 /// Keeps each session's transcript followed while the overlay is open.
 pub(super) struct Queues {
     roots: Vec<PathBuf>,
     /// By session id.
-    followed: HashMap<String, QueueFollower>,
+    followed: HashMap<String, Followed>,
+}
+
+struct Followed {
+    looked: Instant,
+    transcript: Option<QueueFollower>,
 }
 
 impl Queues {
@@ -49,15 +60,24 @@ impl Queues {
     }
 
     fn of(&mut self, session_id: &str) -> Vec<QueuedPrompt> {
-        if !self.followed.contains_key(session_id) {
-            let Some(path) = find_transcript(session_id, &self.roots) else {
-                return Vec::new();
-            };
-            self.followed
-                .insert(session_id.to_owned(), QueueFollower::new(path));
+        let look = || find_transcript(session_id, &self.roots);
+        let followed = self
+            .followed
+            .entry(session_id.to_owned())
+            .or_insert_with(|| Followed {
+                looked: Instant::now(),
+                transcript: look().map(QueueFollower::new),
+            });
+        if followed.looked.elapsed() >= LOOK_AGAIN {
+            followed.looked = Instant::now();
+            let path = look();
+            if path.as_deref() != followed.transcript.as_ref().map(QueueFollower::path) {
+                followed.transcript = path.map(QueueFollower::new);
+            }
         }
-        self.followed
-            .get_mut(session_id)
+        followed
+            .transcript
+            .as_mut()
             .map(QueueFollower::refresh)
             .unwrap_or_default()
     }
