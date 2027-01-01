@@ -498,7 +498,7 @@ impl Agent {
     fn begin_turn_late(&mut self, prompt: &str, at: OffsetDateTime) -> bool {
         if self.state == AgentState::Stopped
             || self.last_prompt_at.is_some_and(|last| at <= last)
-            || self.last_input_after.is_some_and(|last| at <= last)
+            || self.last_input_after.is_some_and(|last| at < last)
             || self.ended_at().is_some_and(|ended| at <= ended)
         {
             return false;
@@ -524,8 +524,8 @@ impl Agent {
 
     /// Date a row saved before `stop_times` existed. An idle or ended state
     /// the agent reported says when it ended, and its recap and title came by
-    /// then. Else they most likely came by its latest answer or prompt, or at
-    /// least before it was last heard from.
+    /// then. Else they most likely came before the row's present state, its
+    /// latest answer or its latest prompt.
     fn date_stops(&mut self) {
         if self.stop_times.is_some() {
             return;
@@ -544,10 +544,10 @@ impl Agent {
                     .max(self.state_entered_at)
                     .max(self.last_response_at.unwrap_or(source.at))
             });
-        let summary = ended
-            .or(self.last_prompt_at.max(self.last_response_at))
-            .or(self.last_event_at)
-            .or(self.state_source.map(|source| source.at));
+        let summary = ended.or(self
+            .last_prompt_at
+            .max(self.last_response_at)
+            .max(Some(self.state_entered_at)));
         self.stop_times = Some(StopTimes {
             ended,
             recap: summary.filter(|_| self.recap.is_some()),
@@ -12006,19 +12006,40 @@ mod tests {
         let row = store.by_session("s").await.unwrap();
         assert_eq!(row.recap.as_deref(), Some("recap 30"));
 
-        // Nor does a turn before the last answer replace that answer's.
-        let store = Store::shared();
-        store.apply(&prompt("one", 0)).await;
-        store.apply(&stop(Some("new"), 30)).await;
-        store.apply(&tool(41)).await;
-        let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
-        saved[0].as_object_mut().unwrap().remove("stop_times");
-        let store = Store::shared();
-        store.hydrate(serde_json::from_value(saved).unwrap()).await;
-        store.apply(&old).await;
-        let row = store.by_session("s").await.unwrap();
-        assert_eq!(row.recap.as_deref(), Some("recap 30"));
-        assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+        // Nor does a turn before the last end replace that one's.
+        for response in [Some("new"), None] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store.apply(&stop(response, 30)).await;
+            store.apply(&tool(41)).await;
+            let mut saved = serde_json::to_value(store.snapshot().await).unwrap();
+            saved[0].as_object_mut().unwrap().remove("stop_times");
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            store.apply(&old).await;
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.recap.as_deref(), Some("recap 30"));
+            assert_eq!(row.ai_title.as_deref(), Some("title 30"));
+        }
+
+        // A prompt as old as the session start before it still begins a turn.
+        for order in [[&old, &new], [&new, &old]] {
+            let store = Store::shared();
+            store.apply(&prompt("one", 0)).await;
+            store
+                .apply(&AgentEvent::Started {
+                    id: id("s"),
+                    at: at(20),
+                })
+                .await;
+            store.apply(&tool(21)).await;
+            for event in order {
+                store.apply(event).await;
+            }
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Working);
+            assert_eq!(row.last_prompt_at, Some(at(20)));
+        }
 
         // Nor after a late stop had dated that row's end back.
         let store = Store::shared();
