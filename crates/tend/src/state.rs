@@ -11765,6 +11765,7 @@ mod tests {
     /// What the new turn already did stands when both the old turn's stop
     /// and its own prompt arrive after it.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one sequence of short scenarios sharing its event builders
     async fn a_late_prompt_and_stop_keep_what_the_new_turn_reached() {
         let base = datetime!(2026-12-25 01:00:00 UTC);
         let at = |seconds| base + time::Duration::seconds(seconds);
