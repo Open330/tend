@@ -1112,10 +1112,11 @@ arrives.
 
 `stop_times` is additive and optional: `ended` is the latest `turn_stopped`,
 `recap` and `ai_title` are when the values held now were reported, and
-`person_prompt` is the latest prompt of the person reported only after its turn
-had ended. The daemon uses them to keep a stop that arrives late from
-replacing newer values. It can be empty; a row saved by an older version has
-none.
+`person_prompt` and `agent_prompt` are the latest prompts of the person, and of
+an agent or a rule, reported only after their turn had ended. The daemon uses
+them to keep a stop that arrives late from replacing newer values, and to tell
+whose question an answer asks. It can be empty; a row saved by an older version
+has none.
 
 `background` (capability `background_work_v1`) is additive and optional:
 `{ "shells": 1, "agents": 0, "others": 0, "scheduled": 0 }`, what the agent

@@ -533,11 +533,12 @@ impl Agent {
 
     /// Whether what a response at `at` asks is for an agent or a rule.
     fn answers_agent(&self, at: OffsetDateTime) -> bool {
-        let person = self.stop_times.and_then(|times| times.person_prompt);
+        let times = self.stop_times.unwrap_or_default();
+        let newest = self.last_prompt_at.max(times.agent_prompt);
         self.last_prompt_origin.is_some_and(asked_by_agent)
-            && !person.is_some_and(|person| {
-                at >= person && self.last_prompt_at.is_none_or(|last| person > last)
-            })
+            && !times
+                .person_prompt
+                .is_some_and(|person| at >= person && newest.is_none_or(|last| person > last))
     }
 
     /// The person's prompt at `at` turned out to be the one an idle row
@@ -590,6 +591,7 @@ impl Agent {
             recap: summary.filter(|_| self.recap.is_some()),
             ai_title: summary.filter(|_| self.ai_title.is_some()),
             person_prompt: None,
+            agent_prompt: None,
         });
     }
 
@@ -699,6 +701,14 @@ pub struct StopTimes {
         with = "time::serde::rfc3339::option"
     )]
     pub person_prompt: Option<OffsetDateTime>,
+    /// The same of an agent or a rule: an older prompt of the person no
+    /// longer has the question.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub agent_prompt: Option<OffsetDateTime>,
 }
 
 /// How much an agent left running or scheduled when its turn ended. Counts
@@ -1725,7 +1735,8 @@ fn mutate_for_event(
     }
     // A newer rollout record proves Codex resumed despite a missed prompt
     // hook. Ordinary tool hooks still preserve unrelated errors.
-    if agent.kind == AgentKind::Codex
+    if newer_work
+        && agent.kind == AgentKind::Codex
         && agent.state == AgentState::Error
         && at > agent.last_activity_at
         && matches!(ev, AgentEvent::ToolStarted { tool, .. } if tool == "codex rollout activity")
@@ -3163,15 +3174,20 @@ impl Store {
             if agent.last_prompt_at != prev_prompt_at {
                 // A late prompt that still began its turn.
                 agent.last_prompt_origin = Some(self.take_expected_prompt(agent, prompt, at));
-            } else if !duplicate_prompt
-                && agent.follows_agent_prompt(at)
-                && !asked_by_agent(self.take_expected_prompt(agent, prompt, at))
-            {
-                // Its turn is over: only what it asks, now or in an answer
-                // still to come, is the person's after all.
+            } else if !duplicate_prompt && agent.follows_agent_prompt(at) {
+                // Its turn is over: only whose question that is, now or in an
+                // answer still to come, can change.
+                let by_agent = asked_by_agent(self.take_expected_prompt(agent, prompt, at));
                 let times = agent.stop_times.get_or_insert_default();
-                times.person_prompt = times.person_prompt.max(Some(at));
-                agent.give_question_back(at);
+                if by_agent {
+                    times.agent_prompt = times.agent_prompt.max(Some(at));
+                    if times.person_prompt <= times.agent_prompt {
+                        agent.awaiting_reply = None;
+                    }
+                } else {
+                    times.person_prompt = times.person_prompt.max(Some(at));
+                    agent.give_question_back(at);
+                }
             }
         }
         // Unobserved one-shot CLI executions still carry the hook marker.
@@ -12363,6 +12379,7 @@ mod tests {
     /// A Codex turn that ended at its quota stays so through its own late
     /// tool call and prompt, whichever way they arrive.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn late_work_does_not_lift_the_quota_a_turn_ended_at() {
         let base = datetime!(2026-12-25 01:00:00 UTC);
         let at = |seconds| base + time::Duration::seconds(seconds);
@@ -12407,6 +12424,36 @@ mod tests {
             message: None,
             at: at(25),
         };
+        // The rollout can tell the failure and the work after it, too.
+        let failed = AgentEvent::NotificationFired {
+            id: codex(),
+            level: NotificationLevel::Error,
+            message: "stream error".into(),
+            at: at(26),
+        };
+        let rollout = AgentEvent::ToolStarted {
+            id: codex(),
+            tool: "codex rollout activity".into(),
+            subagent: None,
+            command: None,
+            at: at(27),
+        };
+        let store = Store::shared();
+        for event in [&prompt("one", 0), &capped, &stop(None, 30), &failed] {
+            store.apply(event).await;
+        }
+        store
+            .apply_observed(&rollout, StateSource::ProviderRecord)
+            .await;
+        for event in [&prompt("two", 20), &stop(Some("old"), 10)] {
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Error);
+            store.apply(event).await;
+        }
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(row.state, AgentState::Error);
+        assert!(row.rate_limit_source.is_some());
+
         for source in [StateSource::Hook, StateSource::ProviderRecord] {
             for tool in [&started, &completed] {
                 let store = Store::shared();
@@ -12437,6 +12484,7 @@ mod tests {
     /// however late, shows that it was theirs. The peer's own stays the
     /// peer's.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn a_late_prompt_keeps_no_question_from_the_person() {
         let base = OffsetDateTime::now_utc() + time::Duration::minutes(1);
         let at = |seconds| base + time::Duration::seconds(seconds);
@@ -12534,6 +12582,41 @@ mod tests {
             let row = store.by_session("s").await.unwrap();
             assert_eq!(row.state, AgentState::Idle);
             assert!(row.awaiting_reply().is_some());
+        }
+
+        // A peer's prompt after the person's, also late, takes the question,
+        // whichever of the two is told first and also across a restart.
+        let (later, asks_later) = (prompt("peer again", 40), stop("Shall I continue?", 50));
+        for order in [
+            [&bare, &mine, &tool(41), &asks_later, &later],
+            [&bare, &mine, &tool(41), &later, &asks_later],
+            [&bare, &tool(41), &asks_later, &later, &mine],
+        ] {
+            let store = Store::shared();
+            store
+                .apply(&AgentEvent::Started {
+                    id: id("s"),
+                    at: at(0),
+                })
+                .await;
+            for text in ["peer", "peer again"] {
+                let token = store
+                    .expect_prompt("%1", None, text, PromptOrigin::Peer)
+                    .await;
+                assert!(token.is_some());
+            }
+            for event in [&peer, &done, &tool(21)].into_iter().chain(order) {
+                store.apply(event).await;
+            }
+            let row = store.by_session("s").await.unwrap();
+            assert_eq!(row.state, AgentState::Idle, "{order:?}");
+            assert!(row.awaiting_reply().is_none(), "{order:?}");
+            let saved = serde_json::to_value(store.snapshot().await).unwrap();
+            let store = Store::shared();
+            store.hydrate(serde_json::from_value(saved).unwrap()).await;
+            store.apply(&asks_later).await;
+            let row = store.by_session("s").await.unwrap();
+            assert!(row.awaiting_reply().is_none(), "{order:?}");
         }
 
         // A peer's late prompt told twice is still the peer's.
