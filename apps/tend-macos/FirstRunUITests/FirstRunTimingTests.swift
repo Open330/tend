@@ -244,7 +244,13 @@ final class FirstRunTimingTests: XCTestCase {
     private func checkBoard(closing panel: XCUIElement) {
         let counted = clicks
         defer { clicks = counted }
-        click(panel)
+        // Clean up removes the task's window, and its panel closes with it
+        // once the agent's row goes: at once with the real Claude.
+        if waitGone(panel, 3) {
+            note("the task's panel closed by itself after Clean up")
+        } else {
+            click(panel)
+        }
         // Its words name what only the board shows, when there is any.
         let showBoard = app.buttons.matching(NSPredicate(
             format: "label == %@ OR label ENDSWITH %@", "Show everything on the board", "set aside, notes and planned"
