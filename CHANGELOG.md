@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.101] - 2027-01-02
+
 ### Fixed
 - An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That also holds when the prompt itself is reported late. A late report no longer ends a permission wait or an error of the new turn, or puts an older title or recap back. If a prompt is reported late and it is not clear whether the agent's question is for you or for another agent, it is shown to you, so a notification can now and then be about another agent's question.
+- Idle worker cleanup (`tend workers prune`) works again for a Codex worker whose session was recorded only after it started, and the helper process that the ChatGPT app's Codex keeps running no longer counts as work in progress. A launch that cannot be matched to its process is still left alone.
+- A dashboard that shows other hosts reads their queues less often: a complete list already read also answers a smaller request, and Home screens opened at the same time share one read of the history.
+- The health checks in `docs/HEALTH.md` now find a queue that is read over and over without having changed, even when it was already like that before, and short bursts of repeated history reads. They also list interrupted requests that are held at any age.
 
 ## [0.10.100] - 2027-01-02
 
