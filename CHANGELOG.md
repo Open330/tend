@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tend peek` shows the prompts waiting in Codex as well, read from the list Codex draws above its input. Codex cuts a long message there after three rows.
 
 ### Fixed
-- In `tend peek`, requests waiting for an agent come first in its links. Until now three newer requests the agent had sent could hide them. The panel also says how many open requests it does not show.
+- In `tend peek`, requests waiting for an agent come first in its links, also those sent while it was still starting. Until now three newer requests the agent had sent could hide them. The panel also says how many open requests it does not show.
 - `tend msg hold` names the command that ends an interrupted request that holds no files, and `tend msg retire` and `tend review backlog` say when an unconfirmed wake is what keeps a request open and how it ends.
 - `tend msg retire` can end a request whose delivery an earlier tendd began and never confirmed, once the recipient's session is no longer there. Such a request stayed open for good. It is refused while the recipient is alive, while this tendd may still be typing it, and when it holds files; the record says that the instructions may have arrived.
 

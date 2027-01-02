@@ -7,10 +7,31 @@
 
 use tend::adapters::claude_queue::QueuedPrompt;
 
-const HEADINGS: [&str; 2] = ["• Messages to be submitted", "• Queued follow-up inputs"];
+const HEADINGS: [&str; 3] = [
+    "• Messages to be submitted after next tool call",
+    "• Messages to be submitted at end of turn",
+    "• Queued follow-up inputs",
+];
+/// What may follow the first heading.
+const INTERRUPT: &str = " (press ";
+/// The shortest part of a heading that still says what it is. A narrow pane
+/// wraps the rest.
+const WRAPPED: usize = "• Messages to be submitted".len();
 const ITEM: &str = "  ↳ ";
 const MORE: &str = "    ";
 const HINT: &str = " edit last queued message";
+
+/// The whole line has to match: an answer may begin with the same words.
+fn is_heading(line: &str) -> bool {
+    HEADINGS.iter().any(|heading| {
+        line.strip_prefix(heading)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(INTERRUPT))
+            || line.len() >= WRAPPED
+                && heading
+                    .strip_prefix(line)
+                    .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
 
 /// The messages on `screen`, in the order Codex will send them.
 pub(super) fn waiting(screen: &str) -> Vec<QueuedPrompt> {
@@ -19,7 +40,7 @@ pub(super) fn waiting(screen: &str) -> Vec<QueuedPrompt> {
     let mut section = false;
     let mut item = false;
     for line in screen.lines().map(str::trim_end) {
-        if HEADINGS.iter().any(|heading| line.starts_with(heading)) {
+        if is_heading(line) {
             (section, item) = (true, false);
         } else if !section || line.is_empty() {
             // A message may hold an empty row; what follows decides.
@@ -90,11 +111,20 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_pane_wraps_the_heading() {
+        let screen = "• Messages to be submitted\n  after next tool call\n  (press esc to\n  \
+                      interrupt and send\n  immediately)\n  ↳ go on\n";
+        assert_eq!(texts(screen), ["go on"]);
+    }
+
+    #[test]
     fn a_screen_without_the_list_has_nothing_waiting() {
         for screen in [
             "",
             "• Explored\n  ↳ not a queue\n\n› Ask Codex\n",
             "• I wrote about Queued follow-up inputs\n  ↳ text\n",
+            "• Queued follow-up inputs are shown below\n  ↳ example\n",
+            "• Messages to be submitted by you\n  ↳ example\n",
             "• Queued follow-up inputs\n\n› Ask Codex\n  ↳ typed in the input\n",
         ] {
             assert!(texts(screen).is_empty(), "{screen}");
