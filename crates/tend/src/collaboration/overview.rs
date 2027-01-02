@@ -54,6 +54,9 @@ pub struct CollaborationLink {
     pub reply_received: bool,
 }
 
+/// How many links one overview carries at most.
+pub const OVERVIEW_LINK_LIMIT: usize = 64;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollaborationOverview {
     pub participants: Vec<Participant>,
@@ -91,7 +94,7 @@ impl CollaborationStore {
         });
         let links = visible
             .into_iter()
-            .take(64)
+            .take(OVERVIEW_LINK_LIMIT)
             .map(|request| CollaborationLink {
                 request_id: request.id.clone(),
                 from: (&request.from).into(),

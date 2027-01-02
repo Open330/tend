@@ -59,6 +59,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::attend;
 use crate::watch::agent_kind_short;
 
+mod codex_queue;
 mod identity;
 #[cfg(test)]
 mod layout_tests;
@@ -143,7 +144,17 @@ pub(crate) struct PeekCollaboration {
     purpose: Option<tend::collaboration::LaunchPurpose>,
     links: Vec<String>,
     connections: Vec<tend::collaboration::CollaborationLink>,
+    /// Requests sent to this agent that it has not picked up, newest first.
+    inbox: Vec<String>,
+    /// The daemon listed only part of the open requests, so `inbox` and
+    /// `more_open` are minimums.
+    partial: bool,
+    /// Open requests beyond the ones in `links`.
+    more_open: usize,
 }
+
+/// How many requests a card's links show.
+const SHOWN_LINKS: usize = 3;
 
 /// One pane's worth of overlay: where to draw, and what to say.
 #[derive(Debug, Clone)]
@@ -352,10 +363,12 @@ impl Detail {
         );
         if let Some(agent) = &self.cell.agent {
             let queued = queued::detail(&self.cell);
+            let inbox = self.cell.collaboration.inbox.join("\n");
             for (title, body) in [
                 ("Latest response", agent.last_response.as_deref()),
                 ("Latest prompt", agent.last_prompt.as_deref()),
                 ("Queued prompts", queued.as_deref()),
+                ("Tend inbox", Some(inbox.as_str())),
                 ("Conversation recap", agent.recap.as_deref()),
                 ("Notification", agent.last_notification.as_deref()),
             ] {
@@ -770,7 +783,13 @@ fn apply_collaboration(
     cells: &mut [PeekCell],
     overview: &tend::collaboration::CollaborationOverview,
 ) {
-    use tend::collaboration::{is_pending_session, RequestStatus};
+    use tend::collaboration::{is_pending_session, RequestStatus, OVERVIEW_LINK_LIMIT};
+    // Open requests come first, so a full list ending in one was cut short.
+    let partial = overview.links.len() >= OVERVIEW_LINK_LIMIT
+        && overview
+            .links
+            .last()
+            .is_some_and(|link| !link.status.is_terminal());
     for cell in cells {
         cell.collaboration = PeekCollaboration::default();
         let Some(agent) = cell.agent.as_ref() else {
@@ -798,14 +817,27 @@ fn apply_collaboration(
         if participant.alias.is_some() {
             cell.geo.alias.clone_from(&participant.alias);
         }
-        for link in &overview.links {
-            let outbound = link.from.agent_session_id == participant.agent_session_id
-                && link.from.socket == participant.socket;
-            let inbound = link.to.agent_session_id == participant.agent_session_id
-                && link.to.socket == participant.socket;
-            if !outbound && !inbound {
-                continue;
+        cell.collaboration.partial = partial;
+        let is = |end: &tend::collaboration::CollaborationEndpoint| {
+            end.agent_session_id == participant.agent_session_id && end.socket == participant.socket
+        };
+        // What waits for this agent goes first: its own sent requests must
+        // not push that out of the few lines there are.
+        let (waiting, rest): (Vec<_>, Vec<_>) = overview
+            .links
+            .iter()
+            .filter(|link| is(&link.from) || is(&link.to))
+            .partition(|link| !is(&link.from) && link.status == RequestStatus::Queued);
+        let inbox = waiting.len();
+        for (index, link) in waiting.into_iter().chain(rest).enumerate() {
+            let shown = index < SHOWN_LINKS;
+            if !shown {
+                cell.collaboration.more_open += usize::from(!link.status.is_terminal());
+                if index >= inbox {
+                    continue;
+                }
             }
+            let outbound = is(&link.from);
             let other = if outbound { &link.to } else { &link.from };
             let live_peer = overview.participants.iter().find(|peer| {
                 peer.agent_session_id == other.agent_session_id && peer.socket == other.socket
@@ -831,17 +863,20 @@ fn apply_collaboration(
             } else {
                 format!("{:?}", link.status).to_ascii_lowercase()
             };
-            cell.collaboration.connections.push(link.clone());
-            cell.collaboration.links.push(format!(
+            let line = format!(
                 "{} {}{} · {:?} · {}",
                 if outbound { "to" } else { "from" },
                 label,
                 connection_location(participant, other, live_peer),
                 link.kind,
                 state
-            ));
-            if cell.collaboration.links.len() == 3 {
-                break;
+            );
+            if index < inbox {
+                cell.collaboration.inbox.push(line.clone());
+            }
+            if shown {
+                cell.collaboration.connections.push(link.clone());
+                cell.collaboration.links.push(line);
             }
         }
     }
@@ -915,7 +950,28 @@ fn collaboration_lines(cell: &PeekCell) -> Vec<String> {
         ));
     }
     lines.extend(cell.collaboration.links.iter().cloned());
+    if cell.collaboration.more_open > 0 {
+        lines.push(format!(
+            "+{}{} more open",
+            cell.collaboration.more_open,
+            at_least(cell)
+        ));
+    }
     lines
+}
+
+fn at_least(cell: &PeekCell) -> &'static str {
+    if cell.collaboration.partial {
+        "+"
+    } else {
+        ""
+    }
+}
+
+/// `inbox 2`: how many requests wait for this agent.
+fn inbox_count(cell: &PeekCell) -> Option<String> {
+    let waiting = cell.collaboration.inbox.len();
+    (waiting > 0).then(|| format!("inbox {waiting}{}", at_least(cell)))
 }
 
 /// Read each visible pane's screen into its cell.
@@ -1375,7 +1431,16 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             Style::default().fg(Color::DarkGray),
         )
     });
-    let queued = queued::badge(cell);
+    // Shown here as well as in the links, which a short pane has no room for.
+    let inbox = inbox_count(cell).map(|count| {
+        Span::styled(
+            format!(" {count}"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
+    let counts: Vec<_> = queued::badge(cell).into_iter().chain(inbox).collect();
     let pane_id = Span::styled(
         format!(" {}", pane_address(cell)),
         Style::default()
@@ -1391,7 +1456,7 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             if with_pane_id {
                 spans.push(pane_id.clone());
             }
-            spans.extend(extra.iter().chain(&queued).cloned());
+            spans.extend(extra.iter().chain(&counts).cloned());
             spans.push(Span::raw(" "));
             if spans_width(&spans) <= width as usize {
                 return spans;
@@ -1399,11 +1464,11 @@ fn header_spans(cell: &PeekCell, width: u16) -> Vec<Span<'static>> {
             narrowest = spans;
         }
         if with_pane_id {
-            // The count is the next to go, before the address.
-            for queued in [queued.as_ref(), None] {
+            // The counts are the next to go, before the address.
+            for kept in (0..=counts.len()).rev() {
                 let mut address = badge_spans(cell);
                 address.push(pane_id.clone());
-                address.extend(queued.cloned());
+                address.extend(counts[..kept].iter().cloned());
                 address.push(Span::raw(" "));
                 if spans_width(&address) <= width as usize {
                     return address;
@@ -1774,9 +1839,10 @@ pub(crate) fn plain_lines(cells: &[PeekCell]) -> Vec<String> {
                     queued::plain(cell)
                 } else {
                     format!(
-                        "{}\n  Links · {}\n    {}",
+                        "{}\n  Links · {}{}\n    {}",
                         queued::plain(cell),
                         pane_address(cell),
+                        inbox_count(cell).map_or_else(String::new, |count| format!(" · {count}")),
                         collaboration_lines(cell).join("\n    ")
                     )
                 }
@@ -2109,6 +2175,71 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_an_agent_is_not_hidden_by_what_it_sent() {
+        use tend::collaboration::{RequestStatus, OVERVIEW_LINK_LIMIT};
+        let mut cells = linked_layout(false);
+        let link = cells[0].collaboration.connections[0].clone();
+        let participants = cells
+            .iter()
+            .zip([&link.from, &link.to])
+            .map(|(cell, end)| {
+                serde_json::from_value(serde_json::json!({
+                    "agent_kind": "claude_code", "agent_session_id": end.agent_session_id,
+                    "pane": end.pane, "socket": end.socket, "state": "working",
+                    "room": {"host": "tmux", "socket": "default", "window_id": "@1"},
+                    "alias": cell.geo.alias, "roles": [], "launch_purpose": "primary"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let sent = |id: &str, status| {
+            let mut link = link.clone();
+            link.request_id = id.into();
+            link.status = status;
+            link
+        };
+        let mut received = sent("received", RequestStatus::Queued);
+        std::mem::swap(&mut received.from, &mut received.to);
+        // The daemon's order: open requests first, newest first.
+        let mut overview = tend::collaboration::CollaborationOverview {
+            participants,
+            links: vec![
+                sent("1", RequestStatus::Queued),
+                sent("2", RequestStatus::Claimed),
+                sent("3", RequestStatus::Queued),
+                received,
+                sent("old", RequestStatus::Completed),
+            ],
+        };
+        apply_collaboration(&mut cells, &overview);
+        let links = &cells[0].collaboration.links;
+        assert_eq!(links.len(), 3);
+        assert!(links[0].starts_with("from reviewer"), "{links:?}");
+        let plain = plain_lines(&cells);
+        assert!(plain[0].contains(" · inbox 1\n"), "{}", plain[0]);
+        assert!(plain[0].contains("+1 more open"), "{}", plain[0]);
+        // The peer has two waiting; the one it picked up is not counted.
+        assert!(plain[1].contains(" · inbox 2\n"), "{}", plain[1]);
+        let text = Detail::new(cells[0].clone()).text();
+        assert!(text.contains("Tend inbox\nfrom reviewer"), "{text}");
+
+        // A pane too short for the links still says it.
+        let header = |cell: &PeekCell, width| -> String {
+            let spans = header_spans(cell, width);
+            spans.iter().map(|span| span.content.as_ref()).collect()
+        };
+        assert!(header(&cells[0], 40).contains(" inbox 1 "));
+        assert!(header(&cells[0], 16).contains("rmux:%37"));
+
+        // A list cut short while requests are open counts at least that many.
+        overview.links = vec![sent("n", RequestStatus::Queued); OVERVIEW_LINK_LIMIT];
+        apply_collaboration(&mut cells, &overview);
+        assert_eq!(inbox_count(&cells[1]).unwrap(), "inbox 64+");
+        assert_eq!(cells[1].collaboration.links.len(), 3);
+        assert_eq!(inbox_count(&cells[0]), None);
+    }
+
+    #[test]
     fn prompt_card_excludes_collaboration_and_keeps_small_viewports_bounded() {
         let cell = PeekCell {
             geo: geo("0", 0, 0, 80, 24, true),
@@ -2207,6 +2338,7 @@ mod tests {
                             }
                         )],
                         connections: vec![link.clone()],
+                        ..PeekCollaboration::default()
                     },
                 }
             })

@@ -165,7 +165,7 @@ workspace, run, pane, room, peer, worker, pipeline, route, fleet은 필요할 �
 | Tend for Windows | Home 창(WebView2)과 알림 토스트를 제공하는 트레이 앱. [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app) 참고. |
 | Dashboard | `tendd`가 제공하는 선택적 loopback 웹 UI. Home(Mac과 같은 lane), Explore(모든 host의 pane), Settings(접근 권한, 페어링한 기기, 공유), Explore → Messages(협업 graph와 sequence)를 제공하고, [OIDC 로그인 기반 pane/window 공유](docs/DASHBOARD.md#invite-someone-to-a-pane)(조회/프롬프트 권한)를 지원. |
 | `tend status-line` | active pane 기준 tmux `status-right` 한 줄 요약. |
-| `tend peek` | `prefix + q` 오버레이: 각 pane의 실제 화면을 dim 배경으로 깔고 그 위에 handle(`@claude`)·tmux pane id와 agent의 상태·요약·최근 프롬프트/응답, Claude Code에 입력해 두고 아직 처리되지 않은 프롬프트(`⧗3`), 마지막 프롬프트 시각을 얹으며, 가장 최근에 프롬프트를 보낸 pane은 따로 표시함. 숫자 키로 이동. `|`로 확대하고 `Tab`으로 저장된 텍스트/터미널 원문을 전환. |
+| `tend peek` | `prefix + q` 오버레이: 각 pane의 실제 화면을 dim 배경으로 깔고 그 위에 handle(`@claude`)·tmux pane id와 agent의 상태·요약·최근 프롬프트/응답, Claude Code나 Codex에 입력해 두고 아직 처리되지 않은 프롬프트(`⧗3`), 아직 받지 않은 Tend 요청(`inbox 2`), 마지막 프롬프트 시각을 얹으며, 가장 최근에 프롬프트를 보낸 pane은 따로 표시함. 숫자 키로 이동. `|`로 확대하고 `Tab`으로 저장된 텍스트/터미널 원문을 전환. |
 | `tend watch` | 기본 TUI. 나를 기다리는 agent와 질문을 먼저 보여 주고, `Tab`을 누르면 모든 session·window·pane과 preview, prompt, mailbox를 봅니다. |
 | `tend dashboard` | `tend watch`의 Work board. `P`는 선택 Work의 모든 live agent에 prompt를 보내고 `A`는 모두 중단. |
 | `tend attend` | input/choice/error로 가장 오래 막힌 agent로 점프. |

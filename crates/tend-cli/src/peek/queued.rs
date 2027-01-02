@@ -1,7 +1,8 @@
 //! Prompts waiting in an agent's own queue, on its pane card.
 //!
-//! Claude Code only: its transcript records the queue. Tend's requests to
-//! the agent are not among them; the links show those.
+//! Claude Code records the queue in its transcript; Codex only draws it on
+//! its screen. Tend's requests to the agent are not among them; the links
+//! and the inbox count show those.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -17,7 +18,7 @@ use tend::state::Agent;
 use tend::{AgentKind, AgentState};
 use time::OffsetDateTime;
 
-use super::{collapse, PeekCell};
+use super::{codex_queue, collapse, PeekCell};
 
 /// How often to look for a session's transcript again: it may not have been
 /// written yet, and moving the session to another account starts a new copy.
@@ -53,7 +54,15 @@ impl Queues {
     pub(super) fn attach(&mut self, cells: &mut [PeekCell]) {
         for cell in cells {
             cell.queued = match &cell.agent {
-                Some(agent) if can_queue(agent) => self.of(&agent.session_id),
+                Some(agent) if can_queue(agent) => match agent.kind {
+                    AgentKind::ClaudeCode => self.of(&agent.session_id),
+                    // Not the card's backdrop: that one is not retaken on
+                    // every refresh.
+                    AgentKind::Codex => tend::tmux::layout::capture_pane_plain(&cell.geo.pane_id)
+                        .map(|screen| codex_queue::waiting(&screen))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
                 _ => Vec::new(),
             };
         }
@@ -86,8 +95,7 @@ impl Queues {
 /// An agent at its prompt takes what is typed at once, so anything its
 /// transcript still lists was left by a session that was killed.
 fn can_queue(agent: &Agent) -> bool {
-    agent.kind == AgentKind::ClaudeCode
-        && !matches!(agent.state, AgentState::Idle | AgentState::Stopped)
+    !matches!(agent.state, AgentState::Idle | AgentState::Stopped)
 }
 
 pub(super) fn glyph() -> &'static str {
