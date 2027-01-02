@@ -1874,6 +1874,66 @@ async fn full_wake_submits_only_one_request_per_idle_generation() {
     );
 }
 
+/// The waker reads the row before it checks the pane. If the recipient pulls
+/// it meanwhile (or the operator retires it), nothing is typed.
+#[tokio::test]
+async fn a_left_over_wake_settled_since_it_was_read_is_not_typed() {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::Codex).await;
+    add_agent(&store, "%2", "recipient", AgentKind::ClaudeCode).await;
+    let panes = vec![collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+    let participants = worker_participants(&store.snapshot().await, &panes);
+    let find = |pane: &str| {
+        participants
+            .iter()
+            .find(|participant| participant.pane == pane)
+            .unwrap()
+            .clone()
+    };
+    let recipient = find("%2");
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
+        panes: panes.clone(),
+        sends: sends.clone(),
+    });
+    for pulled in [true, false] {
+        let request = mailbox
+            .create(
+                find("%1"),
+                recipient.clone(),
+                NewRequest {
+                    body: format!("look {pulled}"),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let read = mailbox
+            .prepare_direct_wake(&recipient, &request.id)
+            .await
+            .unwrap()
+            .unwrap();
+        if pulled {
+            mailbox.claim_by_id(&recipient, &request.id).await.unwrap();
+        }
+        sends.lock().unwrap().clear();
+        let typed = Box::pin(deliver_full_collaboration_request_bound(
+            &mailbox,
+            &recipient,
+            (None, &store),
+            &read,
+            std::slice::from_ref(&backend),
+            0,
+            CollaborationWakePayload::Full,
+        ))
+        .await;
+        assert_eq!(typed, !pulled);
+        assert_eq!(sends.lock().unwrap().is_empty(), pulled);
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // explicit durable request/recovery fixtures
 async fn direct_wake_recovers_without_reinjecting_the_request_body() {

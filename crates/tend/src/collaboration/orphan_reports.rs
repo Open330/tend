@@ -514,6 +514,7 @@ impl CollaborationStore {
                     reason: reason.into(),
                     evidence: evidence(orphan, &row.from.agent_session_id),
                     at: now,
+                    unconfirmed_wake: None,
                 });
                 closed
             })

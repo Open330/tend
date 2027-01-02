@@ -114,6 +114,7 @@ impl SenderCancel {
             .to_owned(),
             evidence,
             at,
+            unconfirmed_wake: None,
         }
     }
 }

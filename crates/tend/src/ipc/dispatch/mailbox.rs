@@ -1867,18 +1867,20 @@ async fn collaboration_retire(
         let mut audit_context =
             CollaborationAuditContext::new(CollaborationAuditOperation::Retire, origin.clone());
         audit_context.request_id = Some(request_id.clone());
-        let response =
-            if !origin.console || origin.agent_session_id.is_some() || origin.exact_session {
-                Response::err("retirement requires an explicit operator console origin")
-            } else {
-                match collaboration
-                    .retire_request_by_operator(&request_id, &reason, &evidence, dry_run)
-                    .await
-                {
-                    Ok(request) => Response::with_collaboration_request(request),
-                    Err(error) => Response::err(error.to_string()),
-                }
-            };
+        let response = if !origin.console
+            || origin.agent_session_id.is_some()
+            || origin.exact_session
+        {
+            Response::err("retirement requires an explicit operator console origin")
+        } else {
+            match collaboration
+                .retire_request_by_operator(&request_id, &reason, &evidence, &ctx.store, dry_run)
+                .await
+            {
+                Ok(request) => Response::with_collaboration_request(request),
+                Err(error) => Response::err(error.to_string()),
+            }
+        };
         *pending_audit = Some(collaboration_audit_entry(
             collaboration_actor,
             audit_context,

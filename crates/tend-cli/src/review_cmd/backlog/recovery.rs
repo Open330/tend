@@ -234,7 +234,8 @@ fn settled_step(id: &str, guidance: RecoveryGuidance, wake: bool, when: &str) ->
         RecoveryGuidance::Inspect | RecoveryGuidance::Answer if wake => format!(
             "tend msg list --scope all --request-id {id}   (not retirable now: a wake to its \
              recipient was started and is not confirmed; open the recipient's pane and ask it to \
-             reply to {id}, or resume its session first if it is not there; do not retire, resend \
+             reply to {id}, or resume its session first if it is not there; only if neither is \
+             possible may the person preview retiring it, after tendd restarted; do not resend \
              or retry)"
         ),
         RecoveryGuidance::Inspect | RecoveryGuidance::Answer => format!(

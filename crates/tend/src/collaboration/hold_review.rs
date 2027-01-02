@@ -505,7 +505,9 @@ fn blocked_reason(
     open_follow_on: &[String],
 ) -> Option<String> {
     if !is_hold(request) {
-        let retirable = request.retirable_original() && !matches!(liveness, HolderLiveness::Alive);
+        let retirable = (request.retirable_original()
+            && !matches!(liveness, HolderLiveness::Alive))
+            || super::retirement::stuck_wake_retirable(request, liveness);
         Some(
             if retirable {
                 NOT_A_HOLD_BUT_RETIRABLE
@@ -608,6 +610,27 @@ impl CollaborationStore {
             bindings: &bindings,
         };
         review(request, requests, &inputs, &facts, now)
+    }
+
+    /// Whether `request`'s recipient is there, as the hold review judges it.
+    pub(super) fn recipient_liveness(
+        &self,
+        request: &CollaborationRequest,
+        hold: &crate::state::RegistryHold<'_>,
+        now: OffsetDateTime,
+    ) -> HolderLiveness {
+        let agents = hold.agents();
+        let observations = hold.observations();
+        let scan = observations.scan();
+        let bindings = observations.bindings();
+        let mut facts = self.subject.facts();
+        facts.extend(observations.peek_facts());
+        let inputs = SubjectInputs {
+            agents: &agents,
+            scan: scan.as_deref(),
+            bindings: &bindings,
+        };
+        judge_holder(request, &inputs, &facts, now)
     }
 
     /// Review one open execute reservation (read-only).
@@ -771,6 +794,7 @@ impl CollaborationStore {
             reason: reason.into(),
             evidence: evidence.into(),
             at: now,
+            unconfirmed_wake: None,
         });
         if let Some(info) = &mut released.interruption {
             info.active = false;
@@ -1896,7 +1920,7 @@ mod tests {
         store.claim_by_id(&holder, &claimed.id).await.unwrap();
         interrupt(&store, &claimed, "binding_unavailable").await;
         let refused = store
-            .retire_request_by_operator(&claimed.id, "r", "e", false)
+            .retire_request_by_operator(&claimed.id, "r", "e", &gone(), false)
             .await;
         assert!(
             matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("release-hold")),
@@ -2076,7 +2100,7 @@ mod tests {
         assert!(alive.next_step().contains("ask it to reply"), "{alive:?}");
         // The advice holds: the operator's preview accepts it.
         store
-            .retire_request_by_operator(&sent.id, "stop", "holder exited", true)
+            .retire_request_by_operator(&sent.id, "stop", "holder exited", &gone(), true)
             .await
             .unwrap();
         // release-hold refuses it with the same way out.
@@ -2087,14 +2111,19 @@ mod tests {
             .to_string();
         assert!(refused.contains("tend msg retire"), "{refused}");
 
-        // With a wake in flight retire refuses too, so it is not named.
+        // A wake nobody confirmed: retire still ends it once the recipient
+        // is not there, and is not named while it is.
         let mut woken = get(&store, &sent.id).await;
         woken.wake_delivery = Some(WakeDeliveryState::Prepared);
         store.commit_request_rows(&[woken]).await.unwrap();
         let review = store.review_hold(&sent.id, &gone()).await.unwrap();
-        let next = review.next_step();
-        assert!(!next.contains("msg retire"), "{next}");
-        assert!(next.contains("resume the recipient's session"), "{next}");
+        assert!(review.next_step().contains("msg retire"), "{review:?}");
+        store
+            .retire_request_by_operator(&sent.id, "stop", "gone", &gone(), true)
+            .await
+            .unwrap();
+        let review = store.review_hold(&sent.id, &live).await.unwrap();
+        assert!(!review.next_step().contains("msg retire"), "{review:?}");
 
         // A real reservation still goes through the reviewed release.
         let held = store
@@ -2104,6 +2133,167 @@ mod tests {
         interrupt(&store, &get(&store, &held.id).await, "binding_unavailable").await;
         let review = store.review_hold(&held.id, &gone()).await.unwrap();
         assert!(!review.next_step().contains("msg retire"), "{review:?}");
+    }
+
+    /// A wake that an earlier tendd began and never confirmed. The operator
+    /// may end that request once the recipient is not there and this tendd
+    /// has not begun to type it; nothing is typed afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one row through a restart
+    async fn a_wake_an_earlier_daemon_left_is_retired_only_without_its_recipient() {
+        let fx = fixture();
+        let holder = agent("%42", "holder", &fx.home);
+        let question = || NewRequest {
+            body: "look".into(),
+            ..NewRequest::default()
+        };
+        let before = load(&fx.db).await;
+        let sent = before
+            .create(agent("%1", "lead", &fx.repo), holder.clone(), question())
+            .await
+            .unwrap();
+        before
+            .prepare_direct_wake(&holder, &sent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        interrupt(
+            &before,
+            &get(&before, &sent.id).await,
+            "binding_unavailable",
+        )
+        .await;
+        let retire = |store: std::sync::Arc<CollaborationStore>,
+                      registry: crate::state::Store,
+                      execute: bool| {
+            let id = sent.id.clone();
+            async move {
+                store
+                    .retire_request_by_operator(&id, "stop", "pane closed", &registry, !execute)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        // The daemon that began it may still be typing.
+        let refused = retire(before.clone(), gone(), true).await.unwrap_err();
+        assert!(refused.contains("may still be typing"), "{refused}");
+        assert!(refused.contains("once tendd has restarted"), "{refused}");
+        drop(before);
+
+        let store = load(&fx.db).await;
+        let blind = crate::state::Store::default;
+        let live = gone();
+        resume(&live, "holder").await;
+        let refused = retire(store.clone(), live, true).await.unwrap_err();
+        assert!(refused.contains("its recipient is alive"), "{refused}");
+        // Everything but the operator's own command still refuses it.
+        assert!(store
+            .retire_request(&sent.id, "stop", "pane closed", false)
+            .await
+            .is_err());
+        retire(store.clone(), blind(), false).await.unwrap();
+        retire(store.clone(), gone(), false).await.unwrap();
+
+        // Text that waits for its Enter: only a recipient established gone.
+        let stored = get(&store, &sent.id).await;
+        let mut typed = stored.clone();
+        typed.wake_delivery = Some(WakeDeliveryState::PromptWritten);
+        store.commit_request_rows(&[typed]).await.unwrap();
+        let refused = retire(store.clone(), blind(), true).await.unwrap_err();
+        assert!(refused.contains("its recipient is unknown"), "{refused}");
+        let shown = retire(store.clone(), gone(), false).await.unwrap();
+        assert_eq!(
+            shown.retirement.unwrap().unconfirmed_wake,
+            Some(WakeDeliveryState::PromptWritten)
+        );
+
+        // An execute reservation stays with the reviewed release, also the
+        // closed launch that `retire` takes without a wake.
+        let mut held = stored.clone();
+        held.work_mode = WorkMode::Execute;
+        held.execute_scope = Some(vec![fx.repo.clone()]);
+        held.to.agent_session_id = format!("{}l1", super::super::PENDING_LAUNCH_PREFIX);
+        held.interruption.as_mut().unwrap().reason =
+            super::super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE.into();
+        assert!(is_hold(&held) && !needs_reviewed_release(&held));
+        store.commit_request_rows(&[held]).await.unwrap();
+        assert!(retire(store.clone(), gone(), true).await.is_err());
+
+        store
+            .commit_request_rows(std::slice::from_ref(&stored))
+            .await
+            .unwrap();
+        let retired = retire(store.clone(), blind(), true).await.unwrap();
+        assert_eq!(retired.status, RequestStatus::Cancelled);
+        assert_eq!(
+            retired.retirement.as_ref().unwrap().unconfirmed_wake,
+            Some(WakeDeliveryState::Prepared)
+        );
+        // Its session comes back: there is nothing to type, also for a
+        // waker that read the row before.
+        assert!(store.pending_unnotified().await.is_empty());
+        assert!(store.resume_direct_wake(&sent.id).await.is_none());
+        drop(store);
+        let store = load(&fx.db).await;
+        assert!(store.pending_unnotified().await.is_empty());
+        assert_eq!(get(&store, &sent.id).await, retired);
+        // A late answer is kept without reopening it.
+        let _ = store
+            .reply(
+                &holder,
+                &sent.id,
+                RequestStatus::Completed,
+                "late".into(),
+                vec![],
+            )
+            .await;
+        assert_eq!(get(&store, &sent.id).await.status, RequestStatus::Cancelled);
+    }
+
+    /// Once this tendd continues a left-over wake, the text may be on its
+    /// way to the pane, so the operator's retirement waits again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_left_over_wake_this_daemon_continued_is_not_retired() {
+        let fx = fixture();
+        let holder = agent("%42", "holder", &fx.home);
+        let before = load(&fx.db).await;
+        let sent = before
+            .create(
+                agent("%1", "lead", &fx.repo),
+                holder.clone(),
+                NewRequest {
+                    body: "look".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        before.prepare_direct_wake(&holder, &sent.id).await.unwrap();
+        interrupt(
+            &before,
+            &get(&before, &sent.id).await,
+            "binding_unavailable",
+        )
+        .await;
+        drop(before);
+        let store = load(&fx.db).await;
+        let dry = |store: std::sync::Arc<CollaborationStore>| {
+            let id = sent.id.clone();
+            async move {
+                store
+                    .retire_request_by_operator(&id, "stop", "closed", &gone(), true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        dry(store.clone()).await.unwrap();
+        let row = store.resume_direct_wake(&sent.id).await.unwrap();
+        assert_eq!(row.wake_delivery, Some(WakeDeliveryState::Prepared));
+        let refused = dry(store.clone()).await.unwrap_err();
+        assert!(refused.contains("may still be typing"), "{refused}");
+        assert_eq!(get(&store, &sent.id).await, row);
     }
 
     /// A row stored without a scope holds what the filesystem makes of its

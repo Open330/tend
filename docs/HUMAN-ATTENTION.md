@@ -123,6 +123,19 @@ no in-flight wake is eligible. Healthy tasks, human decisions, and notices are
 rejected. Obsolete queued notices use `msg expire --request-id REQUEST --older-than
 24h --dry-run` followed by the same command without `--dry-run` after review.
 
+One in-flight wake does not block it: a wake that an earlier tendd began to type
+and never confirmed, when the recipient's session is not there. Without this such
+a request would stay open until that exact session replied. All of these must hold:
+
+- this tendd has not begun to type it (one it began is refused until it restarts);
+- the recipient is not alive, or, when the text was already in its input line, is
+  established gone;
+- the request holds no files. An execute reservation stays with `release-hold`.
+
+The instructions may have reached the recipient before its session ended, so the
+retirement records `unconfirmed_wake`. Nothing is sent again, also when the session
+comes back.
+
 Retirement atomically cancels the attempt and its exact unanswered daemon-owned
 recovery question, deactivates the interruption, and preserves instructions and
 existing human answers. It records no peer reply or task success. It stops no
