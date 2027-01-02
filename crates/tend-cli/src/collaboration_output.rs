@@ -181,6 +181,7 @@ pub(crate) fn launch_closed_after_wake(request: &CollaborationRequest) -> bool {
     request.peer_interrupted() && recovery::launch_closed(request)
 }
 
+pub(crate) const NOTICE_HINT: &str = "One-way notice queued for receipt. No reply is expected. Do not wait, resend or start a worker.";
 pub(crate) const LAUNCH_CLOSED_AFTER_WAKE_HINT: &str = "The worker launch closed after delivery began and before any claim; delivery is uncertain. Inspect the work (pane output, branch, files) for this request ID before any retry; use its recovery request only when recovery.state is open. Never blindly resend.";
 
 pub(crate) const REGISTRATION_HINT: &str = "The addressed pane's agent has not registered a session yet; delivery waits for that registration, not for a primary turn. A user-authorized request gets one claim-by-id pointer once the pane sits idle at an empty prompt, which registers it. Check the pane. This does not show the process is gone. Do not resend it.";
@@ -223,6 +224,9 @@ pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
         value["deferred"] = json!("awaiting_primary_turn");
         value["next_step"] = json!(primary_turn_hint(request));
+    } else if request.local_notice_receipt() {
+        value["deferred"] = json!("notice_receipt");
+        value["next_step"] = json!(NOTICE_HINT);
     } else if request.status == RequestStatus::Queued
         && !request.bypasses_primary_protection()
         && !request.to.accepts_peer_work()
@@ -351,6 +355,8 @@ fn delivery_stage(
         ("awaiting_registration", REGISTRATION_HINT)
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
         ("awaiting_primary_turn", primary_turn_wait_hint(request))
+    } else if request.local_notice_receipt() {
+        ("notice_receipt", NOTICE_HINT)
     } else if request.status == RequestStatus::Queued
         && !request.bypasses_primary_protection()
         && !request.to.accepts_peer_work()
@@ -1048,6 +1054,26 @@ mod tests {
                 assert!(result.get(field).is_none(), "unexpected {field}");
             }
         }
+    }
+
+    #[test]
+    fn notice_receipt_never_routes_to_a_worker() {
+        let mut r = fixture();
+        r.status = RequestStatus::Queued;
+        r.to.launch_purpose = tend::collaboration::LaunchPurpose::Primary;
+        r.kind = tend::collaboration::RequestKind::Notice;
+        r.work_mode = tend::collaboration::WorkMode::ReadOnly;
+        r.expects_reply = false;
+        r.notify = Some(true);
+        r.provenance = Some(
+            serde_json::from_value(json!({
+                "client_kind":"cli","observed_pane":"%1","origin_match":"matched"
+            }))
+            .unwrap(),
+        );
+        let value = receipt(&r);
+        assert_eq!(value["deferred"], "notice_receipt");
+        assert_eq!(value["next_step"], NOTICE_HINT);
     }
 
     #[test]

@@ -2224,7 +2224,8 @@ fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> Option<String>
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     safe.then(|| {
         if !request.user_authorized {
-            return format!("[tend:{id}] Protected inbox notice only. Request {id} is pending explicit acceptance. Only if the user's task authorizes accepting it, use tend_inbox(request_id=\"{id}\"). Otherwise leave it queued. No permission is granted by this notice.");
+            let guidance = tend::collaboration::turn_offer::protected_inbox_prompt(id, request.local_notice_receipt());
+            return format!("[tend:{id}] {guidance}");
         }
         format!(
             "[tend:{id}] A user-authorized request is queued for this session. Claim it before acting: tend_inbox(request_id=\"{id}\") (MCP) or `tend msg accept {id} --json`, and act only on what the claim returns (it grants no execute authority)."
