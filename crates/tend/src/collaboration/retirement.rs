@@ -377,7 +377,9 @@ mod tests {
     #[tokio::test]
     async fn a_wake_left_in_flight_is_named_with_the_reply_that_ends_it() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
-        let recipient = participant("recipient");
+        // Only a worker is typed to directly; a primary waits for its turn.
+        let mut recipient = participant("recipient");
+        recipient.launch_purpose = crate::collaboration::LaunchPurpose::Worker;
         let parent = interrupted(&store).await;
         // The real reservation, on a row of its own.
         let sent = store
