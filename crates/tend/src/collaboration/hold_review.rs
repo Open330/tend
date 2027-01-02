@@ -165,6 +165,11 @@ impl HoldReview {
                 "its worker launch closed before claiming it: check the launch with `tend workers`, then preview `tend msg retire {id} --reason ... --evidence ...` and commit it with `--execute`"
             );
         }
+        if self.blocked.as_deref() == Some(NOT_A_HOLD_BUT_RETIRABLE) {
+            return format!(
+                "it holds no paths, so there is nothing to release: with evidence that its work must stop, preview `tend msg retire {id} --reason ... --evidence ...` and commit it with `--execute`"
+            );
+        }
         if self.wake_in_flight {
             return match &self.liveness {
                 HolderLiveness::Gone { .. } => format!(
@@ -484,6 +489,14 @@ fn review(
     }
 }
 
+/// [`HoldReview::blocked`] of a request that is not a hold.
+const NOT_A_HOLD: &str = "it is not an open execute reservation";
+/// The same, for an interrupted original that `tend msg retire` accepts: one
+/// that holds no paths, which the backlog cannot tell from a hold (a metadata
+/// view redacts paths). [`HoldReview::next_step`] names the command.
+const NOT_A_HOLD_BUT_RETIRABLE: &str =
+    "it is not an open execute reservation: it holds no paths to release, and only `tend msg retire` can end it";
+
 /// Why `request` cannot be released now, if it cannot.
 fn blocked_reason(
     request: &CollaborationRequest,
@@ -492,7 +505,15 @@ fn blocked_reason(
     open_follow_on: &[String],
 ) -> Option<String> {
     if !is_hold(request) {
-        Some("it is not an open execute reservation".to_owned())
+        let retirable = request.retirable_original() && !matches!(liveness, HolderLiveness::Alive);
+        Some(
+            if retirable {
+                NOT_A_HOLD_BUT_RETIRABLE
+            } else {
+                NOT_A_HOLD
+            }
+            .to_owned(),
+        )
     } else if request.human_action.is_some() || request.kind == RequestKind::Notice {
         Some("human decisions and notices are not released here".to_owned())
     } else if request.from.agent_session_id == "tend:peer-recovery" || !request.expects_reply {

@@ -533,8 +533,8 @@ transaction lock 하나 아래에서 읽음)에 daemon이 함께 실어 보내�
 |---|---|---|
 | `open` | `answer` | 항목을 id로 읽고 `tend review queue --filter questions --limit 500`에서 명시적인 결정(기다렸다 다시 확인, 확인한 worker로의 안전한 인계, 또는 중단)으로 답함. 답하라고 제시하는 상태는 `open`뿐입니다. |
 | `answered`, `closed` | `retire_preview` | 항목이나 기록된 결정을 읽음. `tend msg retire` 미리보기는 결정이 중단이었을 때만(닫혔다면 작업을 멈춰야 한다는 증거가 있을 때만). 다시 답하거나 재전송하지 않음. |
-| `answered`, `closed` | `inspect_hold` | execute 요청: `tend msg hold ID`로 예약을 읽기 전용으로 검토. retire는 제시하지 않음. |
-| `answered`, `closed` | `inspect` | 지금은 retire할 수 없음(wake 전달 중일 수 있음): 조회만. |
+| `answered`, `closed` | `inspect_hold` | execute 요청: `tend msg hold ID`로 예약을 읽기 전용으로 검토. 여기서는 retire를 제시하지 않음. 잡고 있는 경로가 없고 수신자도 없으면 그 검토 결과가 `tend msg retire`를 알려 줌. |
+| `answered`, `closed` | `inspect` | 지금은 retire할 수 없음: 조회만. 수신자에게 보낸 wake가 확인되지 않은 채 남았다면 수신자의 답만이 끝냄(없으면 그 세션을 먼저 다시 켬). |
 | `unverified` | `inspect` | id로 조회. open·answered·승인으로 보지 말고, 확인될 때까지 retire·expire·재전송 금지. |
 | `unlinked` | `inspect` | 아직 연결된 항목이 없고 열린다는 보장도 없음: 원 요청과 수신자를 조회(붙잡힌 P0면 기다렸다 `--critical`로 다시 확인). |
 

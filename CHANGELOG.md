@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - An agent no longer shows as idle while it works because the end of its previous turn was reported after the next prompt had started. That also holds when the prompt itself is reported late. A late report no longer ends a permission wait or an error of the new turn, or puts an older title or recap back. If a prompt is reported late and it is not clear whether the agent's question is for you or for another agent, it is shown to you, so a notification can now and then be about another agent's question.
+- `tend msg hold` names the command that ends an interrupted request that holds no files, and `tend msg retire` and `tend review backlog` say when an unconfirmed wake is what keeps a request open and how it ends.
 
 ## [0.10.100] - 2027-01-02
 

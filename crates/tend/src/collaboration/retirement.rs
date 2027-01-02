@@ -84,6 +84,15 @@ impl CollaborationStore {
         }
         // Terminal rows already returned `AlreadyTerminal` above, so the
         // shared predicate's own terminal check never changes this error.
+        if original.wake_delivery.is_some() {
+            let mut settled = original.clone();
+            settled.wake_delivery = None;
+            if settled.retirable_original() {
+                return Err(CollaborationError::InvalidRetirement(format!(
+                    "a wake to its recipient was started and is not confirmed, so it cannot be retired while that stays open: open the recipient's pane and ask it to reply to {request_id}; if it is not there, resume its session first"
+                )));
+            }
+        }
         if !original.retirable_original() {
             return Err(CollaborationError::InvalidRetirement("only an interrupted original request without in-flight wake delivery can be retired; human decisions are protected".into()));
         }

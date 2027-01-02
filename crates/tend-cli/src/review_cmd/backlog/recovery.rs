@@ -144,7 +144,7 @@ const CLOSED_MANUAL: &str = "its recovery item closed without a decision and no 
      resend blindly and infer no approval";
 const HOLD_MANUAL: &str = "an execute request: review its reservation read-only with tend msg \
      hold ID (inspect), one id at a time; retire is not offered here (tendd refuses to retire \
-     past an execute hold), nothing is released, replayed or resent automatically, and a \
+     past an execute hold; one that holds no paths is told its next step there), nothing is released, replayed or resent automatically, and a \
      recorded decision approves nothing else";
 const SETTLED_INSPECT_MANUAL: &str = "its recovery item was answered or closed, but this \
      original cannot be retired now (a wake delivery may be in flight, or it is not a retirable \
@@ -220,7 +220,7 @@ fn kind_guard(
 /// A settled state's last step, following the shared guidance: a retire
 /// preview only where the original is retirable, a read-only hold review for
 /// an execute request, else inspect only (e.g. a wake in flight).
-fn settled_step(id: &str, guidance: RecoveryGuidance, when: &str) -> String {
+fn settled_step(id: &str, guidance: RecoveryGuidance, wake: bool, when: &str) -> String {
     match guidance {
         RecoveryGuidance::RetirePreview => format!(
             "tend msg retire {id} --reason TEXT --evidence TEXT   (preview, {when}; --execute \
@@ -228,7 +228,14 @@ fn settled_step(id: &str, guidance: RecoveryGuidance, when: &str) -> String {
         ),
         RecoveryGuidance::InspectHold => format!(
             "tend msg hold {id}   (read-only: an execute request; review its reservation; \
-             retire is not offered and nothing is released, replayed or resent automatically)"
+             retire is not offered and nothing is released, replayed or resent automatically; if \
+             it holds no paths, that review names the next step)"
+        ),
+        RecoveryGuidance::Inspect | RecoveryGuidance::Answer if wake => format!(
+            "tend msg list --scope all --request-id {id}   (not retirable now: a wake to its \
+             recipient was started and is not confirmed; open the recipient's pane and ask it to \
+             reply to {id}, or resume its session first if it is not there; do not retire, resend \
+             or retry)"
         ),
         RecoveryGuidance::Inspect | RecoveryGuidance::Answer => format!(
             "tend msg list --scope all --request-id {id}   (not retirable now: a wake delivery \
@@ -252,7 +259,8 @@ pub(super) fn steps(request: &CollaborationRequest, recovery: &Recovery) -> Vec<
         None => format!("tend msg list --scope all --request-id {id}   ({note})"),
     };
     let named = action.as_deref().unwrap_or("?");
-    let settled = |when: &str| settled_step(&id, recovery.guidance, when);
+    let wake = request.wake_delivery.is_some();
+    let settled = |when: &str| settled_step(&id, recovery.guidance, wake, when);
     match recovery.state {
         RecoveryState::Open => {
             steps.push(read(format!("read recovery item {named} before deciding")));
