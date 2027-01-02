@@ -1,6 +1,7 @@
 //! Explicit operator housekeeping, distinct from a recipient's work report.
 use super::{
-    CollaborationError, CollaborationRequest, CollaborationStore, RequestKind, RequestStatus,
+    hold_review::HolderLiveness, CollaborationError, CollaborationRequest, CollaborationStore,
+    RequestKind, RequestStatus, WakeDeliveryState,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -13,6 +14,39 @@ pub struct RequestRetirement {
     pub evidence: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// How far a wake that was never confirmed had come when the request was
+    /// retired. Its text may have reached the recipient even at `Prepared`:
+    /// typing comes before the phase is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_wake: Option<WakeDeliveryState>,
+}
+
+/// Why an interrupted original with an unconfirmed wake stays open for now.
+const WAKE_BEGUN: &str = "this tendd may still be typing it";
+
+/// Whether the operator may end `request` although a wake to its recipient
+/// was never confirmed, as far as the row and the recipient show. That no
+/// daemon is typing it is for [`CollaborationStore`] to say. An execute
+/// reservation never qualifies: its files need the reviewed release.
+pub(super) fn stuck_wake_retirable(
+    request: &CollaborationRequest,
+    liveness: &HolderLiveness,
+) -> bool {
+    let recipient = match request.wake_delivery {
+        None => return false,
+        Some(WakeDeliveryState::Prepared) => !matches!(liveness, HolderLiveness::Alive),
+        // The text waits in an input line for its Enter: only a recipient
+        // established gone cannot have it submitted.
+        Some(WakeDeliveryState::PromptWritten) => matches!(liveness, HolderLiveness::Gone { .. }),
+    };
+    recipient && !super::hold_review::is_execute_hold(request) && settled(request)
+}
+
+/// Whether the wake is the only thing that keeps `request` from retirement.
+fn settled(request: &CollaborationRequest) -> bool {
+    let mut settled = request.clone();
+    settled.wake_delivery = None;
+    settled.retirable_original()
 }
 
 impl CollaborationStore {
@@ -26,7 +60,7 @@ impl CollaborationStore {
         evidence: &str,
         dry_run: bool,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.retire(request_id, reason, evidence, dry_run, false)
+        self.retire(request_id, reason, evidence, dry_run, None)
             .await
     }
 
@@ -34,15 +68,52 @@ impl CollaborationStore {
     /// open execute reservation held by a session is refused, checked under
     /// the same transaction lock as the retirement, and released only by
     /// the reviewed `tend msg release-hold`.
+    ///
+    /// Only the operator may end a request whose wake was never confirmed,
+    /// and only one this daemon did not begin to type, to a recipient that
+    /// is not there ([`stuck_wake_retirable`]). Nothing is sent again.
     pub async fn retire_request_by_operator(
         &self,
         request_id: &str,
         reason: &str,
         evidence: &str,
+        registry: &crate::state::Store,
         dry_run: bool,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.retire(request_id, reason, evidence, dry_run, true)
+        self.retire(request_id, reason, evidence, dry_run, Some(registry))
             .await
+    }
+
+    /// The unconfirmed wake that the operator (who brings `hold`) may end
+    /// with `original`, or why it stays open. `None` when there is none, or
+    /// when something else refuses the retirement anyway.
+    async fn ended_wake(
+        &self,
+        original: &CollaborationRequest,
+        hold: Option<&crate::state::RegistryHold<'_>>,
+    ) -> Result<Option<WakeDeliveryState>, CollaborationError> {
+        if original.wake_delivery.is_none() || !settled(original) {
+            return Ok(None);
+        }
+        let liveness = hold.map_or(HolderLiveness::Unknown, |hold| {
+            self.recipient_liveness(original, hold, OffsetDateTime::now_utc())
+        });
+        let begun = self.begun_wakes.lock().await.contains(&original.id);
+        if hold.is_some() && !begun && stuck_wake_retirable(original, &liveness) {
+            return Ok(original.wake_delivery);
+        }
+        let (why, after) = if begun {
+            (
+                WAKE_BEGUN.to_owned(),
+                "; if that session cannot come back, retire it once tendd has restarted",
+            )
+        } else {
+            (format!("its recipient is {}", liveness.describe()), "")
+        };
+        Err(CollaborationError::InvalidRetirement(format!(
+            "a wake to its recipient was started and is not confirmed ({why}), so it cannot be retired now: open the recipient's pane and ask it to reply to {}; if it is not there, resume its session first{after}",
+            original.id
+        )))
     }
 
     async fn retire(
@@ -51,7 +122,7 @@ impl CollaborationStore {
         reason: &str,
         evidence: &str,
         dry_run: bool,
-        operator: bool,
+        operator: Option<&crate::state::Store>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         if reason.trim().is_empty()
@@ -77,14 +148,22 @@ impl CollaborationStore {
         if original.status.is_terminal() {
             return Err(CollaborationError::AlreadyTerminal(request_id.into()));
         }
-        if operator && super::hold_review::needs_reviewed_release(original) {
+        if operator.is_some() && super::hold_review::needs_reviewed_release(original) {
             return Err(CollaborationError::InvalidRetirement(format!(
                 "request {request_id} holds an execute reservation; review it with `tend msg hold {request_id}` and release it with `tend msg release-hold`"
             )));
         }
         // Terminal rows already returned `AlreadyTerminal` above, so the
         // shared predicate's own terminal check never changes this error.
-        if !original.retirable_original() {
+        // Lock order as in the reviewed release: the mailbox's, then the
+        // registry's, held through the commit so a returning session lands
+        // before this check or after the retirement.
+        let registry_hold = match operator {
+            Some(registry) if original.wake_delivery.is_some() => Some(registry.hold().await),
+            _ => None,
+        };
+        let unconfirmed_wake = self.ended_wake(original, registry_hold.as_ref()).await?;
+        if unconfirmed_wake.is_none() && !original.retirable_original() {
             return Err(CollaborationError::InvalidRetirement("only an interrupted original request without in-flight wake delivery can be retired; human decisions are protected".into()));
         }
         let mut retired = original.clone();
@@ -93,7 +172,10 @@ impl CollaborationStore {
             reason: reason.into(),
             evidence: evidence.into(),
             at: OffsetDateTime::now_utc(),
+            unconfirmed_wake,
         });
+        // Nothing types it again, even when its session comes back.
+        retired.wake_delivery = None;
         if let Some(info) = &mut retired.interruption {
             info.active = false;
         }
@@ -123,6 +205,7 @@ impl CollaborationStore {
         drop(requests);
         if !dry_run {
             self.commit_request_rows(&changed).await?;
+            drop(registry_hold);
             self.publish_change();
         }
         Ok(retired)
@@ -360,6 +443,98 @@ mod tests {
             .await
             .insert(parent.id.clone(), parent.clone());
         assert_eq!(*store.requests.read().await, before);
+    }
+
+    /// A wake reserved for a recipient that then vanished stays `Prepared`:
+    /// the waker finds nobody to type to. Retire still refuses it (the text
+    /// may have been typed), but says so and names what does end it.
+    #[tokio::test]
+    async fn a_wake_left_in_flight_is_named_with_the_reply_that_ends_it() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        // Only a worker is typed to directly; a primary waits for its turn.
+        let mut recipient = participant("recipient");
+        recipient.launch_purpose = crate::collaboration::LaunchPurpose::Worker;
+        let parent = interrupted(&store).await;
+        // The real reservation, on a row of its own.
+        let sent = store
+            .create(
+                participant("sender"),
+                recipient.clone(),
+                NewRequest {
+                    body: "look".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let prepared = store
+            .prepare_direct_wake(&recipient, &sent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (prepared.status, prepared.wake_delivery),
+            (
+                RequestStatus::Claimed,
+                Some(super::super::WakeDeliveryState::Prepared)
+            )
+        );
+        let mut stuck = prepared.clone();
+        stuck.interruption = parent.interruption.clone().map(|mut i| {
+            i.request_id.clone_from(&stuck.id);
+            i.action_request_id = None;
+            i
+        });
+        store.commit_request_rows(&[stuck]).await.unwrap();
+
+        let refused = store
+            .retire_request_by_operator(
+                &sent.id,
+                "stop",
+                "gone",
+                &crate::state::Store::default(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("not confirmed"), "{refused}");
+        assert!(
+            refused.contains(&format!("reply to {}", sent.id)),
+            "{refused}"
+        );
+        // Another reason to refuse is not blamed on the wake.
+        let mut healthy = prepared;
+        healthy.interruption = None;
+        store.commit_request_rows(&[healthy]).await.unwrap();
+        let refused = store
+            .retire_request_by_operator(
+                &sent.id,
+                "stop",
+                "gone",
+                &crate::state::Store::default(),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("only an interrupted original"),
+            "{refused}"
+        );
+
+        // The advice holds: the recipient's reply ends it.
+        let done = store
+            .reply(
+                &recipient,
+                &sent.id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(done.status.is_terminal());
     }
 
     #[tokio::test]

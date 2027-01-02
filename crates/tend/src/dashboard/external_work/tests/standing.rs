@@ -1540,6 +1540,7 @@ async fn a_send_the_mailbox_closed_at_its_end_still_counts() {
         reason: "engagement expired".into(),
         evidence: DISPATCH_AFTER_DEADLINE_EVIDENCE.into(),
         at: time::OffsetDateTime::now_utc(),
+        unconfirmed_wake: None,
     });
     mailbox.put_rows_for_test(&[closed]).await;
     sweep(&env).await;

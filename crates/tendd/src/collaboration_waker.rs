@@ -1303,7 +1303,11 @@ async fn deliver_full_collaboration_request_bound(
             }
         }
     } else {
-        (pending.clone(), false)
+        // `pending` was read before the pane checks above.
+        let Some(request) = collaboration.resume_direct_wake(&pending.id).await else {
+            return false;
+        };
+        (request, false)
     };
 
     match request.wake_delivery {

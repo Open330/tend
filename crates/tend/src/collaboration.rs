@@ -4138,6 +4138,11 @@ pub struct CollaborationStore {
     /// First observed absence of a previously delivered recipient. Reset on
     /// daemon restart so a startup scan cannot immediately declare uncertainty.
     missing_recipients: Mutex<HashMap<String, OffsetDateTime>>,
+    /// Requests this daemon has begun typing to their recipient
+    /// ([`Self::prepare_direct_wake`], [`Self::resume_direct_wake`]). Only
+    /// touched under the transaction lock. An unconfirmed wake that is not
+    /// here was left by an earlier daemon, and nobody is typing it.
+    begun_wakes: Mutex<HashSet<String>>,
     /// Source of [`ReplyWake::Reserved`] tokens. Reservations never outlive
     /// the store instance: [`Self::load`] turns persisted ones back into owed.
     reply_wake_tokens: AtomicU64,
@@ -4233,6 +4238,7 @@ impl CollaborationStore {
             reservations: RwLock::new(Vec::new()),
             transaction_lock: Mutex::new(()),
             missing_recipients: Mutex::new(HashMap::new()),
+            begun_wakes: Mutex::new(HashSet::new()),
             reply_wake_tokens: AtomicU64::new(1),
             read_epoch: uuid::Uuid::new_v4().to_string(),
             read_revision: AtomicU64::new(0),
@@ -4379,6 +4385,7 @@ impl CollaborationStore {
             reservations: RwLock::new(Vec::new()),
             transaction_lock: Mutex::new(()),
             missing_recipients: Mutex::new(HashMap::new()),
+            begun_wakes: Mutex::new(HashSet::new()),
             reply_wake_tokens: AtomicU64::new(1),
             read_epoch: uuid::Uuid::new_v4().to_string(),
             read_revision: AtomicU64::new(0),
@@ -5382,9 +5389,23 @@ impl CollaborationStore {
         };
         if prepared.is_some() {
             self.commit_request_rows(prepared.as_slice()).await?;
+            self.begun_wakes.lock().await.insert(request_id.to_owned());
             self.publish_change();
         }
         Ok(prepared)
+    }
+
+    /// Continue a direct wake that an earlier attempt left unconfirmed: the
+    /// row as it is now, or `None` when its recipient pulled it or the
+    /// operator retired it since the caller read it, and nothing may be
+    /// typed. From here on this daemon may have typed it, so the operator's
+    /// retirement refuses it ([`Self::retire_request_by_operator`]).
+    pub async fn resume_direct_wake(&self, request_id: &str) -> Option<CollaborationRequest> {
+        let _transaction = self.transaction_lock.lock().await;
+        let request = self.requests.read().await.get(request_id).cloned()?;
+        request.wake_delivery?;
+        self.begun_wakes.lock().await.insert(request_id.to_owned());
+        Some(request)
     }
 
     /// Record that the direct prompt text reached the pane. Submission is a
@@ -7224,6 +7245,7 @@ impl CollaborationStore {
                         reason: reason.to_string(),
                         evidence: "engagement revoked".into(),
                         at: now,
+                        unconfirmed_wake: None,
                     });
                     row
                 })
@@ -8261,6 +8283,7 @@ impl CollaborationStore {
                                 reason: "engagement expired".into(),
                                 evidence: DISPATCH_AFTER_DEADLINE_EVIDENCE.into(),
                                 at: now,
+                                unconfirmed_wake: None,
                             });
                         }
                         row
@@ -9436,6 +9459,7 @@ impl CollaborationStore {
             reason: "test".into(),
             evidence: evidence.into(),
             at: OffsetDateTime::now_utc(),
+            unconfirmed_wake: None,
         });
     }
 }

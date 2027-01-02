@@ -1442,6 +1442,7 @@ mod tests {
             reason: "withdrawn review".into(),
             evidence: "update:2".into(),
             at: time::OffsetDateTime::UNIX_EPOCH,
+            unconfirmed_wake: None,
         });
         let receipt = mutation_receipt(&request);
         assert_eq!(receipt["result_applicability"], "retired");

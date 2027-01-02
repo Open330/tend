@@ -625,8 +625,8 @@ nothing is done automatically. The steps follow the shared guidance
 |---|---|---|
 | `open` | `answer` | read the item by id, then answer it in `tend review queue --filter questions --limit 500` with an explicit decision (wait and recheck, safe handoff to a worker you checked, or stop). Only `open` is ever offered as something to answer. |
 | `answered`, `closed` | `retire_preview` | read the item or recorded decision; a `tend msg retire` preview only if the decision was to stop (or, when closed, with evidence the work must stop). Never answer again or resend. |
-| `answered`, `closed` | `inspect_hold` | an execute request: review its reservation read-only with `tend msg hold ID`; no retire is offered. |
-| `answered`, `closed` | `inspect` | not retirable now (a wake may be in flight): inspect only. |
+| `answered`, `closed` | `inspect_hold` | an execute request: review its reservation read-only with `tend msg hold ID`; no retire is offered here. If it holds no paths and its recipient is not there, that review names `tend msg retire`. |
+| `answered`, `closed` | `inspect` | not retirable now: inspect only. If a wake to the recipient was started and is not confirmed, the recipient's reply ends it (resume its session first if it is gone). If that is not possible, see [Retiring a reviewed stale attempt](HUMAN-ATTENTION.md#retiring-a-reviewed-stale-attempt). |
 | `unverified` | `inspect` | inspect by id; not open, answered or approved; do not retire, expire or resend until verified. |
 | `unlinked` | `inspect` | no item is linked yet, and none is promised: inspect the original and recipient (a held P0: wait and recheck with `--critical`). |
 
