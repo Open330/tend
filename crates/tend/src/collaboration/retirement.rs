@@ -84,6 +84,38 @@ impl CollaborationStore {
             .await
     }
 
+    /// The unconfirmed wake that the operator (who brings `hold`) may end
+    /// with `original`, or why it stays open. `None` when there is none, or
+    /// when something else refuses the retirement anyway.
+    async fn ended_wake(
+        &self,
+        original: &CollaborationRequest,
+        hold: Option<&crate::state::RegistryHold<'_>>,
+    ) -> Result<Option<WakeDeliveryState>, CollaborationError> {
+        if original.wake_delivery.is_none() || !settled(original) {
+            return Ok(None);
+        }
+        let liveness = hold.map_or(HolderLiveness::Unknown, |hold| {
+            self.recipient_liveness(original, hold, OffsetDateTime::now_utc())
+        });
+        let begun = self.begun_wakes.lock().await.contains(&original.id);
+        if hold.is_some() && !begun && stuck_wake_retirable(original, &liveness) {
+            return Ok(original.wake_delivery);
+        }
+        let (why, after) = if begun {
+            (
+                WAKE_BEGUN.to_owned(),
+                "; if that session cannot come back, retire it once tendd has restarted",
+            )
+        } else {
+            (format!("its recipient is {}", liveness.describe()), "")
+        };
+        Err(CollaborationError::InvalidRetirement(format!(
+            "a wake to its recipient was started and is not confirmed ({why}), so it cannot be retired now: open the recipient's pane and ask it to reply to {}; if it is not there, resume its session first{after}",
+            original.id
+        )))
+    }
+
     async fn retire(
         &self,
         request_id: &str,
@@ -126,34 +158,11 @@ impl CollaborationStore {
         // Lock order as in the reviewed release: the mailbox's, then the
         // registry's, held through the commit so a returning session lands
         // before this check or after the retirement.
-        let mut registry_hold = None;
-        let mut unconfirmed_wake = None;
-        if original.wake_delivery.is_some() && settled(original) {
-            let liveness = match operator {
-                Some(registry) => {
-                    let hold = registry_hold.insert(registry.hold().await);
-                    self.recipient_liveness(original, hold, OffsetDateTime::now_utc())
-                }
-                None => HolderLiveness::Unknown,
-            };
-            let begun = self.begun_wakes.lock().await.contains(request_id);
-            if operator.is_none() || begun || !stuck_wake_retirable(original, &liveness) {
-                let why = if begun {
-                    WAKE_BEGUN.to_owned()
-                } else {
-                    format!("its recipient is {}", liveness.describe())
-                };
-                let after = if begun {
-                    "; if that session cannot come back, retire it once tendd has restarted"
-                } else {
-                    ""
-                };
-                return Err(CollaborationError::InvalidRetirement(format!(
-                    "a wake to its recipient was started and is not confirmed ({why}), so it cannot be retired now: open the recipient's pane and ask it to reply to {request_id}; if it is not there, resume its session first{after}"
-                )));
-            }
-            unconfirmed_wake = original.wake_delivery;
-        }
+        let registry_hold = match operator {
+            Some(registry) if original.wake_delivery.is_some() => Some(registry.hold().await),
+            _ => None,
+        };
+        let unconfirmed_wake = self.ended_wake(original, registry_hold.as_ref()).await?;
         if unconfirmed_wake.is_none() && !original.retirable_original() {
             return Err(CollaborationError::InvalidRetirement("only an interrupted original request without in-flight wake delivery can be retired; human decisions are protected".into()));
         }
