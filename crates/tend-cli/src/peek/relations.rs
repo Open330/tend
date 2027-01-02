@@ -9,8 +9,8 @@ use ratatui::Frame;
 use tend::collaboration::CollaborationEndpoint;
 
 use super::{
-    cell_rect, collaboration_lines, display_width, identity, info_rect, pane_address, PeekCell,
-    Placement,
+    cell_rect, collaboration_lines, collaboration_lines_in, display_width, identity, info_rect,
+    pane_address, PeekCell, Placement,
 };
 
 struct Panel {
@@ -107,10 +107,7 @@ pub(super) fn draw(f: &mut Frame, cells: &[PeekCell], placement: Placement, zoom
         let inner = block.inner(panel.rect);
         f.render_widget(Clear, panel.rect);
         f.render_widget(block, panel.rect);
-        let lines: Vec<_> = styled_lines(cell)
-            .into_iter()
-            .take(usize::from(inner.height))
-            .collect();
+        let lines = styled_lines(cell, usize::from(inner.height));
         f.render_widget(
             Paragraph::new(lines).style(Style::default().fg(Color::Yellow)),
             inner,
@@ -119,8 +116,8 @@ pub(super) fn draw(f: &mut Frame, cells: &[PeekCell], placement: Placement, zoom
     draw_links(f, cells, &panels, canvas, placement, zoomed);
 }
 
-fn styled_lines(cell: &PeekCell) -> Vec<Line<'static>> {
-    let mut lines = collaboration_lines(cell).into_iter();
+fn styled_lines(cell: &PeekCell, rows: usize) -> Vec<Line<'static>> {
+    let mut lines = collaboration_lines_in(cell, rows).into_iter();
     let mut styled = Vec::new();
     if cell.collaboration.purpose.is_some() {
         styled.extend(lines.next().map(Line::raw));
@@ -131,7 +128,9 @@ fn styled_lines(cell: &PeekCell) -> Vec<Line<'static>> {
         }));
     }
     for (index, text) in lines.enumerate() {
-        let endpoint = cell.collaboration.connections.get(index).map(|link| {
+        let link = cell.collaboration.connections.get(index);
+        // The count of what is left out names nobody.
+        let endpoint = link.filter(|_| !text.starts_with('+')).map(|link| {
             if cell.agent.as_ref().is_some_and(|agent| {
                 agent.session_id == link.from.agent_session_id
                     && agent.tmux_socket == link.from.socket
@@ -487,7 +486,7 @@ mod tests {
         // Parent outbound row names the child; child history and inbound row
         // name the parent. Every occurrence must use the endpoint's own color.
         for (cell, endpoint, expected_count) in [(&cells[0], &child, 1), (&cells[1], &creator, 3)] {
-            let count = styled_lines(cell)
+            let count = styled_lines(cell, usize::MAX)
                 .iter()
                 .flat_map(|line| line.spans.iter())
                 .filter(|span| span.content == endpoint.pane)

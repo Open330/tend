@@ -18,7 +18,7 @@ use tend::state::Agent;
 use tend::{AgentKind, AgentState};
 use time::OffsetDateTime;
 
-use super::{codex_queue, collapse, PeekCell};
+use super::{codex_queue, collapse, PeekCell, PEEK_IPC_TIMEOUT};
 
 /// How often to look for a session's transcript again: it may not have been
 /// written yet, and moving the session to another account starts a new copy.
@@ -51,16 +51,21 @@ impl Queues {
         }
     }
 
-    pub(super) fn attach(&mut self, cells: &mut [PeekCell]) {
+    /// `hidden`: the panes a zoomed one covers, which are not drawn.
+    pub(super) fn attach(&mut self, cells: &mut [PeekCell], hidden: impl Fn(&PeekCell) -> bool) {
+        // One deadline for all panes: keys are not read meanwhile.
+        let started = Instant::now();
         for cell in cells {
             cell.queued = match &cell.agent {
                 Some(agent) if can_queue(agent) => match agent.kind {
                     AgentKind::ClaudeCode => self.of(&agent.session_id),
                     // Not the card's backdrop: that one is not retaken on
                     // every refresh.
-                    AgentKind::Codex => tend::tmux::layout::capture_pane_plain(&cell.geo.pane_id)
-                        .map(|screen| codex_queue::waiting(&screen))
-                        .unwrap_or_default(),
+                    AgentKind::Codex if !hidden(cell) && started.elapsed() < PEEK_IPC_TIMEOUT => {
+                        tend::tmux::layout::capture_pane_plain(&cell.geo.pane_id)
+                            .map(|screen| codex_queue::waiting(&screen))
+                            .unwrap_or_default()
+                    }
                     _ => Vec::new(),
                 },
                 _ => Vec::new(),

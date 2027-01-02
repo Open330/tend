@@ -137,13 +137,17 @@ impl CollaborationStore {
             });
             waiting[entry].count += 1;
             if waiting[entry].count <= WAITING_LINKS_FIRST {
-                first.push((request, *recipient));
+                first.push((waiting[entry].count, request, *recipient));
             } else {
                 rest.push((request, *recipient));
             }
         }
+        // One of each agent's, then a second of each: many agents with long
+        // queues must not use up the links before the last one's turn.
+        first.sort_by_key(|(nth, ..)| *nth);
         let links = first
             .into_iter()
+            .map(|(_, request, to)| (request, to))
             .chain(rest)
             .take(OVERVIEW_LINK_LIMIT)
             .map(|(request, to)| CollaborationLink {
