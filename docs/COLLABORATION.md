@@ -344,7 +344,9 @@ and account settings are not cloned from the primary.
 
 `prefix + q` (`tend peek`) displays registered roles and primary/worker purpose,
 plus up to three actual incoming/outgoing requests with their delivery or reply
-status in a separate `Links` panel below each prompt/response card. Cards show
+status in a separate `Links` panel below each prompt/response card. Requests
+waiting for that agent come first, the card's title counts them (`inbox 2`), and
+`+2 more open` stands for open requests that are not listed. Cards show
 full pane addresses such as `rmux:%37`; connecting arrows follow the actual pane
 layout without crossing text cards. Arrows to replaced/hidden sessions and paths
 that cannot fit are omitted. It reads one bounded metadata snapshot per refresh without

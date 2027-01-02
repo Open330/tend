@@ -43,6 +43,7 @@ pub use health::{
 mod overview;
 pub use overview::{
     CollaborationEndpoint, CollaborationLink, CollaborationLocation, CollaborationOverview,
+    CollaborationWaiting, OVERVIEW_LINK_LIMIT,
 };
 mod spawn_coordination;
 use spawn_coordination::{load_spawns, WorkerSpawnRecord};
