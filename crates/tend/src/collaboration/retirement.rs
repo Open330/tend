@@ -362,6 +362,84 @@ mod tests {
         assert_eq!(*store.requests.read().await, before);
     }
 
+    /// A wake reserved for a recipient that then vanished stays `Prepared`:
+    /// the waker finds nobody to type to. Retire still refuses it (the text
+    /// may have been typed), but says so and names what does end it.
+    #[tokio::test]
+    async fn a_wake_left_in_flight_is_named_with_the_reply_that_ends_it() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let recipient = participant("recipient");
+        let parent = interrupted(&store).await;
+        // The real reservation, on a row of its own.
+        let sent = store
+            .create(
+                participant("sender"),
+                recipient.clone(),
+                NewRequest {
+                    body: "look".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let prepared = store
+            .prepare_direct_wake(&recipient, &sent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (prepared.status, prepared.wake_delivery),
+            (
+                RequestStatus::Claimed,
+                Some(super::super::WakeDeliveryState::Prepared)
+            )
+        );
+        let mut stuck = prepared.clone();
+        stuck.interruption = parent.interruption.clone().map(|mut i| {
+            i.request_id.clone_from(&stuck.id);
+            i.action_request_id = None;
+            i
+        });
+        store.commit_request_rows(&[stuck]).await.unwrap();
+
+        let refused = store
+            .retire_request_by_operator(&sent.id, "stop", "gone", true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("not confirmed"), "{refused}");
+        assert!(
+            refused.contains(&format!("reply to {}", sent.id)),
+            "{refused}"
+        );
+        // Another reason to refuse is not blamed on the wake.
+        let mut healthy = prepared;
+        healthy.interruption = None;
+        store.commit_request_rows(&[healthy]).await.unwrap();
+        let refused = store
+            .retire_request_by_operator(&sent.id, "stop", "gone", true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("only an interrupted original"),
+            "{refused}"
+        );
+
+        // The advice holds: the recipient's reply ends it.
+        let done = store
+            .reply(
+                &recipient,
+                &sent.id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(done.status.is_terminal());
+    }
+
     #[tokio::test]
     async fn retirement_errors_keep_their_order_over_the_shared_predicate() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());

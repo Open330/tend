@@ -2015,6 +2015,76 @@ mod tests {
         assert_eq!(expired.len(), 1);
     }
 
+    /// The backlog sends every interrupted execute request to `tend msg
+    /// hold`. One that holds no paths has nothing to release there, so the
+    /// review names the command that does end it, and that command works.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupted_request_that_holds_no_paths_is_pointed_to_retire() {
+        let fx = fixture();
+        let _home = super::super::execute_overlap::set_test_home(fx.home.clone().into());
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let sent = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        store.claim_by_id(&holder, &sent.id).await.unwrap();
+        // Still running, as far as tend knows: nothing but a reply ends it.
+        let running = store.review_hold(&sent.id, &gone()).await.unwrap();
+        assert!(!running.next_step().contains("msg retire"), "{running:?}");
+
+        interrupt(&store, &get(&store, &sent.id).await, "binding_unavailable").await;
+        let blind = crate::state::Store::default();
+        for registry in [&gone(), &blind] {
+            let review = store.review_hold(&sent.id, registry).await.unwrap();
+            assert!(review.scope.is_empty() && review.release.is_none());
+            let next = review.next_step();
+            assert!(
+                next.contains(&format!("tend msg retire {}", sent.id)),
+                "{next}"
+            );
+            assert!(next.contains("evidence"), "{next}");
+        }
+        // While its recipient is there, a reply is still what ends it.
+        let live = gone();
+        resume(&live, "holder").await;
+        let alive = store.review_hold(&sent.id, &live).await.unwrap();
+        assert!(!alive.next_step().contains("msg retire"), "{alive:?}");
+        assert!(alive.next_step().contains("ask it to reply"), "{alive:?}");
+        // The advice holds: the operator's preview accepts it.
+        store
+            .retire_request_by_operator(&sent.id, "stop", "holder exited", true)
+            .await
+            .unwrap();
+        // release-hold refuses it with the same way out.
+        let refused = store
+            .release_hold(&sent.id, "stop", "gone", None, &gone(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("tend msg retire"), "{refused}");
+
+        // With a wake in flight retire refuses too, so it is not named.
+        let mut woken = get(&store, &sent.id).await;
+        woken.wake_delivery = Some(WakeDeliveryState::Prepared);
+        store.commit_request_rows(&[woken]).await.unwrap();
+        let review = store.review_hold(&sent.id, &gone()).await.unwrap();
+        let next = review.next_step();
+        assert!(!next.contains("msg retire"), "{next}");
+        assert!(next.contains("resume the recipient's session"), "{next}");
+
+        // A real reservation still goes through the reviewed release.
+        let held = store
+            .create(lead, agent("%43", "writer", &fx.repo), task())
+            .await
+            .unwrap();
+        interrupt(&store, &get(&store, &held.id).await, "binding_unavailable").await;
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        assert!(!review.next_step().contains("msg retire"), "{review:?}");
+    }
+
     /// A row stored without a scope holds what the filesystem makes of its
     /// directory now: a checkout appearing above it between preview and
     /// commit widens the hold, and the old revision is refused.

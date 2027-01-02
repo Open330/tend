@@ -3056,9 +3056,13 @@ mod tests {
             exec.contains("nothing is released, replayed or resent"),
             "{exec}"
         );
+        // It may hold no paths: the review then names the way out.
+        assert!(exec.contains("holds no paths"), "{exec}");
         let wake = row("req_wake").next.join(" ");
         forbidden_in(&wake);
         assert!(wake.contains("not retirable now"), "{wake}");
+        // What ends it, not only that it cannot be retired.
+        assert!(wake.contains("ask it to reply to req_wake"), "{wake}");
         assert!(!wake.contains("tend msg hold"), "{wake}");
         for id in ["req_exec", "req_wake"] {
             let steps = row(id).next.join(" ");
