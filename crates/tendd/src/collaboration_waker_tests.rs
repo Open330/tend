@@ -3972,6 +3972,21 @@ async fn protected_ping(f: &IdlePrimary) -> CollaborationRequest {
 }
 
 #[tokio::test]
+async fn notice_receipt_idle_pointer_does_not_type_body_or_grant_work() {
+    let f = idle_primary_of(AgentKind::Codex, time::Duration::minutes(2)).await;
+    let mut r = protected_ping(&f).await;
+    r.kind = RequestKind::Notice;
+    r.expects_reply = false;
+    let text = idle_primary_pointer_prompt(&r).unwrap();
+    assert!(text.contains("one-way notice") && text.contains(&r.id));
+    assert!(!text.contains(&r.body));
+    r.expects_reply = true;
+    assert!(idle_primary_pointer_prompt(&r)
+        .unwrap()
+        .contains("explicit acceptance"));
+}
+
+#[tokio::test]
 async fn protected_ping_waits_out_draft_and_types_only_the_id_once() {
     let f = idle_primary_of(AgentKind::Codex, time::Duration::minutes(2)).await;
     let r = protected_ping(&f).await;

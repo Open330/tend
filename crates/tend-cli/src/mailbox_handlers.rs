@@ -1737,6 +1737,12 @@ pub(super) fn print_collaboration_receipt(
             request.to.label(),
             collaboration_output::primary_turn_hint(request)
         ),
+        RequestStatus::Queued if request.local_notice_receipt() => println!(
+            "queued  {}  to {}  ({})",
+            request.id,
+            request.to.label(),
+            collaboration_output::NOTICE_HINT
+        ),
         RequestStatus::Queued
             if !request.bypasses_primary_protection() && !request.to.accepts_peer_work() =>
         {

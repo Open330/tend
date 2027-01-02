@@ -248,6 +248,10 @@ It verifies the sender and the exact recipient, checks for a pending human
 answer and checks twice for an empty input. A draft stays untouched.
 The first notification reserves the ID across both paths and the next
 submitted prompt. It neither claims the request nor grants permission.
+For a verified sender in the same window, an explicitly signalled read-only
+notice with no reply asks the recipient to read that ID as untrusted data.
+If still unread after five minutes, one later prompt can remind the recipient.
+This never starts another Stop continuation or authorizes work.
 
 Without an explicit notification, eligible requests wait for a subsequent
 prompt. Quiet requests and dedicated review routes keep their existing
